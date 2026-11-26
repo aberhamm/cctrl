@@ -413,8 +413,14 @@ stricter gate. It happens only when all of these hold, re-checked on the same
 connection just before the call:
 
 - the thread reads back `notLoaded` (a loaded thread drains by itself);
-- it is known not to be archived (`archived` is `false` in the `thread/read`
-  answer; a response without that field counts as unknown and is not woken);
+- it is known not to be archived. The Codex `Thread` object has no `archived`
+  field, so it is never read from the `thread/read` answer. The `archived`
+  column of the Codex state database (`state_*.sqlite` under the Codex home,
+  opened read-only) decides first. If the database is missing, unreadable or
+  has no row for the thread, the rollout `path` decides: under
+  `/archived_sessions/` is archived, under `<codexHome>/sessions/` is not
+  archived. Anything else (a null path, a path elsewhere) is unknown and is not
+  woken;
 - its `source` is a desktop-app source (`vscode`, `appServer`); CLI, exec,
   tmux and sub-agent threads are never resumed;
 - the server's Codex home has a `thread-writer-locks` folder and it holds no

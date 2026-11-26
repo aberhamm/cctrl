@@ -177,6 +177,32 @@ def _codex_home(connection: Any, codex_home: str | None) -> str | None:
     return os.environ.get("CODEX_HOME") or None
 
 
+def _archived(thread_id: str, path: Any, home: str | None) -> bool | None:
+    """Archived state from real sources only (the Codex Thread object has no archived field).
+
+    1. The Codex state db `archived` column for this thread (read-only, found
+       under the Codex home with the helper `cctrl peer doctor` uses).
+    2. Otherwise the rollout path: under /archived_sessions/ is archived, under
+       <codexHome>/sessions/ is not.
+    3. Anything else is None (unknown): the caller does not wake.
+    """
+    home = home if isinstance(home, str) and os.path.isabs(home) else None
+    if home:
+        try:
+            import peer_doctor_messaging as pdm
+            states = pdm.thread_archive_states(pdm.codex_state_db({"CODEX_HOME": home}), [thread_id])
+            if states is not None and isinstance(states.get(thread_id), bool):
+                return states[thread_id]
+        except Exception:
+            pass
+    if isinstance(path, str) and os.path.isabs(path):
+        if "/archived_sessions/" in path:
+            return True
+        if home and os.path.abspath(path).startswith(os.path.join(home, "sessions") + os.sep):
+            return False
+    return None
+
+
 def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
           codex_home: str | None = None, timeout: float | None = None,
           deadline: float | None = None) -> dict[str, Any]:
@@ -184,8 +210,8 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
 
     state is one of: idle (loaded, no turn), busy (loaded, running a turn),
     not_loaded (nobody has it loaded on the shared server), unknown.
-    Extra facts: source, archived (True, False, or None when the response does
-    not say, which is treated as unknown), app_thread (source is a desktop-app
+    Extra facts: source, archived (True, False, or None when neither the Codex state
+    db nor the rollout path says, which is treated as unknown), app_thread (source is a desktop-app
     source), foreign_writer (a writer lock exists although the shared server has
     not loaded the thread, so another process owns it; also True, with
     lock_unchecked, when the lock folder cannot be found, so the lock cannot be
@@ -208,18 +234,12 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
             source = thread.get("source")
             source = source if isinstance(source, str) else None
             path = thread.get("path")
-            flag = thread.get("archived")
-            if flag is True or (isinstance(path, str) and "/archived_sessions/" in path):
-                archived: bool | None = True
-            elif flag is False:
-                archived = False
-            else:
-                archived = None  # the response does not say: unknown, never woken
+            home = _codex_home(connection, codex_home)
+            archived = _archived(thread_id, path, home)
             state = {"idle": "idle", "active": "busy", "notLoaded": "not_loaded"}.get(kind, "unknown")
             out = {"state": state, "source": source, "archived": archived,
                    "app_thread": source in APP_SOURCES, "foreign_writer": False}
             if state == "not_loaded":
-                home = _codex_home(connection, codex_home)
                 locks = os.path.join(home, "thread-writer-locks") if home and os.path.isabs(home) else None
                 if not locks or not os.path.isdir(locks):
                     # Cannot prove nobody else writes this thread (unknown home, or the
@@ -272,7 +292,7 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
 
     Gate (re-checked on the same connection, just before the resume):
       - the thread must read back as notLoaded (loaded threads drain by themselves);
-      - archived must be known to be false (an absent field is unknown: skipped);
+      - archived must be known to be false (state db first, rollout path second; unknown is skipped);
       - source is a desktop-app source (never CLI, tmux, exec, sub-agent);
       - the writer-lock folder exists and holds no lock file for it (a lock on
         an unloaded thread means another process writes it; a missing folder
@@ -288,7 +308,7 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
         if facts.get("archived") is True:
             return {"status": "skipped", "reason": "recipient thread is archived"}
         if facts.get("archived") is None:
-            return {"status": "skipped", "reason": "cannot tell whether the recipient thread is archived"}
+            return {"status": "skipped", "reason": "cannot tell whether the recipient thread is archived (no readable state db row, and no rollout path under the Codex sessions folder)"}
         if not facts.get("app_thread"):
             return {"status": "skipped", "reason": "recipient is not a desktop-app thread (CLI or tmux sessions are never resumed)"}
         if facts.get("foreign_writer"):

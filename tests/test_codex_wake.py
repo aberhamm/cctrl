@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -27,10 +28,14 @@ THREAD = "thread-recipient"
 class FakeServer:
     """Scripted app server: thread/read, thread/resume, thread/queue/add and thread/queue/list."""
 
-    def __init__(self, codex_home, status="notLoaded", source="vscode", archived=False,
-                 resume_error=None, queue_ids=(), on_add=None, hang=()):
+    def __init__(self, codex_home, status="notLoaded", source="vscode", path="default",
+                 lie_archived=None, resume_error=None, queue_ids=(), on_add=None, hang=()):
         self.runtime_facts = {"codexHome": codex_home}
-        self.status, self.source, self.archived = status, source, archived
+        self.status, self.source = status, source
+        # The real Codex Thread has a rollout path and NO archived field. path="default" is a
+        # rollout under <codexHome>/sessions; None is the null path of an unloaded thread.
+        self.path = str(Path(codex_home) / "sessions/2026/11/26/rollout-x.jsonl") if path == "default" else path
+        self.lie_archived = lie_archived  # a field the real server never sends; code must ignore it
         self.resume_error = resume_error
         self.queue_ids = list(queue_ids)
         self.on_add = on_add      # called when thread/queue/add runs (changes the world mid-send)
@@ -48,9 +53,9 @@ class FakeServer:
             raise AdapterError(EXIT_REQUEST_TIMEOUT, "request", "timed out")
         if method == "thread/read":
             status = {"type": self.status}
-            thread = {"id": params["threadId"], "status": status, "source": self.source}
-            if self.archived is not None:  # None: the response has no archived field at all
-                thread["archived"] = self.archived
+            thread = {"id": params["threadId"], "status": status, "source": self.source, "path": self.path}
+            if self.lie_archived is not None:
+                thread["archived"] = self.lie_archived
             return {"thread": thread}
         if method == "thread/resume":
             if self.resume_error:
@@ -100,6 +105,25 @@ class WakeBase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return server
 
+    def state_db(self, archived):
+        """A Codex state db (read by the code mode=ro) with this thread's archived column."""
+        con = sqlite3.connect(self.codex_home / "state_5.sqlite")
+        con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)")
+        con.execute("INSERT INTO threads (id, archived) VALUES (?, ?)", (THREAD, int(archived)))
+        con.commit()
+        con.close()
+
+    def assert_skipped_archived(self, server, row, known=True):
+        """known: archived is known true (sender note, no wake attempt); else unknown (wake skipped)."""
+        self.assertEqual("queued", row["status"])
+        self.assertNotIn("thread/resume", server.methods())
+        if known:
+            self.assertEqual("archived", row["recipient_state"])
+            self.assertIn("archived", row["note"])
+        else:
+            self.assertEqual("skipped", row["wake"]["status"])
+            self.assertIn("archived", row["wake"]["reason"])
+
     def send(self, **kw):
         return self.daemon.send("codex:" + THREAD, "hello", **kw)
 
@@ -130,7 +154,8 @@ class WakeTests(WakeBase):
                                  "delivered when that session is resumed", row["note"])
 
     def test_archived_thread_is_not_woken(self):
-        server = self.server(archived=True)
+        self.state_db(True)
+        server = self.server()
         row = self.send()
         self.assertEqual("queued", row["status"])
         self.assertNotIn("thread/resume", server.methods())
@@ -250,9 +275,7 @@ class WakeRecheckTests(WakeBase):
         self.assert_not_resumed(server, self.send(), "writer lock")
 
     def test_thread_becoming_archived_after_the_state_read_blocks_the_resume(self):
-        def archive(srv):
-            srv.archived = True
-        server = self.server(on_add=archive)
+        server = self.server(on_add=lambda srv: self.state_db(True))
         self.assert_not_resumed(server, self.send(), "archived")
 
     def test_source_changing_after_the_state_read_blocks_the_resume(self):
@@ -288,16 +311,68 @@ class WakeFailClosedTests(WakeBase):
         self.send()
         self.assertNotIn("thread/resume", server.methods())
 
-    def test_absent_archived_field_means_no_wake(self):
-        server = self.server(archived=None)
-        row = self.send()
-        self.assertEqual("queued", row["status"])
-        self.assertNotIn("thread/resume", server.methods())
-        self.assertEqual("skipped", row["wake"]["status"])
-        self.assertIn("archived", row["wake"]["reason"])
+    def test_the_thread_object_has_no_archived_field(self):
+        server = self.server()
+        self.assertNotIn("archived", server.request("thread/read", {"threadId": THREAD})["thread"])
 
-    def test_explicit_false_archived_field_still_wakes(self):
-        server = self.server(archived=False)
+
+class ArchivedStateTests(WakeBase):
+    """Archived state comes from the state db, then the rollout path; the Thread has no such field."""
+
+    def test_db_says_not_archived_wakes(self):
+        self.state_db(False)
+        server = self.server(path=None)  # the db decides, even with a null path
+        self.assertEqual("woken", self.send()["wake"]["status"])
+        self.assertIn("thread/resume", server.methods())
+
+    def test_db_says_archived_skips(self):
+        self.state_db(True)
+        server = self.server()  # the path alone would say not archived
+        self.assert_skipped_archived(server, self.send())
+
+    def test_no_db_and_a_sessions_path_wakes(self):
+        server = self.server()
+        self.assertEqual("woken", self.send()["wake"]["status"])
+        self.assertIn("thread/resume", server.methods())
+
+    def test_no_db_and_an_archived_sessions_path_skips(self):
+        server = self.server(path=str(self.codex_home / "archived_sessions/rollout-x.jsonl"))
+        self.assert_skipped_archived(server, self.send())
+
+    def test_no_db_and_a_null_path_skips(self):
+        server = self.server(path=None)
+        row = self.send()
+        self.assert_skipped_archived(server, row, known=False)
+        self.assertIn("cannot tell", row["wake"]["reason"])
+
+    def test_path_outside_the_sessions_folder_skips(self):
+        server = self.server(path="/elsewhere/rollout-x.jsonl")
+        self.assert_skipped_archived(server, self.send(), known=False)
+
+    def test_a_thread_row_missing_from_the_db_falls_back_to_the_path(self):
+        self.state_db(True)
+        con = sqlite3.connect(self.codex_home / "state_5.sqlite")
+        con.execute("UPDATE threads SET id = 'someone-else'")
+        con.commit()
+        con.close()
+        self.server()
+        self.assertEqual("woken", self.send()["wake"]["status"])
+
+    def test_an_unreadable_db_falls_back_to_the_path(self):
+        (self.codex_home / "state_5.sqlite").write_text("not a database")
+        self.server()
+        self.assertEqual("woken", self.send()["wake"]["status"])
+
+    def test_an_archived_field_in_the_response_is_never_read(self):
+        # A fake that claims archived: false on a thread the db says is archived must still skip,
+        # and one claiming archived: true on a live thread must still wake.
+        self.state_db(True)
+        server = self.server(lie_archived=False)
+        self.assert_skipped_archived(server, self.send())
+        self.assertIsNone(bridge_codex.probe(THREAD, client=server, codex_home=str(self.codex_home))["archived"] and None)
+
+    def test_a_lying_archived_true_does_not_block_a_live_thread(self):
+        self.server(lie_archived=True)
         self.assertEqual("woken", self.send()["wake"]["status"])
 
 
