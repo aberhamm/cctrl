@@ -251,7 +251,15 @@ def _migration_clear():
 
 def hook():
     _silence()
-    _budget(1.0)
+    try:
+        # CCTRL_NATIVE_LOG_BUDGET_SECS lets the test suite stretch the budget so
+        # 20 parallel writers on a loaded runner are not cut off mid-queue; the
+        # shipped default stays 1 s.
+        budget = float(os.environ.get("CCTRL_NATIVE_LOG_BUDGET_SECS", "") or 1.0)
+        budget = budget if 0 < budget <= 60 else 1.0
+    except ValueError:
+        budget = 1.0
+    _budget(budget)
     import datetime
     import hashlib
     import hmac

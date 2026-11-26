@@ -15857,7 +15857,10 @@ test_native_send_log_rotation_and_lock() {
     [[ "$(cat "$NSL_LOG" "$NSL_LOG.1" | wc -l | tr -d ' ')" -ge 2 ]] || fail "rotation lost lines"
     rm -f "$NSL_LOG" "$NSL_LOG.1"
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        _nsl_run "$data" "$(_nsl_pre "toolu_p$i" worker "parallel $i")" &
+        # The hook's 1 s fail-open budget is by design: on a loaded runner a
+        # writer queued behind the lock can be cut off and drop its line. This
+        # test checks the lock, not the budget, so give it room.
+        _nsl_run "$data" "$(_nsl_pre "toolu_p$i" worker "parallel $i")" CCTRL_NATIVE_LOG_BUDGET_SECS=30 &
         pids="$pids $!"
     done
     for i in $pids; do wait "$i" || true; done
