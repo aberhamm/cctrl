@@ -756,7 +756,8 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual({"value": "codex-cli", "basis": "claimed:--harness"}, env["harness"])
         calls = [json.loads(l) for l in self.log.read_text().splitlines()]
         # the client reads once; the daemon re-derives the provider-reported fields once
-        self.assertEqual(2, len([c for c in calls if c["method"] == "thread/read"]))
+        # and reads the recipient's state once before queueing (recipient note, wake gate)
+        self.assertEqual(3, len([c for c in calls if c["method"] == "thread/read"]))
         self.assertTrue(all(c["method"] != "thread/resume" for c in calls))
 
     def test_cli_explicit_name_claim_is_marked_claimed_when_provider_has_no_title(self):
