@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Any, Callable
 
 from codex_app_server import (
@@ -134,6 +135,30 @@ def enqueue(thread_id: str, text: str, client_id: str, runtime: Runtime | None =
 # Everything else (cli, exec, mcp, sub-agents, unknown) is never resumed by us.
 APP_SOURCES = frozenset({"vscode", "appServer", "app-server"})
 
+# Time budget of one send (seconds). The CLI waits 45 s for the daemon, so the
+# whole send, wake included, must finish well inside that. The wake is only
+# attempted while enough budget remains for its two requests; otherwise it is
+# skipped ("timeout") and the message stays queued, its id returned.
+SEND_BUDGET = 35.0
+PROBE_TIMEOUT = 3.0
+WAKE_READ_TIMEOUT = 3.0
+WAKE_RESUME_TIMEOUT = 8.0
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _request(connection: Any, method: str, params: dict[str, Any], timeout: float | None,
+             deadline: float | None) -> Any:
+    """One request, with its own timeout capped by what is left of the deadline."""
+    if timeout is None:
+        return connection.request(method, params)
+    if deadline is not None:
+        timeout = min(timeout, max(deadline - _now(), 0.05))
+    return connection.request(method, params, timeout=timeout)
+
+
 STATE_NOTES = {
     "not_loaded_app": "queued; recipient idle and not loaded, runs when it is opened or woken",
     "busy": "queued; recipient busy, runs after its current turn",
@@ -153,14 +178,18 @@ def _codex_home(connection: Any, codex_home: str | None) -> str | None:
 
 
 def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
-          codex_home: str | None = None) -> dict[str, Any]:
+          codex_home: str | None = None, timeout: float | None = None,
+          deadline: float | None = None) -> dict[str, Any]:
     """Read-only recipient state (thread/read without turns, plus the writer lock file).
 
     state is one of: idle (loaded, no turn), busy (loaded, running a turn),
     not_loaded (nobody has it loaded on the shared server), unknown.
-    Extra facts: source, archived, app_thread (source is a desktop-app source),
-    foreign_writer (a writer lock exists although the shared server has not
-    loaded the thread, so another process owns it). Never raises, never mutates.
+    Extra facts: source, archived (True, False, or None when the response does
+    not say, which is treated as unknown), app_thread (source is a desktop-app
+    source), foreign_writer (a writer lock exists although the shared server has
+    not loaded the thread, so another process owns it; also True, with
+    lock_unchecked, when the lock folder cannot be found, so the lock cannot be
+    ruled out). Never raises, never mutates.
     """
     try:
         _identity(thread_id, "x", "x")
@@ -169,7 +198,8 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
 
     def read(connection: Any) -> dict[str, Any]:
         try:
-            response = connection.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+            response = _request(connection, "thread/read", {"threadId": thread_id, "includeTurns": False},
+                                timeout, deadline)
             thread = response.get("thread") if isinstance(response, dict) else None
             if not isinstance(thread, dict) or thread.get("id") != thread_id:
                 return {"state": "unknown"}
@@ -178,20 +208,26 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
             source = thread.get("source")
             source = source if isinstance(source, str) else None
             path = thread.get("path")
-            archived = thread.get("archived") is True or (
-                isinstance(path, str) and "/archived_sessions/" in path)
+            flag = thread.get("archived")
+            if flag is True or (isinstance(path, str) and "/archived_sessions/" in path):
+                archived: bool | None = True
+            elif flag is False:
+                archived = False
+            else:
+                archived = None  # the response does not say: unknown, never woken
             state = {"idle": "idle", "active": "busy", "notLoaded": "not_loaded"}.get(kind, "unknown")
             out = {"state": state, "source": source, "archived": archived,
                    "app_thread": source in APP_SOURCES, "foreign_writer": False}
             if state == "not_loaded":
                 home = _codex_home(connection, codex_home)
-                if not home or not os.path.isabs(home):
-                    # Cannot prove nobody else writes this thread: treat as owned elsewhere.
+                locks = os.path.join(home, "thread-writer-locks") if home and os.path.isabs(home) else None
+                if not locks or not os.path.isdir(locks):
+                    # Cannot prove nobody else writes this thread (unknown home, or the
+                    # lock folder is not where it is expected): fail closed.
                     out["foreign_writer"] = True
                     out["lock_unchecked"] = True
                 else:
-                    out["foreign_writer"] = os.path.lexists(
-                        os.path.join(home, "thread-writer-locks", thread_id + ".lock"))
+                    out["foreign_writer"] = os.path.lexists(os.path.join(locks, thread_id + ".lock"))
             return out
         except Exception:
             return {"state": "unknown"}
@@ -203,12 +239,12 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
 def describe(facts: dict[str, Any]) -> dict[str, Any]:
     """Plain-language sender note for a queued message, from probe() facts."""
     state = facts.get("state")
-    if facts.get("archived"):
+    if facts.get("archived") is True:
         key = "archived"
     elif state == "busy":
         key = "busy"
     elif state == "not_loaded":
-        if facts.get("foreign_writer"):
+        if facts.get("foreign_writer") and not facts.get("lock_unchecked"):
             key = "foreign_writer"
         elif facts.get("app_thread"):
             key = "not_loaded_app"
@@ -219,35 +255,47 @@ def describe(facts: dict[str, Any]) -> dict[str, Any]:
     return {"recipient_state": "archived" if key == "archived" else state, "note": STATE_NOTES[key]}
 
 
+def wake_candidate(facts: dict[str, Any]) -> bool:
+    """True when wake() should be tried: an unloaded app thread not known to be archived or held by another process."""
+    return (facts.get("state") == "not_loaded" and bool(facts.get("app_thread"))
+            and facts.get("archived") is not True
+            and not (facts.get("foreign_writer") and not facts.get("lock_unchecked")))
+
+
 def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
-         codex_home: str | None = None) -> dict[str, Any]:
+         codex_home: str | None = None, deadline: float | None = None) -> dict[str, Any]:
     """Resume one daemon-owned, unloaded, unarchived Codex app thread so it drains its queue.
 
-    Mirrors `codex queue --resume` ("After queueing, try to resume the thread
+    Like `codex queue --resume` ("After queueing, try to resume the thread
     on the local daemon ... A failed resume produces a warning"): one
     thread/resume with excludeTurns, no turn/start, no queue method, no retry.
 
     Gate (re-checked on the same connection, just before the resume):
       - the thread must read back as notLoaded (loaded threads drain by themselves);
-      - not archived;
+      - archived must be known to be false (an absent field is unknown: skipped);
       - source is a desktop-app source (never CLI, tmux, exec, sub-agent);
-      - no writer lock file for it (a lock on an unloaded thread means another
-        process writes it, the check codex_peer_delivery.deliver uses).
+      - the writer-lock folder exists and holds no lock file for it (a lock on
+        an unloaded thread means another process writes it; a missing folder
+        means the lock cannot be ruled out).
     status: woken | skipped (reason) | failed (reason). Never raises; a
     non-woken result leaves the queued message exactly as it was.
     """
     def act(connection: Any) -> dict[str, Any]:
-        facts = probe(thread_id, client=connection, codex_home=codex_home)
+        facts = probe(thread_id, client=connection, codex_home=codex_home,
+                      timeout=WAKE_READ_TIMEOUT, deadline=deadline)
         if facts["state"] != "not_loaded":
             return {"status": "skipped", "reason": f"recipient is {facts['state']}, nothing to wake"}
-        if facts.get("archived"):
+        if facts.get("archived") is True:
             return {"status": "skipped", "reason": "recipient thread is archived"}
+        if facts.get("archived") is None:
+            return {"status": "skipped", "reason": "cannot tell whether the recipient thread is archived"}
         if not facts.get("app_thread"):
             return {"status": "skipped", "reason": "recipient is not a desktop-app thread (CLI or tmux sessions are never resumed)"}
         if facts.get("foreign_writer"):
             return {"status": "skipped", "reason": "another process holds the thread's writer lock (or the lock cannot be checked)"}
         try:
-            response = connection.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+            response = _request(connection, "thread/resume", {"threadId": thread_id, "excludeTurns": True},
+                                WAKE_RESUME_TIMEOUT, deadline)
             thread = response.get("thread") if isinstance(response, dict) else None
             if not isinstance(thread, dict) or thread.get("id") != thread_id:
                 raise ValueError("thread/resume returned a different or malformed thread")
@@ -263,6 +311,60 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
     if result.get("status") not in {"woken", "skipped", "failed"}:
         return {"status": "failed", "reason": result.get("reason", "wake unavailable")}
     return {"status": result["status"], "reason": result.get("reason")} if result.get("reason") else {"status": result["status"]}
+
+
+def send_and_wake(thread_id: str, text: str, client_id: str, runtime: Runtime | None = None, *,
+                  client: Any = None, wake_skip: str | None = None, receipt: bool = False,
+                  codex_home: str | None = None) -> dict[str, Any]:
+    """Queue once and, for an idle unloaded app thread, wake it; all on one app-server connection.
+
+    Order: read the recipient state (bounded), queue, then wake (bounded). The
+    state is read before queueing because a loaded idle thread starts a turn the
+    moment the item lands, which would read as busy afterwards. Queueing is the
+    only step that decides the result: a failed or timed-out state read or wake
+    never changes it, and the wake is skipped ("timeout") when the budget is
+    spent, so the caller always gets its answer well inside the CLI's timeout.
+
+    receipt=True (an ACK or reply receipt) only queues: no state read, no wake.
+    wake_skip is the reason a wake was switched off (--no-wake, config).
+    """
+    try:
+        identity = _identity(thread_id, text, client_id)
+    except Exception as exc:
+        return _failed(exc)
+    deadline = _now() + SEND_BUDGET
+
+    def act(connection: Any) -> dict[str, Any]:
+        facts: dict[str, Any] = {"state": "unknown"}
+        if not receipt:
+            try:
+                facts = probe(thread_id, client=connection, codex_home=codex_home,
+                              timeout=PROBE_TIMEOUT, deadline=deadline)
+            except Exception:
+                facts = {"state": "unknown"}
+        result = enqueue(thread_id, text, client_id, client=connection)
+        if receipt or result.get("status") != "queued":
+            return result
+        result = {**result, **describe(facts)}
+        if wake_candidate(facts):
+            if wake_skip:
+                result["wake"] = {"status": "skipped", "reason": wake_skip}
+            elif deadline - _now() < WAKE_READ_TIMEOUT + WAKE_RESUME_TIMEOUT:
+                result["wake"] = {"status": "skipped", "reason": "timeout"}
+                result["note"] += "; wake skipped: timeout, the message stays queued"
+            else:
+                try:
+                    result["wake"] = wake(thread_id, client=connection, codex_home=codex_home, deadline=deadline)
+                except Exception as exc:
+                    result["wake"] = {"status": "failed", "reason": str(exc)}
+                status = result["wake"]["status"]
+                if status == "woken":
+                    result["note"] = "queued; recipient was idle and not loaded, woke it on the shared Codex daemon so it runs now"
+                elif status == "failed":
+                    result["note"] += "; wake failed (" + str(result["wake"].get("reason")) + "), the message stays queued"
+        return result
+
+    return {**_with_client(act, runtime, client), **identity}
 
 
 def queued_client_ids(thread_id: str, runtime: Runtime | None = None, *,

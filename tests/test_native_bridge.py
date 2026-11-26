@@ -2027,6 +2027,11 @@ class SteerDaemonTests(unittest.TestCase):
             patcher = patch.object(bridge_codex, name, fake)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # send_and_wake opens one connection first: hand it a dead stub so no app-server is ever reached
+        # (the state read then fails and is ignored, as in production).
+        patcher = patch.object(bridge_codex, "_with_client", lambda action, runtime, client: action(object()))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.assertTrue(forbidden)
 
     def tearDown(self):

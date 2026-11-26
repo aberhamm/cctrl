@@ -500,6 +500,7 @@ class Store:
                 # NULL is read as 'queue', so rows written before steering are untouched.
                 db.execute("ALTER TABLE messages ADD COLUMN delivery TEXT")
             # The confirm tick selects on these four columns; without it every tick reads the whole table.
+            db.execute("CREATE INDEX IF NOT EXISTS messages_sender_status ON messages(sender, status, created)")
             db.execute("CREATE INDEX IF NOT EXISTS messages_confirm ON messages(dispatcher, delivery, status, created)")
         os.chmod(path, 0o600)
 
@@ -659,6 +660,10 @@ class Store:
         """Append an audit event without touching the message status."""
         with self.db() as db:
             db.execute("INSERT INTO events(id,at,kind,detail) VALUES (?,?,?,?)", (mid, time.time(), kind, json.dumps(detail)))
+
+    def has_event(self, mid, kind):
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM events WHERE id=? AND kind=? LIMIT 1", (mid, kind)).fetchone() is not None
 
     def queued_identity(self, mid):
         """Queue ID of the native submission this bridge itself persisted, if any."""
@@ -975,36 +980,22 @@ class Daemon:
     def deliver_codex(self, thread_id, text, mid):
         """Queue once, tell the sender what state the recipient is in, and wake a daemon-owned app thread.
 
-        The state is read before queueing (a loaded idle thread starts a turn
-        the moment the item lands, which would read as busy afterwards). Every
-        probe or wake failure is non-fatal: the queue result is never changed
-        by it beyond the extra fields.
+        Everything runs on one app-server connection inside a fixed time budget
+        (bridge_codex.send_and_wake). The state is read before queueing, and
+        every probe or wake failure is non-fatal: the queue result is never
+        changed by it beyond the extra fields. A receipt (ACK or reply
+        notice) is only queued: it never wakes its recipient, it waits in the
+        queue until that thread next loads.
         """
         import bridge_codex
-        try:
-            facts = bridge_codex.probe(thread_id)
-        except Exception:
-            facts = {"state": "unknown"}
-        result = bridge_codex.enqueue(thread_id, text, mid)
-        if result.get("status") != "queued":
-            return result
-        result = {**result, **bridge_codex.describe(facts)}
-        if facts.get("state") == "not_loaded" and facts.get("app_thread") and not facts.get("archived") and not facts.get("foreign_writer"):
-            if mid in getattr(self, "no_wake", ()):
-                result["wake"] = {"status": "skipped", "reason": "--no-wake"}
+        receipt = text.startswith(RECEIPT_PREFIX)
+        skip = None
+        if not receipt:
+            if self.store.has_event(mid, "no-wake"):
+                skip = "--no-wake"
             elif not wake_on_send_enabled():
-                result["wake"] = {"status": "skipped", "reason": "messaging.codex.wakeOnSend is false"}
-            else:
-                try:
-                    result["wake"] = bridge_codex.wake(thread_id)
-                except Exception as exc:
-                    result["wake"] = {"status": "failed", "reason": str(exc)}
-            status = result["wake"]["status"]
-            if status == "woken":
-                result["note"] = "queued; recipient was idle and not loaded, woke it on the shared Codex daemon so it runs now"
-            elif status == "failed":
-                result["note"] += "; wake failed (" + str(result["wake"].get("reason")) + "), the message stays queued"
-        return result
+                skip = "messaging.codex.wakeOnSend is false"
+        return bridge_codex.send_and_wake(thread_id, text, mid, wake_skip=skip, receipt=receipt)
 
     @staticmethod
     def outcome(result):
@@ -1027,7 +1018,8 @@ class Daemon:
         # not sent. A duplicate client id always returns its existing receipt.
         mid, _ = self.store.create(self.who, recipient, body, reply_to, mid, envelope=envelope_from_request(envelope, self.who), delivery=delivery)
         if wake is False:
-            self.__dict__.setdefault("no_wake", set()).add(mid)
+            # Persisted, so a daemon restart between here and the dispatch still honours it.
+            self.store.note(mid, "no-wake")
         self.dispatch(mid)
         return self.store.get(mid, self.who)
 
@@ -1434,34 +1426,53 @@ class Daemon:
                     db.execute("DELETE FROM ownership WHERE actor=? AND pid=?", (self.who, os.getpid()))
 
 
+# `bridge status` checks at most this many recipient threads (most recently written first).
+STALE_MAX_THREADS = 50
+
+
 def stale_queued(store, who, now=None, runtime=None, client=None):
     """This sender's Codex messages still in the recipient's native queue past the warn threshold (read-only).
 
-    The ledger keeps status `queued` after the recipient consumes a message, so
-    each candidate is checked against the recipient's real queue
-    (thread/queue/list). A recipient whose queue cannot be read is counted in
-    `unchecked`, never reported as stuck.
+    The ledger keeps status `queued` after the recipient consumes a message,
+    so the ledger cannot say which rows are stuck: the recipient's real queue
+    (thread/queue/list) does. Candidates are therefore grouped by recipient
+    thread, each queue is read once, and the ledger rows are matched against
+    it. Nothing is cut off by age order, so any number of old rows cannot hide
+    a stuck one. Rows already handled (ACKed or replied) are left out in SQL.
+    A recipient whose queue cannot be read is counted in `unchecked` (rows),
+    never reported as stuck; threads beyond STALE_MAX_THREADS are counted in
+    `threads_not_checked`.
     """
     import bridge_codex
     minutes = queued_warn_minutes()
     now = time.time() if now is None else now
+    where = ("sender=? AND kind='message' AND status='queued' AND received IS NULL AND replied IS NULL "
+             "AND recipient LIKE 'codex:%' AND created<=?")
+    args = (who, now - minutes * 60)
     with store.db() as db:
-        rows = [dict(r) for r in db.execute(
-            "SELECT id,recipient,created FROM messages WHERE sender=? AND kind='message' AND status='queued' "
-            "AND recipient LIKE 'codex:%' AND created<=? ORDER BY created LIMIT 200", (who, now - minutes * 60))]
-    queues, items, unchecked = {}, [], 0
-    for row in rows:
-        thread = row["recipient"].split(":", 1)[1]
-        if thread not in queues:
-            queues[thread] = bridge_codex.queued_client_ids(thread, runtime, client=client)
-        if queues[thread] is None:
-            unchecked += 1
-        elif row["id"] in queues[thread]:
-            note = store.get(row["id"], who).get("note")
-            items.append({"id": row["id"], "recipient": row["recipient"], "queued_at": row["created"],
-                          "age_minutes": round((now - row["created"]) / 60, 1),
-                          **({"note": note} if note else {})})
+        threads = [r[0] for r in db.execute(
+            f"SELECT recipient FROM messages WHERE {where} GROUP BY recipient ORDER BY MAX(created) DESC LIMIT ?",
+            args + (STALE_MAX_THREADS + 1,))]
+        skipped = max(len(threads) - STALE_MAX_THREADS, 0)
+        threads = threads[:STALE_MAX_THREADS]
+        rows = {t: [dict(r) for r in db.execute(
+            f"SELECT id,recipient,created FROM messages WHERE {where} AND recipient=? ORDER BY created", args + (t,))]
+            for t in threads}
+    items, unchecked = [], 0
+    for recipient, candidates in rows.items():
+        queued = bridge_codex.queued_client_ids(recipient.split(":", 1)[1], runtime, client=client)
+        if queued is None:
+            unchecked += len(candidates)
+            continue
+        for row in candidates:
+            if row["id"] in queued:
+                note = store.get(row["id"], who).get("note")
+                items.append({"id": row["id"], "recipient": row["recipient"], "queued_at": row["created"],
+                              "age_minutes": round((now - row["created"]) / 60, 1),
+                              **({"note": note} if note else {})})
+    items.sort(key=lambda i: i["queued_at"])
     return {"actor": who, "threshold_minutes": minutes, "still_queued": items, "unchecked": unchecked,
+            "threads_not_checked": skipped,
             "note": "still_queued items are in the recipient's Codex queue and have not run yet; "
                     "never resend them (that duplicates the message)"}
 
@@ -1739,7 +1750,18 @@ def main(argv=None):
                             request["delivery"] = "steer"
                         if getattr(args, "no_wake", False):
                             request["wake"] = False
-                    response = rpc(row, request)
+                    sent_id = None
+                    if args.command in {"send", "reply"}:
+                        key = "id" if args.command == "send" else "reply_id"
+                        # Fix the id here so a timeout can still tell the sender which message to look up.
+                        sent_id = request.setdefault(key, str(uuid.uuid4()))
+                    try:
+                        response = rpc(row, request)
+                    except (OSError, ValueError) as exc:
+                        if sent_id is None:
+                            raise
+                        raise ValueError(f"{exc}; the message may already be queued as {sent_id}: "
+                                         f"run `cctrl bridge status {sent_id}` and do not resend") from exc
                     if not response.get("ok"):
                         print(json.dumps(response))
                         return 1
