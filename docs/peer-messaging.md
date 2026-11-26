@@ -397,39 +397,66 @@ blocks the send; the note is just missing.
 that are still in the recipient's native queue after `messaging.codex.queuedWarnMinutes`
 (default 10). It checks each recipient's real queue (`thread/queue/list`, read
 only), because the ledger keeps `queued` after the recipient has consumed the
-message. A recipient whose queue cannot be read is counted in `unchecked`, not
-reported as stuck. Do not resend a listed item: the original is still queued and
+message. The ledger rows are grouped by recipient thread and matched against
+that queue, so any number of old consumed rows cannot hide a stuck one; rows
+already ACKed or replied are skipped. At most 50 recipient threads are checked
+per call (most recently written first; the rest are counted in
+`threads_not_checked`). A recipient whose queue cannot be read is counted in
+`unchecked`, not reported as stuck. Do not resend a listed item: the original is still queued and
 a resend runs twice.
 
 **Wake.** After a successful queue the sender's daemon calls `thread/resume`
-(with `excludeTurns`) on the recipient, once, exactly as `codex queue --resume`
-does ("After queueing, try to resume the thread on the local daemon ... A failed
-resume produces a warning and the command still succeeds"). It happens only
-when all of these hold, re-checked on the same connection just before the call:
+(with `excludeTurns`) on the recipient, once, like `codex queue --resume`
+("After queueing, try to resume the thread on the local daemon ... A failed
+resume produces a warning and the command still succeeds"), but behind a
+stricter gate. It happens only when all of these hold, re-checked on the same
+connection just before the call:
 
 - the thread reads back `notLoaded` (a loaded thread drains by itself);
-- it is not archived;
+- it is known not to be archived (`archived` is `false` in the `thread/read`
+  answer; a response without that field counts as unknown and is not woken);
 - its `source` is a desktop-app source (`vscode`, `appServer`); CLI, exec,
   tmux and sub-agent threads are never resumed;
-- no `thread-writer-locks/<thread>.lock` file exists in the server's Codex home
-  (an unloaded thread with a lock is written by another process). If the Codex
-  home cannot be determined the wake is skipped.
+- the server's Codex home has a `thread-writer-locks` folder and it holds no
+  `<thread>.lock` file for it (an unloaded thread with a lock is written by
+  another process). If the Codex home cannot be determined, or the folder is
+  missing or not where expected, the lock cannot be ruled out and the wake is
+  skipped (fail closed).
 
-A wake that fails or is skipped is not an error: the message stays queued, the
-result carries `wake: {status, reason}`, and the note says `wake failed`.
+A wake that fails or is skipped is not an error: the message stays queued and
+the result carries `wake: {status, reason}`. The note differs by case. A failed
+wake appends `; wake failed (REASON), the message stays queued`. A wake skipped
+because the time budget ran out sets `wake: {status: skipped, reason: timeout}`
+and appends `; wake skipped: timeout, the message stays queued`. Any other
+skip (`--no-wake`, config, a re-check that said no) only sets the `wake` field
+and leaves the note as it was.
+
+**Time budget.** The state read, the queue call and the wake share one app-server
+connection and one 35 s budget, well inside the CLI's 45 s wait. The state read
+and the wake's re-read get 3 s each, the resume 8 s, each capped by what is
+left. The wake is only tried while that much budget remains. If the daemon still
+does not answer in time, `bridge send` and `bridge reply` print the message ID
+and say it may already be queued: check `bridge status ID`, do not resend.
+
+**Receipts.** The receipt a recipient's ACK or reply sends back is only
+queued, never woken, and carries no state note. It waits in the sender's queue
+until that thread next loads, and `--no-wake` is not needed for it.
 
 **Why this cannot create a second writer.** The wake adds no writer beyond the
 one a loaded thread already has. The shared app server is the only process asked
 to load the thread, and only when the writer lock check shows no other process
 holds it; a thread that is already loaded is skipped. Both outcomes match the
 earlier desktop adapter (`lib/codex_peer_delivery.py`, `deliver`), which uses
-the same lock-file plus `thread/loaded/list` gate before `thread/resume`. The
+the same writer-lock check before `thread/resume`; the wake does not call
+`thread/loaded/list`, it asks `thread/read` for the load state instead. The
 wake never calls `turn/start`, `turn/steer`, `turn/interrupt` or a queue
 method, so it starts no turn itself: the server runs the queued item. The one
 residual race (a CLI opening the thread between the check and the resume) is
 arbitrated by the server's own writer lock, not by cctrl.
 
-**Controls.** `bridge send|reply --no-wake` skips the wake for one message.
+**Controls.** `bridge send|reply --no-wake` skips the wake for one message. The
+choice is recorded in the ledger before dispatch (a `no-wake` event), so it
+survives a daemon restart in the middle of a send.
 `messaging.codex.wakeOnSend` (JSON boolean, default `true`) turns it off
 everywhere. A bridge daemon started before this change keeps its old behaviour
 (no wake, no notes) until it is restarted with `cctrl bridge stop`.
