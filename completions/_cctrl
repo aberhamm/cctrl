@@ -437,7 +437,7 @@ _cctrl() {
                 )
                 _describe 'native bridge commands' bridge_cmds
             else
-                _arguments '--json[Machine-readable result]' '--id[Idempotent client UUID]:UUID:' '--steer[Steer into the recipient running turn (Codex app threads only)]' '--accept-steer[Enable and accept steering]' '--steer-from[Only these senders may steer]:actor:' '*:target or message:'
+                _arguments '--json[Machine-readable result]' '--id[Idempotent client UUID]:UUID:' '--steer[Steer into the recipient running turn (Codex app threads only)]' '--no-wake[Do not wake an idle unloaded Codex app recipient after queueing]' '--accept-steer[Enable and accept steering]' '--steer-from[Only these senders may steer]:actor:' '*:target or message:'
             fi
             ;;
         peer)

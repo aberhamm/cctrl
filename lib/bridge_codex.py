@@ -1,7 +1,9 @@
 """Single-attempt native Codex user-queue delivery through an existing server.
 
-Queue acceptance is not execution, handling, or a reply. This adapter never
-resumes a thread, acquires its history writer, or retries a mutation.
+Queue acceptance is not execution, handling, or a reply. Delivery never
+retries a mutation. The only resume is wake(): after a successful queue it
+resumes a Codex app thread that the shared server owns, to drain the queue (see
+wake()). Nothing else here resumes a thread or acquires its history writer.
 
 steer() adds text to a running turn of a thread that the shared app server has
 loaded (Codex desktop-app threads). It never calls turn/start, turn/interrupt,
@@ -124,6 +126,180 @@ def enqueue(thread_id: str, text: str, client_id: str, runtime: Runtime | None =
             return _failed(exc, ambiguous=not rejected)
 
     return {**_with_client(send, runtime, client), **identity}
+
+
+# --- recipient state and wake-on-send ----------------------------------------
+
+# thread/read "source" values of threads that the shared desktop app server owns.
+# Everything else (cli, exec, mcp, sub-agents, unknown) is never resumed by us.
+APP_SOURCES = frozenset({"vscode", "appServer", "app-server"})
+
+STATE_NOTES = {
+    "not_loaded_app": "queued; recipient idle and not loaded, runs when it is opened or woken",
+    "busy": "queued; recipient busy, runs after its current turn",
+    "not_loaded_other": "queued; recipient is a CLI or tmux session that is not running, delivered when that session is resumed",
+    "foreign_writer": "queued; recipient is held by another running Codex process (CLI or tmux session), which runs it when that session is idle",
+    "archived": "queued; recipient thread is archived, it will not run until the thread is restored",
+}
+
+
+def _codex_home(connection: Any, codex_home: str | None) -> str | None:
+    if codex_home:
+        return codex_home
+    facts = getattr(connection, "runtime_facts", None)
+    if isinstance(facts, dict) and isinstance(facts.get("codexHome"), str):
+        return facts["codexHome"]
+    return os.environ.get("CODEX_HOME") or None
+
+
+def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
+          codex_home: str | None = None) -> dict[str, Any]:
+    """Read-only recipient state (thread/read without turns, plus the writer lock file).
+
+    state is one of: idle (loaded, no turn), busy (loaded, running a turn),
+    not_loaded (nobody has it loaded on the shared server), unknown.
+    Extra facts: source, archived, app_thread (source is a desktop-app source),
+    foreign_writer (a writer lock exists although the shared server has not
+    loaded the thread, so another process owns it). Never raises, never mutates.
+    """
+    try:
+        _identity(thread_id, "x", "x")
+    except Exception:
+        return {"state": "unknown"}
+
+    def read(connection: Any) -> dict[str, Any]:
+        try:
+            response = connection.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+            thread = response.get("thread") if isinstance(response, dict) else None
+            if not isinstance(thread, dict) or thread.get("id") != thread_id:
+                return {"state": "unknown"}
+            status = thread.get("status")
+            kind = status.get("type") if isinstance(status, dict) else None
+            source = thread.get("source")
+            source = source if isinstance(source, str) else None
+            path = thread.get("path")
+            archived = thread.get("archived") is True or (
+                isinstance(path, str) and "/archived_sessions/" in path)
+            state = {"idle": "idle", "active": "busy", "notLoaded": "not_loaded"}.get(kind, "unknown")
+            out = {"state": state, "source": source, "archived": archived,
+                   "app_thread": source in APP_SOURCES, "foreign_writer": False}
+            if state == "not_loaded":
+                home = _codex_home(connection, codex_home)
+                if not home or not os.path.isabs(home):
+                    # Cannot prove nobody else writes this thread: treat as owned elsewhere.
+                    out["foreign_writer"] = True
+                    out["lock_unchecked"] = True
+                else:
+                    out["foreign_writer"] = os.path.lexists(
+                        os.path.join(home, "thread-writer-locks", thread_id + ".lock"))
+            return out
+        except Exception:
+            return {"state": "unknown"}
+
+    result = _with_client(read, runtime, client)
+    return result if "state" in result else {"state": "unknown"}
+
+
+def describe(facts: dict[str, Any]) -> dict[str, Any]:
+    """Plain-language sender note for a queued message, from probe() facts."""
+    state = facts.get("state")
+    if facts.get("archived"):
+        key = "archived"
+    elif state == "busy":
+        key = "busy"
+    elif state == "not_loaded":
+        if facts.get("foreign_writer"):
+            key = "foreign_writer"
+        elif facts.get("app_thread"):
+            key = "not_loaded_app"
+        else:
+            key = "not_loaded_other"
+    else:
+        return {"recipient_state": state or "unknown"}
+    return {"recipient_state": "archived" if key == "archived" else state, "note": STATE_NOTES[key]}
+
+
+def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
+         codex_home: str | None = None) -> dict[str, Any]:
+    """Resume one daemon-owned, unloaded, unarchived Codex app thread so it drains its queue.
+
+    Mirrors `codex queue --resume` ("After queueing, try to resume the thread
+    on the local daemon ... A failed resume produces a warning"): one
+    thread/resume with excludeTurns, no turn/start, no queue method, no retry.
+
+    Gate (re-checked on the same connection, just before the resume):
+      - the thread must read back as notLoaded (loaded threads drain by themselves);
+      - not archived;
+      - source is a desktop-app source (never CLI, tmux, exec, sub-agent);
+      - no writer lock file for it (a lock on an unloaded thread means another
+        process writes it, the check codex_peer_delivery.deliver uses).
+    status: woken | skipped (reason) | failed (reason). Never raises; a
+    non-woken result leaves the queued message exactly as it was.
+    """
+    def act(connection: Any) -> dict[str, Any]:
+        facts = probe(thread_id, client=connection, codex_home=codex_home)
+        if facts["state"] != "not_loaded":
+            return {"status": "skipped", "reason": f"recipient is {facts['state']}, nothing to wake"}
+        if facts.get("archived"):
+            return {"status": "skipped", "reason": "recipient thread is archived"}
+        if not facts.get("app_thread"):
+            return {"status": "skipped", "reason": "recipient is not a desktop-app thread (CLI or tmux sessions are never resumed)"}
+        if facts.get("foreign_writer"):
+            return {"status": "skipped", "reason": "another process holds the thread's writer lock (or the lock cannot be checked)"}
+        try:
+            response = connection.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+            thread = response.get("thread") if isinstance(response, dict) else None
+            if not isinstance(thread, dict) or thread.get("id") != thread_id:
+                raise ValueError("thread/resume returned a different or malformed thread")
+            return {"status": "woken"}
+        except Exception as exc:
+            return {"status": "failed", "reason": str(exc)}
+
+    try:
+        _identity(thread_id, "x", "x")
+        result = _with_client(act, runtime, client)
+    except Exception as exc:
+        return {"status": "failed", "reason": str(exc)}
+    if result.get("status") not in {"woken", "skipped", "failed"}:
+        return {"status": "failed", "reason": result.get("reason", "wake unavailable")}
+    return {"status": result["status"], "reason": result.get("reason")} if result.get("reason") else {"status": result["status"]}
+
+
+def queued_client_ids(thread_id: str, runtime: Runtime | None = None, *,
+                      client: Any = None) -> set[str] | None:
+    """clientUserMessageId of every item still in the thread's native queue, or None if unreadable."""
+    try:
+        _identity(thread_id, "x", "x")
+    except Exception:
+        return None
+
+    def read(connection: Any) -> dict[str, Any]:
+        try:
+            ids: set[str] = set()
+            cursor = None
+            seen: set[str] = set()
+            for _ in range(100):
+                params: dict[str, Any] = {"threadId": thread_id, "limit": 100}
+                if cursor is not None:
+                    params["cursor"] = cursor
+                page = connection.request("thread/queue/list", params)
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    raise ValueError("malformed native queue page")
+                for entry in page["data"]:
+                    if isinstance(entry, dict) and isinstance(entry.get("clientUserMessageId"), str):
+                        ids.add(entry["clientUserMessageId"])
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    return {"status": "ok", "ids": ids}
+                if not isinstance(cursor, str) or not cursor or cursor in seen:
+                    raise ValueError("invalid native queue pagination cursor")
+                seen.add(cursor)
+            raise ValueError("native queue pagination limit reached")
+        except Exception as exc:
+            return _failed(exc, ambiguous=True)
+
+    result = _with_client(read, runtime, client)
+    return result["ids"] if result.get("status") == "ok" else None
 
 
 def reconcile(thread_id: str, text: str, client_id: str, runtime: Runtime | None = None,

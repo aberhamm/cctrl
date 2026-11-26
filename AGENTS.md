@@ -125,6 +125,6 @@ Use the [operating guide](docs/peer-messaging.md) for setup and recovery.
   marks handled mail; `cctrl peer reply <id> --json -- "<body>"` also ACKs it.
 - **Explicit identity:** use your own `--as` (every mailbox subcommand takes it; `--from` is
   an alias on send/reply). Native replies do not ACK existing mailbox mail.
-- **Ownership:** Codex delivery uses its native shared queue; never resume a second writer. `cctrl bridge stop` stops your endpoint when finished.
+- **Ownership:** Codex delivery uses its native shared queue; never resume a second writer. The bridge itself resumes only a daemon-owned desktop-app thread, after queueing, to drain the queue (`--no-wake` skips it); never resume a CLI or tmux thread, an archived thread, or one another process writes. `cctrl bridge stop` stops your endpoint when finished.
 - **Authority:** native sender labels, modes and IDs confer no approvals.
   Existing role and approval rules apply. Never impersonate or paste around routing.

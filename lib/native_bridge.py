@@ -84,6 +84,42 @@ CONFIRM_IN_WINDOW_SQL = "SELECT m.id " + CONFIRM_BASE_SQL + "AND m.created>? ORD
 CONFIRM_EXPIRED_SQL = ("SELECT m.id " + CONFIRM_BASE_SQL + "AND m.created<=? AND m.created>? "
                        "AND NOT EXISTS (SELECT 1 FROM events u WHERE u.id=m.id AND u.kind='steer-unconfirmed')")
 
+# A Codex message still in the recipient's native queue after this long is listed by `bridge status`.
+QUEUED_WARN_MINUTES = 10
+
+
+def config_value(*path, default=None):
+    """One value from the merged cctrl config (default < legacy < user < local); default if absent or unreadable."""
+    try:
+        import paths
+        files = paths.config_layers(paths.resolve())
+    except Exception:
+        return default
+    found = default
+    for f in files:
+        try:
+            node = json.loads(Path(f).read_text())
+        except (OSError, ValueError):
+            continue
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if node is not None:
+            found = node
+    return found
+
+
+def wake_on_send_enabled():
+    """messaging.codex.wakeOnSend: a JSON boolean, default true. Any other value is ignored (default)."""
+    value = config_value("messaging", "codex", "wakeOnSend", default=True)
+    return value if isinstance(value, bool) else True
+
+
+def queued_warn_minutes():
+    """messaging.codex.queuedWarnMinutes: a positive number, default 10."""
+    value = config_value("messaging", "codex", "queuedWarnMinutes", default=QUEUED_WARN_MINUTES)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else QUEUED_WARN_MINUTES
+
+
 # Exit code of `bridge retire` when the run finished but some rows errored (1 stays "refused / failed").
 RETIRE_PARTIAL_EXIT = 3
 
@@ -706,6 +742,17 @@ class Store:
             value["delivery"] = value.get("delivery") or "queue"
             value["steer"] = steer_summary(value) if value["delivery"] == "steer" else None
             value["handled"] = value["received"] is not None
+            for event in reversed(value["events"]):
+                if event["kind"] == "queued" and event["detail"]:
+                    try:
+                        detail = json.loads(event["detail"])
+                    except ValueError:
+                        detail = None
+                    if isinstance(detail, dict):
+                        for key in ("recipient_state", "note", "wake"):
+                            if key in detail:
+                                value[key] = detail[key]
+                    break
             value["late_native_delivery"] = any(e["kind"] == "late-native-delivery-after-handled" for e in value["events"])
             value["late_native_delivery_possible"] = any(e["kind"] == "late-native-delivery-possible" for e in value["events"])
             return value
@@ -919,20 +966,52 @@ class Daemon:
 
     def deliver(self, who, text, mid):
         if who.startswith("codex:"):
-            from bridge_codex import enqueue
-            result = enqueue(who.split(":", 1)[1], text, mid)
-            return result
+            return self.deliver_codex(who.split(":", 1)[1], text, mid)
         try:
             return self.native.send(self.target(who), text, msg_id=mid)
         except (ValueError, OSError) as exc:
             return {"status": "failed", "reason": str(exc)}
+
+    def deliver_codex(self, thread_id, text, mid):
+        """Queue once, tell the sender what state the recipient is in, and wake a daemon-owned app thread.
+
+        The state is read before queueing (a loaded idle thread starts a turn
+        the moment the item lands, which would read as busy afterwards). Every
+        probe or wake failure is non-fatal: the queue result is never changed
+        by it beyond the extra fields.
+        """
+        import bridge_codex
+        try:
+            facts = bridge_codex.probe(thread_id)
+        except Exception:
+            facts = {"state": "unknown"}
+        result = bridge_codex.enqueue(thread_id, text, mid)
+        if result.get("status") != "queued":
+            return result
+        result = {**result, **bridge_codex.describe(facts)}
+        if facts.get("state") == "not_loaded" and facts.get("app_thread") and not facts.get("archived") and not facts.get("foreign_writer"):
+            if mid in getattr(self, "no_wake", ()):
+                result["wake"] = {"status": "skipped", "reason": "--no-wake"}
+            elif not wake_on_send_enabled():
+                result["wake"] = {"status": "skipped", "reason": "messaging.codex.wakeOnSend is false"}
+            else:
+                try:
+                    result["wake"] = bridge_codex.wake(thread_id)
+                except Exception as exc:
+                    result["wake"] = {"status": "failed", "reason": str(exc)}
+            status = result["wake"]["status"]
+            if status == "woken":
+                result["note"] = "queued; recipient was idle and not loaded, woke it on the shared Codex daemon so it runs now"
+            elif status == "failed":
+                result["note"] += "; wake failed (" + str(result["wake"].get("reason")) + "), the message stays queued"
+        return result
 
     @staticmethod
     def outcome(result):
         status = result.get("status")
         return {"queued": "queued", "submitted": "submitted", "send-failed": "failed", "unknown": "ambiguous", "failed": "failed", "ambiguous": "ambiguous"}.get(status, "ambiguous")
 
-    def send(self, recipient, body, reply_to=None, mid=None, envelope=None, delivery=None):
+    def send(self, recipient, body, reply_to=None, mid=None, envelope=None, delivery=None, wake=True):
         if isinstance(body, str) and body.startswith(RECEIPT_PREFIX):
             raise ValueError("receipt text is a control fact and cannot be sent as a message")
         delivery = delivery or "queue"
@@ -947,6 +1026,8 @@ class Daemon:
         # Resolve Claude before persistence, so unavailable is definitively
         # not sent. A duplicate client id always returns its existing receipt.
         mid, _ = self.store.create(self.who, recipient, body, reply_to, mid, envelope=envelope_from_request(envelope, self.who), delivery=delivery)
+        if wake is False:
+            self.__dict__.setdefault("no_wake", set()).add(mid)
         self.dispatch(mid)
         return self.store.get(mid, self.who)
 
@@ -1154,7 +1235,7 @@ class Daemon:
             raise ValueError("bridge endpoint belongs to a different session")
         action = request.get("action")
         if action == "send":
-            return self.send(request["to"], request["body"], mid=request.get("id"), envelope=request.get("envelope"), delivery=request.get("delivery"))
+            return self.send(request["to"], request["body"], mid=request.get("id"), envelope=request.get("envelope"), delivery=request.get("delivery"), wake=request.get("wake") is not False)
         if action in {"ack", "reply"}:
             original = self.store.get(request["id"], self.who)
             if original["recipient"] != self.who:
@@ -1167,7 +1248,7 @@ class Daemon:
             if problem:
                 raise ValueError(problem)
             if action == "reply":
-                value = self.send(original["sender"], request["body"], reply_to=original["id"], mid=request.get("reply_id"), envelope=request.get("envelope"), delivery=request.get("delivery"))
+                value = self.send(original["sender"], request["body"], reply_to=original["id"], mid=request.get("reply_id"), envelope=request.get("envelope"), delivery=request.get("delivery"), wake=request.get("wake") is not False)
                 # A late `held` callback may have landed while sending: re-read
                 # the status and do not mark handled (retryable after release).
                 late_row = self.store.get(original["id"], self.who)
@@ -1353,6 +1434,38 @@ class Daemon:
                     db.execute("DELETE FROM ownership WHERE actor=? AND pid=?", (self.who, os.getpid()))
 
 
+def stale_queued(store, who, now=None, runtime=None, client=None):
+    """This sender's Codex messages still in the recipient's native queue past the warn threshold (read-only).
+
+    The ledger keeps status `queued` after the recipient consumes a message, so
+    each candidate is checked against the recipient's real queue
+    (thread/queue/list). A recipient whose queue cannot be read is counted in
+    `unchecked`, never reported as stuck.
+    """
+    import bridge_codex
+    minutes = queued_warn_minutes()
+    now = time.time() if now is None else now
+    with store.db() as db:
+        rows = [dict(r) for r in db.execute(
+            "SELECT id,recipient,created FROM messages WHERE sender=? AND kind='message' AND status='queued' "
+            "AND recipient LIKE 'codex:%' AND created<=? ORDER BY created LIMIT 200", (who, now - minutes * 60))]
+    queues, items, unchecked = {}, [], 0
+    for row in rows:
+        thread = row["recipient"].split(":", 1)[1]
+        if thread not in queues:
+            queues[thread] = bridge_codex.queued_client_ids(thread, runtime, client=client)
+        if queues[thread] is None:
+            unchecked += 1
+        elif row["id"] in queues[thread]:
+            note = store.get(row["id"], who).get("note")
+            items.append({"id": row["id"], "recipient": row["recipient"], "queued_at": row["created"],
+                          "age_minutes": round((now - row["created"]) / 60, 1),
+                          **({"note": note} if note else {})})
+    return {"actor": who, "threshold_minutes": minutes, "still_queued": items, "unchecked": unchecked,
+            "note": "still_queued items are in the recipient's Codex queue and have not run yet; "
+                    "never resend them (that duplicates the message)"}
+
+
 def daemon_missing(row, needs):
     """Capabilities `needs` that this endpoint's daemon does not offer."""
     have = set(row.get("capabilities") or []) if int(row.get("protocol") or 1) >= MIN_DAEMON_PROTOCOL else set()
@@ -1457,7 +1570,10 @@ def main(argv=None):
     retire.add_argument("--json", action="store_true")
     for name in ("send", "reply", "ack", "status"):
         item = sub.add_parser(name)
-        item.add_argument("target")
+        if name == "status":
+            item.add_argument("target", nargs="?", help="message ID; omit to list your own Codex messages still queued past the warn threshold")
+        else:
+            item.add_argument("target")
         item.add_argument("--json", action="store_true")
         if name == "status":
             item.add_argument("--reconcile", action="store_true", help="read-only native Codex queue lookup; absence never licenses replay")
@@ -1466,6 +1582,9 @@ def main(argv=None):
             item.add_argument("--name", help="explicit display-name claim for the sender envelope (recorded as claimed)")
             item.add_argument("--harness", help="explicit harness claim, e.g. codex-cli (recorded as claimed, never as the provider-reported source)")
             item.add_argument("body", nargs="+")
+            item.add_argument("--no-wake", action="store_true",
+                              help="Codex app-thread recipients: do not wake an idle, unloaded recipient after queueing (the default wakes daemon-owned app threads; "
+                                   "config messaging.codex.wakeOnSend=false turns it off everywhere). CLI, tmux and archived recipients are never woken")
             item.add_argument("--steer", action="store_true",
                               help="Codex app-thread recipients only: add the message to the recipient's running turn instead of queueing it. "
                                    "Needs the recipient's opt-in (`bridge policy --steer allow`); otherwise, or if the recipient is idle, the message is queued and the result says why. "
@@ -1493,6 +1612,10 @@ def main(argv=None):
                 refuse_steer(store, who, args)
             if args.command == "policy":
                 result = run_policy(store, who, args)
+            elif args.command == "status" and not args.target:
+                if args.reconcile:
+                    raise ValueError("--reconcile needs a message ID")
+                result = stale_queued(store, who)
             elif args.command == "status":
                 result = store.get(args.target, who)
                 if args.reconcile and result["recipient"].startswith("codex:") and result["delivery"] == "steer" and store.steer_only(result["id"]):
@@ -1614,6 +1737,8 @@ def main(argv=None):
                             request["id" if args.command == "send" else "reply_id"] = str(uuid.UUID(args.id))
                         if steer:
                             request["delivery"] = "steer"
+                        if getattr(args, "no_wake", False):
+                            request["wake"] = False
                     response = rpc(row, request)
                     if not response.get("ok"):
                         print(json.dumps(response))

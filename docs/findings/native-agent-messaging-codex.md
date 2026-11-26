@@ -34,7 +34,7 @@ The installed binary generated an experimental `ClientRequest` schema with 180
 methods. It includes `turn/start` and `turn/steer`, but no request that joins
 an external process to the internal inter-agent mailbox. The native `thread/queue/add`
 input path is separate from that mailbox. The current cctrl bridge uses queued
-input through the connected server's native shared queue and never resumes a thread to acquire its writer.
+input through the connected server's native shared queue. It never resumes a thread to acquire a writer; its only resume is the optional wake after queueing, for a desktop-app thread the shared server owns (see [Wake on send](../peer-messaging.md#wake-on-send-and-what-the-sender-is-told)).
 
 The bridge submits exactly once with a persisted correlation ID:
 

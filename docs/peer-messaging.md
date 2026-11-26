@@ -275,8 +275,11 @@ recipient's admission policy. Held is not failed and must not be replayed.
 Codex input is submitted through the connected server's `thread/queue/add` API.
 The native shared queue store can wake an independent owner's idle queue when
 that provider build supports it. Queue acceptance does not establish consumption
-by every CLI or extension. The bridge never resumes a running CLI thread or
-replaces its history writer. Existing same-tree collaboration and exposed desktop tools remain
+by every CLI or extension. The bridge never resumes a CLI or tmux thread, a
+thread another process writes, or an archived thread. It does resume one kind of
+thread: a Codex desktop-app thread the shared app server owns, after queueing,
+to drain the queue (see [Wake on send](#wake-on-send-and-what-the-sender-is-told)).
+Existing same-tree collaboration and exposed desktop tools remain
 usable for targets they actually support; independently launched CLI sessions
 do not share an internal collaboration tree.
 
@@ -366,6 +369,70 @@ outcome proves: `already_consumed` adds `late-native-delivery-after-handled`
 `late-native-delivery-possible` (`late_native_delivery_possible: true`, the item
 may still surface later as user input). Each marker is written once; neither
 marker changes handling, and neither can remove text the model already received.
+
+## Wake on send, and what the sender is told
+
+Queueing alone runs nothing: only a Codex process that has the recipient thread
+loaded takes items off its queue, and the shared app server unloads idle threads
+that nobody is viewing. A message to such a thread used to wait, sometimes for
+a day, until someone opened it.
+
+**What the send result says.** A Codex send that ends `queued` carries
+`recipient_state` and, when the recipient will not run it right away, a plain
+`note`:
+
+| Recipient when you sent | `note` |
+|---|---|
+| desktop-app thread, idle, not loaded | `queued; recipient idle and not loaded, runs when it is opened or woken` (replaced by a "woke it" note when the wake worked) |
+| running a turn | `queued; recipient busy, runs after its current turn` |
+| CLI or tmux session that is not running | `queued; recipient is a CLI or tmux session that is not running, delivered when that session is resumed` |
+| held by another running Codex process | `queued; recipient is held by another running Codex process ...` |
+| archived | `queued; recipient thread is archived, it will not run until the thread is restored` |
+| loaded and idle | no note: it starts at once |
+
+The state is read before queueing and is a snapshot. A failed state read never
+blocks the send; the note is just missing.
+
+**Stuck items.** `cctrl bridge status` with no ID lists your own Codex messages
+that are still in the recipient's native queue after `messaging.codex.queuedWarnMinutes`
+(default 10). It checks each recipient's real queue (`thread/queue/list`, read
+only), because the ledger keeps `queued` after the recipient has consumed the
+message. A recipient whose queue cannot be read is counted in `unchecked`, not
+reported as stuck. Do not resend a listed item: the original is still queued and
+a resend runs twice.
+
+**Wake.** After a successful queue the sender's daemon calls `thread/resume`
+(with `excludeTurns`) on the recipient, once, exactly as `codex queue --resume`
+does ("After queueing, try to resume the thread on the local daemon ... A failed
+resume produces a warning and the command still succeeds"). It happens only
+when all of these hold, re-checked on the same connection just before the call:
+
+- the thread reads back `notLoaded` (a loaded thread drains by itself);
+- it is not archived;
+- its `source` is a desktop-app source (`vscode`, `appServer`); CLI, exec,
+  tmux and sub-agent threads are never resumed;
+- no `thread-writer-locks/<thread>.lock` file exists in the server's Codex home
+  (an unloaded thread with a lock is written by another process). If the Codex
+  home cannot be determined the wake is skipped.
+
+A wake that fails or is skipped is not an error: the message stays queued, the
+result carries `wake: {status, reason}`, and the note says `wake failed`.
+
+**Why this cannot create a second writer.** The wake adds no writer beyond the
+one a loaded thread already has. The shared app server is the only process asked
+to load the thread, and only when the writer lock check shows no other process
+holds it; a thread that is already loaded is skipped. Both outcomes match the
+earlier desktop adapter (`lib/codex_peer_delivery.py`, `deliver`), which uses
+the same lock-file plus `thread/loaded/list` gate before `thread/resume`. The
+wake never calls `turn/start`, `turn/steer`, `turn/interrupt` or a queue
+method, so it starts no turn itself: the server runs the queued item. The one
+residual race (a CLI opening the thread between the check and the resume) is
+arbitrated by the server's own writer lock, not by cctrl.
+
+**Controls.** `bridge send|reply --no-wake` skips the wake for one message.
+`messaging.codex.wakeOnSend` (JSON boolean, default `true`) turns it off
+everywhere. A bridge daemon started before this change keeps its old behaviour
+(no wake, no notes) until it is restarted with `cctrl bridge stop`.
 
 ## Steer: correcting a running Codex turn
 
