@@ -16537,6 +16537,7 @@ cmd_session() {
             echo "  cctrl session restore          Restore sessions from a fleet snapshot"
             echo "    --from PATH                  Snapshot file (default: data/snapshots/latest.json)"
             echo "    --only PATTERN               Filter by name/label/purpose/cwd (repeatable, union)"
+            echo "    --only-exact NAME            Whole session name only, with or without its TMUX-- prefix (repeatable, union)"
             echo "    --dry-run                    Show the plan; spawn nothing"
             echo "    --limit N                    Cap spawns in this invocation"
             echo "    --yes                        Skip interactive confirmation (required for non-TTY)"
@@ -21021,6 +21022,44 @@ _restore_settle_row() { # row_json phase attempt: launch, note it in the boot st
     return 0
 }
 
+_restore_exact_match() { # NAME SESSION: does NAME name SESSION as a whole? (case-sensitive)
+    # True for the full tmux name, the name without TMUX--, or the name without
+    # TMUX--<tag>--, where <tag> is a valid device tag (_device_tag_valid). A
+    # sequence suffix (--2) is part of the name, never trimmed.
+    local name="$1" sess="$2" tag
+    [[ -n "$name" && -n "$sess" ]] || return 1
+    [[ "$sess" == "$name" || "$sess" == "TMUX--$name" ]] && return 0
+    if [[ "$sess" == TMUX--*"--$name" ]]; then
+        tag="${sess#TMUX--}"; tag="${tag%"--$name"}"
+        _device_tag_valid "$tag" && return 0
+    fi
+    return 1
+}
+
+_restore_deferred_names() { # plan_file attempts_file: names of every row still deferred, in plan order
+    jq -r --slurpfile att "$2" '
+      ([$att[] | select(.result == "deferred") | .provider_task_id | select(. != null and . != "")]) as $ids
+      | .rows[]
+      | select((.reason // "" | startswith("deferred by"))
+               or (.provider_task_id as $p | $p != null and $p != "" and ($ids | index($p)) != null))
+      | (.tmux_session // .display_label // .provider_task_id // "unnamed")' "$1" 2>/dev/null
+}
+
+_restore_print_deferred() { # plan_file attempts_file: the names of the deferred rows and how to restore them
+    local name total=0 shown=0 list="" max=50
+    [[ -f "$2" ]] || : > "$2"
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        total=$(( total + 1 ))
+        if (( shown < max )); then list+="${list:+, }$name"; shown=$(( shown + 1 )); fi
+    done < <(_restore_deferred_names "$1" "$2")
+    (( total > 0 )) || return 0
+    (( total <= max )) || list+=", and $(( total - max )) more (see: cctrl session restore status)"
+    echo "Deferred ($total): $list"
+    echo "  restore one later with: cctrl session restore --only-exact NAME   (repeat the flag for more rows)"
+    return 0
+}
+
 _restore_defer_row() { # row_json reason: a queued row that never ran
     local row="$1" reason="$2"
     _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" deferred "$reason" "" "" "" "" 0
@@ -21294,7 +21333,7 @@ _session_restore() {
     for a in "$@"; do
         if $skip; then skip=false; continue; fi
         case "$a" in
-            --from|--only|--limit) skip=true ;;
+            --from|--only|--only-exact|--limit) skip=true ;;
             --boot) boot=true ;;
             --background) background=true ;;
             --dry-run) dry=true ;;
@@ -21425,7 +21464,7 @@ _session_restore_core() {
     local snapshot_path="" dry_run=false assume_yes=false stale_ok=false force_host=false json=false quiet=false limit=""
     local from_mode=latest   # latest | explicit | pre-boot
     local boot=false rerun=false from_set=false
-    local -a only_patterns=()
+    local -a only_patterns=() only_exact=()
     local arg_json=false arg_i
     for arg_i in "$@"; do [[ "$arg_i" == --json ]] && arg_json=true; done
     while [[ $# -gt 0 ]]; do
@@ -21442,6 +21481,7 @@ _session_restore_core() {
             --rerun) rerun=true; shift ;;
             --background) shift ;;
             --only) [[ $# -ge 2 ]] || { $arg_json && _restore_refusal_json 64 "--only needs a value"; return 64; }; only_patterns+=("$2"); shift 2 ;;
+            --only-exact) [[ $# -ge 2 && -n "$2" ]] || { $arg_json && _restore_refusal_json 64 "--only-exact needs a value"; echo -e "${RED}--only-exact needs a session name${RESET}" >&2; return 64; }; only_exact+=("$2"); shift 2 ;;
             --dry-run) dry_run=true; shift ;;
             --limit) [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { $arg_json && _restore_refusal_json 64 "--limit needs a number"; return 64; }; limit="$2"; shift 2 ;;
             --yes|-y) assume_yes=true; shift ;;
@@ -21450,10 +21490,13 @@ _session_restore_core() {
             --json) json=true; shift ;;
             --quiet|-q) quiet=true; shift ;;
             -h|--help|help)
-                echo "Usage: cctrl session restore [--from PATH|latest|pre-boot] [--only PATTERN] [--dry-run] [--limit N] [--yes] [--stale-ok] [--force-host] [--boot] [--background] [--rerun] [--json] [--quiet]"
+                echo "Usage: cctrl session restore [--from PATH|latest|pre-boot] [--only PATTERN] [--only-exact NAME] [--dry-run] [--limit N] [--yes] [--stale-ok] [--force-host] [--boot] [--background] [--rerun] [--json] [--quiet]"
                 echo "       cctrl session restore status [--json]"
                 echo "Plan or execute ownership-aware tmux resumes. Provider-managed tasks are never relaunched."
                 echo "A conflict or ambiguous row is skipped on its own; the other rows still restore. Every row is attempted before the exit code is chosen."
+                echo "--only PATTERN matches a substring of the name, label, purpose or cwd. --only-exact NAME matches a whole session name: the full tmux name, or that name without its TMUX-- or TMUX--<tag>-- prefix"
+                echo "  (case-sensitive; a --N suffix is part of the name, so 'web' does not match 'web--2'; a bare name matches the row of every host tag). Both flags together are a union."
+                echo "  An --only-exact NAME that matches no row refuses the run (exit 64, nothing launched). A summary lists the rows left deferred (live ceiling, --limit, timeout)."
                 echo "--from pre-boot reads the newest complete snapshot with live sessions captured before this boot (max age CCTRL_RESTORE_BOOT_MAX_AGE, default 7 days)."
                 echo "  --boot        boot-time restore: implies --yes and --from pre-boot; only sessions live before the boot; fleet manager first; waits on load/memory gates; 45 min cap; exit 0 complete, 75 partial or locked (read outcome)"
                 echo "  --background  re-run detached and return at once with the run id (required for --boot inside a session)"
@@ -21467,7 +21510,7 @@ _session_restore_core() {
                 echo "  75 partial or locked: finished, but a row was skipped as conflict or ambiguous, a row is still deferred (cap, --limit or timeout), or the fleet manager did not come up;"
                 echo "     also another restore holds the lock, nothing launched (--json: outcome partial or locked);"
                 echo "  69 mandatory evidence unavailable (process table, registry/tmux source, data/host-id file, primary tmux server down, no pre-boot snapshot or none within the max age); nothing launched;"
-                echo "  64 invalid input, schema, stale snapshot or host mismatch; 78 needs --yes (no terminal). Nothing launched on 64, 69 or 78."
+                echo "  64 invalid input, schema, stale snapshot, host mismatch or an --only-exact name that matches no row; 78 needs --yes (no terminal). Nothing launched on 64, 69 or 78."
                 return 0 ;;
             *) $arg_json && _restore_refusal_json 64 "unknown restore flag: $1"
                echo -e "${RED}Unknown restore flag: $1${RESET}" >&2; return 64 ;;
@@ -21679,24 +21722,44 @@ _session_restore_core() {
     live_active="$(jq '[.rows[]? | select(.control_owner == "cctrl" and .execution_runtime == "tmux" and .action_capabilities.tmux_attach.supported == true)] | length' "$catalogue_file" 2>/dev/null)"
     [[ "$live_active" =~ ^[0-9]+$ ]] || live_active="$max_active"
     if [[ ${#only_patterns[@]} -gt 0 ]]; then patterns_json="$(printf '%s\n' "${only_patterns[@]}" | jq -R . | jq -s .)"; fi
+    # --only-exact: which plan rows each NAME names as a whole (a NAME that names
+    # rows of several host tags selects all of them), and which NAMEs name none.
+    local exact_hits_json='[]' exact_missing="" exact_on=false filter_flag="--only" en es exact_hit
+    local -a plan_sessions=() hit_sessions=()
+    if [[ ${#only_exact[@]} -gt 0 ]]; then
+        exact_on=true
+        [[ ${#only_patterns[@]} -gt 0 ]] && filter_flag="--only/--only-exact" || filter_flag="--only-exact"
+        while IFS= read -r es; do plan_sessions+=("$es"); done < <(jq -r '.rows[]? | .tmux_session // empty' "$plan_file")
+        for en in "${only_exact[@]}"; do
+            exact_hit=false
+            for es in ${plan_sessions[@]+"${plan_sessions[@]}"}; do
+                if _restore_exact_match "$en" "$es"; then exact_hit=true; hit_sessions+=("$es"); fi
+            done
+            $exact_hit || exact_missing+="${exact_missing:+, }$en"
+        done
+        if [[ ${#hit_sessions[@]} -gt 0 ]]; then exact_hits_json="$(printf '%s\n' "${hit_sessions[@]}" | jq -R . | jq -s 'unique')"; fi
+    fi
     # A placeholder (server keeper) session is never restored into (mdec-1110).
     local placeholders_json='[]'
     if _tmux_routing_active && [[ -n "$_CCTRL_TMUX_PLACEHOLDERS" ]]; then
         placeholders_json="$(printf '%s' "$_CCTRL_TMUX_PLACEHOLDERS" | jq -R . | jq -s .)"
     fi
     if ! jq --argjson patterns "$patterns_json" --arg limit "$limit" --argjson live_active "$live_active" --argjson max_active "$max_active" --argjson placeholders "$placeholders_json" \
+      --argjson exact_hits "$exact_hits_json" --argjson exact_on "$exact_on" --arg flag "$filter_flag" \
       --argjson boot "$boot" --argjson cap_plan "$cap_plan" --argjson live_ids "$live_ids_json" --argjson live_names "$live_names_json" '
       ($patterns | map(ascii_downcase)) as $needles
       |
       reduce .rows[] as $row ({base:., rows:[], used:0};
         ($row | ((.tmux_session // "") + " " + (.display_label // "") + " " + (.purpose // "") + " " + (.cwd // "")) | ascii_downcase) as $haystack
-        | (if ($needles|length)==0 then true else ([$needles[] | . as $needle | $haystack | contains($needle)] | any) end) as $matched
+        | (if ($needles|length)==0 and ($exact_on|not) then true
+           else (([$needles[] | . as $needle | $haystack | contains($needle)] | any)
+                 or ($row.tmux_session as $t | $t != null and ($exact_hits | index($t)) != null)) end) as $matched
         | (($row.provider_task_id as $id | if $id != null then ($live_ids | index($id) != null) else (($row.tmux_session // "") as $t | $t != "" and ($live_names | index($t) != null)) end)) as $before
         | if ($boot and ($before|not) and $row.disposition == "restore") then .rows += [($row | del(.attention)) + {disposition:"insufficient-evidence",reason:"not live before boot",action_capabilities:{restore:{supported:false,reason:"not live before boot"}}}]
           elif ($boot and ($before|not)) then .rows += [($row | del(.attention)) + (if $row.attention != null then {attention_filtered:$row.attention} else {} end)]
           elif ($row.attention != null and ($matched|not)) then .rows += [($row | del(.attention)) + {attention_filtered:$row.attention}]
           elif ($row.disposition=="restore" and (($row.tmux_session // "") as $t | any($placeholders[]; . == $t))) then .rows += [$row + {disposition:"insufficient-evidence",reason:"tmux placeholder session (server keeper)",action_capabilities:{restore:{supported:false,reason:"tmux placeholder session (server keeper)"}}}]
-          elif ($row.disposition=="restore" and ($matched|not)) then .rows += [$row + {disposition:"insufficient-evidence",reason:"filtered by --only",action_capabilities:{restore:{supported:false,reason:"filtered by --only"}}}]
+          elif ($row.disposition=="restore" and ($matched|not)) then .rows += [$row + {disposition:"insufficient-evidence",reason:("filtered by " + $flag),action_capabilities:{restore:{supported:false,reason:("filtered by " + $flag)}}}]
           elif ($row.disposition=="restore" and $limit!="" and .used >= ($limit|tonumber)) then .rows += [$row + {disposition:"insufficient-evidence",reason:"deferred by --limit",action_capabilities:{restore:{supported:false,reason:"deferred by --limit"}}}]
           elif ($cap_plan and $row.disposition=="restore" and ($live_active + .used) >= $max_active) then .rows += [$row + {disposition:"insufficient-evidence",reason:"deferred by CCTRL_RESTORE_MAX_ACTIVE",action_capabilities:{restore:{supported:false,reason:"deferred by CCTRL_RESTORE_MAX_ACTIVE"}}}]
           else .rows += [$row] | if $row.disposition=="restore" then .used += 1 else . end end)
@@ -21716,6 +21779,11 @@ _session_restore_core() {
         $quiet || $json || { jq -r '.global_errors[]? | "Refusing to restore: " + .error' "$plan_file" >&2 || true; }
         _restore_finish "$scratch" "$json" "$dry_run" refused "$plan_rc" "mandatory evidence unavailable"; return $?
     fi
+    if [[ -n "$exact_missing" ]]; then
+        # A typo must never quietly restore a subset (or nothing): refuse before any launch.
+        echo -e "${RED}--only-exact matches no row in this snapshot: $exact_missing${RESET}" >&2
+        _restore_finish "$scratch" "$json" "$dry_run" refused 64 "--only-exact matches no row: $exact_missing"; return $?
+    fi
     local attention_count
     attention_count="$(jq '[.rows[] | select(.attention != null)] | length' "$plan_file")"
     if $dry_run; then
@@ -21731,6 +21799,7 @@ _session_restore_core() {
         (( attention_count == 0 )) || { nothing_rc=75; nothing_outcome=partial; }
         if (( $(jq '[.rows[] | select(.reason == "deferred by --limit")] | length' "$plan_file") > 0 )); then nothing_rc=75; nothing_outcome=partial; fi
         $quiet || $json || echo "Nothing to restore: no row needs a launch ($attention_count skipped for attention)."
+        $quiet || $json || _restore_print_deferred "$plan_file" "$scratch/attempts.jsonl"
         _restore_finish "$scratch" "$json" "$dry_run" "$nothing_outcome" "$nothing_rc"; return $?
     fi
     if ! $assume_yes && [[ ! -t 0 || ! -t 1 ]]; then
@@ -21877,6 +21946,7 @@ _session_restore_core() {
     elif (( attention_count > 0 || _RS_EXTRA_ATTENTION > 0 || deferred_total > 0 )) || [[ "$_RS_FM_PROBLEM" == true ]]; then final_rc=75; final_outcome=partial
     fi
     $quiet || $json || echo "Restore summary: restored=$_RS_RESTORED failed=$_RS_FAILED skipped-for-attention=$(( attention_count + _RS_EXTRA_ATTENTION )) deferred=$deferred_total"
+    $quiet || $json || _restore_print_deferred "$plan_file" "$scratch/attempts.jsonl"
     if ! $quiet && ! $json && [[ ${#_RS_NOTES[@]} -gt 0 ]]; then
         local pn
         for pn in "${_RS_NOTES[@]}"; do echo "Note: $pn"; done

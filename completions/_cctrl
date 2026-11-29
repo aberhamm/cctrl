@@ -383,6 +383,7 @@ _cctrl() {
                     '--limit[Cap spawns in this invocation]:count:' \
                     '--from[Snapshot file to restore]:file:_files' \
                     '--only[Restore only the named sessions]:sessions:' \
+                    '*--only-exact[Restore only rows whose whole session name is NAME (repeatable)]:name:' \
                     '--yes[Skip interactive confirmation]' \
                     '--stale-ok[Accept snapshots older than 24h]' \
                     '--force-host[Accept snapshots from a different host]' \

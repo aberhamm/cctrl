@@ -20204,6 +20204,157 @@ test_restore_only_ignores_attention_on_other_rows() {
     echo "ok: --only limits which rows count toward the exit code"
 }
 
+_restore_add_named_rows() { # dir name...: clone the homelab row once per full tmux name (snapshot and catalogue)
+    local dir="$1" names_json
+    shift
+    names_json="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
+    jq --argjson names "$names_json" '
+      (.tasks[] | select(.provider_task_id=="conv-bbb-222")) as $t
+      | .tasks += [$names[] | . as $n | $t | .provider_task_id = ("conv-x-" + $n) | .resume_identity = ("conv-x-" + $n)
+          | .tmux_session = $n | .display_label = $n | .purpose = "fixture row" | .cwd = "/Users/test/dev/fixture"]
+      | .task_reference_count = (.tasks | length) | .catalogue_task_count = (.tasks | length)
+      | .restore_candidate_count = (.tasks | length) | .session_count = (.tasks | length)' \
+        "$dir/snapshots/latest.json" > "$dir/snap.tmp" && mv "$dir/snap.tmp" "$dir/snapshots/latest.json"
+    jq --argjson names "$names_json" '
+      (.rows[] | select(.provider_task_id=="conv-bbb-222")) as $r
+      | .rows += [$names[] | . as $n | $r | .provider_task_id = ("conv-x-" + $n) | .task_key = ("provider:claude:x:" + $n)
+          | .tmux_session = $n | .display_title = $n | .cwd = "/Users/test/dev/fixture"]' \
+        "$dir/catalogue.json" > "$dir/cat.tmp" && mv "$dir/cat.tmp" "$dir/catalogue.json"
+}
+
+_restore_planned_names() { jq -c '[.plan[] | select(.disposition=="restore") | .tmux_session] | sort' <<< "$1"; }
+
+test_restore_only_exact_matches_whole_names() {
+    local dir="$TMPDIR/restore-only-exact" out rc=0
+    _restore_fixture "$dir"
+    _restore_add_named_rows "$dir" TMUX--ms--portal TMUX--ms--portal--2 TMUX--mbp--portal
+    # --only is a substring match: all three portal rows (and the sequence suffix) match.
+    out="$(_restore_run "$dir" --only portal --dry-run --json)" || fail "--only dry run failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--mbp--portal","TMUX--ms--portal","TMUX--ms--portal--2"]' ]] \
+        || fail "--only portal changed behaviour: $(_restore_planned_names "$out")"
+    # --only-exact: the bare name matches the row of every host tag, never the --2 row.
+    out="$(_restore_run "$dir" --only-exact portal --dry-run --json)" || fail "--only-exact dry run failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--mbp--portal","TMUX--ms--portal"]' ]] \
+        || fail "--only-exact portal must not match portal--2: $(_restore_planned_names "$out")"
+    jq -e 'any(.plan[]; .tmux_session=="TMUX--ms--portal--2" and .reason=="filtered by --only-exact")' <<< "$out" >/dev/null \
+        || fail "the filtered reason must name --only-exact: $(jq -c '[.plan[]|{tmux_session,reason}]' <<< "$out")"
+    # The sequence suffix is part of the name, with or without the prefix.
+    out="$(_restore_run "$dir" --only-exact portal--2 --dry-run --json)" || fail "portal--2 failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal--2"]' ]] || fail "portal--2: $(_restore_planned_names "$out")"
+    out="$(_restore_run "$dir" --only-exact TMUX--ms--portal --dry-run --json)" || fail "full name failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal"]' ]] || fail "full name: $(_restore_planned_names "$out")"
+    # A name that only has the bare TMUX-- prefix.
+    out="$(_restore_run "$dir" --only-exact cctrl --dry-run --json)" || fail "cctrl failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--cctrl"]' ]] || fail "TMUX--cctrl: $(_restore_planned_names "$out")"
+    # Repeatable, union; and a union with --only.
+    out="$(_restore_run "$dir" --only-exact cctrl --only-exact TMUX--ms--portal--2 --dry-run --json)" || fail "union failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--cctrl","TMUX--ms--portal--2"]' ]] || fail "union: $(_restore_planned_names "$out")"
+    out="$(_restore_run "$dir" --only homelab --only-exact portal--2 --dry-run --json)" || fail "mixed union failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--homelab","TMUX--ms--portal--2"]' ]] || fail "--only + --only-exact: $(_restore_planned_names "$out")"
+    # Case-sensitive: Cctrl is not cctrl.
+    rc=0; out="$(_restore_run "$dir" --only-exact Cctrl --dry-run --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "a case-different name must match nothing and exit 64, got $rc: $out"
+    # A real run launches exactly the exact-matched row.
+    _restore_run "$dir" --only-exact portal--2 --yes --quiet >/dev/null 2>&1 || fail "real exact run failed"
+    [[ "$(_restore_spawn_count "$dir")" -eq 1 ]] && grep -q 'conv-x-TMUX--ms--portal--2' "$dir/launch.log" || fail "only portal--2 may launch: $(cat "$dir/launch.log")"
+    echo "ok: --only-exact matches whole names, never a --N sibling"
+}
+
+test_restore_only_exact_unmatched_name_refused() {
+    local dir="$TMPDIR/restore-only-exact-miss" out rc=0 err
+    _restore_fixture "$dir"
+    out="$(_restore_run "$dir" --only-exact nosuch --yes --json 2>"$dir/err")" || rc=$?
+    err="$(cat "$dir/err")"
+    [[ "$rc" -eq 64 ]] || fail "an unmatched --only-exact name must exit 64, got $rc: $out"
+    assert_contains "$err" "--only-exact"
+    assert_contains "$err" "nosuch"
+    jq -e '.ok==false and .outcome=="refused" and .exit_code==64 and (.error|contains("nosuch")) and (.error|contains("--only-exact"))' <<< "$out" >/dev/null \
+        || fail "refusal JSON wrong: $out"
+    [[ "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "nothing may launch with an unmatched name"
+    # One good name does not rescue a typo: nothing launches.
+    rc=0; out="$(_restore_run "$dir" --only-exact homelab --only-exact nosuch --yes --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 && "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "a typo next to a good name must refuse everything (rc=$rc)"
+    rc=0; out="$(_restore_run "$dir" --only cctrl --only-exact nosuch --dry-run --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "a dry run must report the unmatched name too, got $rc"
+    rc=0; out="$(_restore_run "$dir" --only-exact --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "--only-exact without a value must exit 64, got $rc"
+    echo "ok: an --only-exact name that matches no row is refused (64) and named"
+}
+
+test_restore_only_exact_every_flag_path_knows_it() {
+    local dir="$TMPDIR/restore-only-exact-paths" out rc=0 help
+    _restore_fixture "$dir"
+    help="$("$ROOT/cctrl" session restore --help)"
+    assert_contains "$help" "--only-exact NAME"
+    assert_contains "$("$ROOT/cctrl" session --help 2>&1; "$ROOT/cctrl" --help 2>&1)" "--only-exact NAME"
+    assert_contains "$(cat "$ROOT/completions/_cctrl")" "--only-exact["
+    # --background forwards it to the detached run, value and all.
+    : > "$dir/bg.log"
+    CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" _restore_run "$dir" --background --only-exact cctrl --yes >/dev/null 2>&1 || fail "background restore failed"
+    assert_contains "$(cat "$dir/bg.log")" "--only-exact cctrl"
+    # The front door's pre-scan must skip the value: a NAME that looks like a flag is a value.
+    rc=0; out="$(_restore_run "$dir" --only-exact --dry-run --yes --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] && jq -e '.dry_run==false and (.error|contains("--dry-run"))' <<< "$out" >/dev/null || fail "a flag-shaped value must be taken as the name (rc=$rc): $out"
+    # An unrelated conflict row does not count toward the exit code under --only-exact.
+    jq '(.tasks[] | select(.provider_task_id=="conv-aaa-111")) |= (.control_owner="conflict" | .execution_runtime="conflict" | .lifecycle_state="conflict")' \
+        "$dir/snapshots/latest.json" > "$dir/snap.tmp" && mv "$dir/snap.tmp" "$dir/snapshots/latest.json"
+    : > "$dir/launch.log"; rc=0
+    out="$(_restore_run "$dir" --only-exact homelab --yes --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "--only-exact homelab must not exit 75 for an unrelated conflict row, got $rc: $out"
+    jq -e '.outcome=="complete"' <<< "$out" >/dev/null || fail "outcome must be complete: $out"
+    : > "$dir/launch.log"; rc=0
+    out="$(_restore_run "$dir" --only-exact cctrl --yes --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 75 ]] || fail "--only-exact on the conflict row itself must still be 75, got $rc: $out"
+    # --boot: only rows live before the boot are candidates; --only-exact narrows them further.
+    local bdir="$TMPDIR/restore-only-exact-boot"
+    _restore_boot_fixture "$bdir"
+    _restore_sleep_stub "$bdir" 'exit 0'
+    rc=0; out="$(_restore_boot_run "$bdir" --only-exact homelab --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 0 && "$(_restore_spawn_count "$bdir")" -eq 1 ]] || fail "--boot --only-exact must launch only the named row (rc=$rc): $(cat "$bdir/launch.log")"
+    echo "ok: every --only-exact path agrees (help, completions, background, pre-scan, exit code, --boot)"
+}
+
+test_restore_summary_names_deferred_rows() {
+    local dir="$TMPDIR/restore-deferred-names" out rc=0 line n names=() listed
+    _restore_fixture "$dir"
+    for n in $(seq 1 21); do names+=("TMUX--ms--w$n"); done
+    _restore_add_named_rows "$dir" "${names[@]}"   # 4 + 21 = 25 restorable rows
+    out="$(_restore_run "$dir" --limit 3 --yes 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 75 ]] || fail "25 rows with --limit 3 must be partial (75), got $rc"
+    [[ "$(_restore_spawn_count "$dir")" -eq 3 ]] || fail "expected 3 spawns, got $(_restore_spawn_count "$dir")"
+    assert_contains "$out" "deferred=22"
+    line="$(grep '^Deferred' <<< "$out")"
+    [[ -n "$line" ]] || fail "no Deferred line in the summary: $out"
+    listed="$(sed -e 's/^[^:]*: //' <<< "$line" | tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' | sort)"
+    local expected
+    expected="$(jq -r '.tasks[] | select(.provider_task_id != null and .tmux_session != "TMUX--nullconv") | .provider_task_id + " " + .tmux_session' "$dir/snapshots/latest.json" \
+        | while read -r id tmux; do grep -q -- "$id" "$dir/launch.log" || printf '%s\n' "$tmux"; done | sort)"
+    [[ "$(wc -l <<< "$expected" | tr -d ' ')" -eq 22 ]] || fail "fixture invalid: expected 22 deferred names, got: $expected"
+    [[ "$listed" == "$expected" ]] || fail "the Deferred line must name every deferred row.
+listed:
+$listed
+expected:
+$expected"
+    assert_contains "$(grep -i 'only-exact' <<< "$out" | grep -v '^Deferred' | head -n 1)" "--only-exact"
+    # --json keeps stdout a single document; --quiet prints nothing of this.
+    rc=0; : > "$dir/launch.log"
+    out="$(_restore_run "$dir" --limit 3 --yes --json 2>/dev/null)" || rc=$?
+    jq -e '.result_counts.deferred==22' <<< "$out" >/dev/null || fail "--json stdout must stay one document: $out"
+    : > "$dir/launch.log"
+    out="$(_restore_run "$dir" --limit 3 --yes --quiet 2>&1)" || true
+    assert_not_contains "$out" "Deferred"
+    # Rows deferred during the run (a timeout under load) are named too.
+    local bdir="$TMPDIR/restore-deferred-names-boot"
+    _restore_boot_fixture "$bdir"
+    _restore_sleep_stub "$bdir" 'exit 0'
+    rc=0; out="$(CCTRL_FAKE_LOAD1=90 CCTRL_RESTORE_TIMEOUT=60 CCTRL_RESTORE_GATE_POLL=30 _restore_boot_run "$bdir" 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 75 ]] || fail "boot timeout must be 75, got $rc"
+    line="$(grep '^Deferred' <<< "$out")"
+    [[ -n "$line" ]] || fail "run-time deferrals are not named: $out"
+    for n in TMUX--cctrl TMUX--homelab TMUX--codexproj TMUX--bigone; do assert_contains "$line" "$n"; done
+    echo "ok: the restore summary names every deferred row and how to restore it"
+}
+
 test_restore_nothing_to_do_needs_no_confirmation() {
     local dir="$TMPDIR/restore-nothing-no-tty" out rc=0
     _restore_fixture "$dir"

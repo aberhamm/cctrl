@@ -1001,6 +1001,7 @@ contradictions are conflicts, and absent/ambiguous evidence fails closed.
 cctrl session restore --dry-run          # show the plan; spawn nothing
 cctrl session restore --yes              # run non-interactively (required for no TTY)
 cctrl session restore --only homelab     # filter by name/label/purpose/cwd
+cctrl session restore --only-exact web    # one whole session name (not web--2); repeatable
 cctrl session restore --from <path>      # use a specific snapshot file
 cctrl session restore --from pre-boot     # the newest complete snapshot with live sessions taken before this boot
 cctrl session restore --limit 4          # cap spawns in this invocation
@@ -1045,7 +1046,18 @@ snapshot or catalogue knows (a picker search term); `node .../cli.js --resume`
 counts. Working directories are compared as real paths. A live fleet manager whose record is conflicted
 is reported already live only when its id is in argv or in such a session file
 or the catalogue; otherwise the row is skipped as a conflict (75), never
-launched. `--only` limits which rows count toward the exit code. When no row
+launched. `--only` limits which rows count toward the exit code.
+`--only PATTERN` is a case-insensitive substring match on name, label, purpose
+and cwd. `--only-exact NAME` is stricter: it matches a row only when NAME equals
+(case-sensitive) the row's full tmux session name, or that name without its
+`TMUX--` or `TMUX--<tag>--` prefix. A `--2` sequence suffix is part of the name,
+so `web` does not match `TMUX--ms--web--2`; a bare name that fits rows of several
+host tags selects all of them (use the full name to pick one). Both flags are
+repeatable and together they are a union. An `--only-exact` NAME that matches no
+row refuses the whole run: exit `64`, nothing launched, the name is listed on
+stderr (and as `error` under `--json`). When the run ends with rows still deferred
+(live ceiling, `--limit` or the total timeout), the summary lists their names and
+how to restore them with `--only-exact`. When no row
 needs a launch (every row already live or skipped), restore prints "Nothing to
 restore" and exits 0 (75 if a row needs attention) with no confirmation, no
 terminal and no memory gate. Restore reads the durable host id and never
