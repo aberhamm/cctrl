@@ -11309,9 +11309,12 @@ _peer_cmd_recv() {
                 ' <<< "$messages")" || rc=1
                 if [[ $rc -eq 0 ]]; then
                     if [[ "$(jq -r 'length' <<< "$batch_ids")" -gt 0 ]] && [[ -n "$(jq -r --argjson ids "$batch_ids" '[.[] | select(.status == "queued" and (.id as $i | $ids | index($i)) != null)] | .[0].id // empty' <<< "$messages")" ]]; then
-                        _mailbox_rewrite_json_locked "$updated"
+                        # A failed rewrite means nothing was marked: print nothing
+                        # (the mail is still queued) rather than show mail the
+                        # disk still calls queued.
+                        _mailbox_rewrite_json_locked "$updated" || { rc=1; echo "cctrl: could not record delivery (mailbox rewrite failed); nothing was received, the mail is still queued." >&2; }
                     fi
-                    selected="$(jq -c --argjson ids "$batch_ids" '[$ids[] as $i | (.[] | select(.id == $i))]' <<< "$updated")"
+                    [[ $rc -ne 0 ]] || selected="$(jq -c --argjson ids "$batch_ids" '[$ids[] as $i | (.[] | select(.id == $i))]' <<< "$updated")"
                 fi
             fi
         elif [[ $rc -eq 0 ]]; then
@@ -11343,8 +11346,12 @@ _peer_cmd_recv() {
                           else . end
                         )
                     ' <<< "$messages")"
-                    _mailbox_rewrite_json_locked "$updated"
-                    selected="$(jq --arg id "$selected_id" '[.[] | select(.id == $id)][0]' <<< "$updated")"
+                    if _mailbox_rewrite_json_locked "$updated"; then
+                        selected="$(jq --arg id "$selected_id" '[.[] | select(.id == $id)][0]' <<< "$updated")"
+                    else
+                        rc=1
+                        echo "cctrl: could not record delivery (mailbox rewrite failed); nothing was received, the mail is still queued." >&2
+                    fi
                 else
                     selected="$(jq --arg id "$selected_id" '[.[] | select(.id == $id)][0]' <<< "$messages")"
                 fi

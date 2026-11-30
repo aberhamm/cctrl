@@ -14610,6 +14610,49 @@ test_peer_recv_no_rereturn() {
     echo "ok: plain recv never re-returns delivered mail; --status delivered still can"
 }
 
+test_peer_recv_fails_when_the_rewrite_fails() {
+    # recv must test the rewrite that marks mail delivered: when it fails (the
+    # mailbox.py helper and the mv fallback both), exit 1, print nothing on
+    # stdout, and leave the mail queued (it used to print it, rc 0, still queued).
+    local data="$TMPDIR/recv-rewrite" bin="$TMPDIR/recv-rewrite-bin" out rc mode real_py before
+    mkdir -p "$data" "$bin"
+    real_py="$(command -v python3)"
+    cat > "$bin/python3" <<SH
+#!/bin/bash
+if [[ "\${2:-}" == "rewrite" && "\$1" == */lib/mailbox.py ]]; then exit 1; fi
+exec "$real_py" "\$@"
+SH
+    printf '#!/bin/bash\nexit 1\n' > "$bin/mv"
+    chmod +x "$bin/python3" "$bin/mv"
+    _drain_setup "$data" 2
+    before="$(cat "$data/messages.jsonl")"
+    for mode in all single; do
+        rc=0
+        if [[ "$mode" == all ]]; then
+            out="$(PATH="$bin:$PATH" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json 2>"$TMPDIR/recv-rewrite.err")" || rc=$?
+        else
+            out="$(PATH="$bin:$PATH" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --json 2>"$TMPDIR/recv-rewrite.err")" || rc=$?
+        fi
+        [[ "$rc" -eq 1 ]] || fail "recv ($mode) with a failing rewrite must exit 1, got $rc: $out"
+        [[ -z "$out" ]] || fail "recv ($mode) with a failing rewrite must print nothing on stdout: $out"
+        grep -q "mailbox rewrite failed" "$TMPDIR/recv-rewrite.err" || fail "recv ($mode) must say why on stderr: $(cat "$TMPDIR/recv-rewrite.err")"
+        [[ "$(cat "$data/messages.jsonl")" == "$before" ]] || fail "recv ($mode) with a failing rewrite changed the mailbox"
+        [[ "$(jq -rs '[.[] | select(.status == "queued")] | length' "$data/messages.jsonl")" -eq 2 ]] || fail "mail must still be queued ($mode)"
+    done
+    # With a working rewrite the same mail is still received.
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json)"
+    jq -e '.count == 2' <<< "$out" >/dev/null || fail "recv after the failed attempts must still get the mail: $out"
+    # A failed stdout write must not look like success (the mail is already marked delivered).
+    _drain_setup "$TMPDIR/recv-closed" 1
+    rc=0
+    CCTRL_DATA_DIR="$TMPDIR/recv-closed" "$ROOT/cctrl" peer recv --as bob --all --json >&- 2>/dev/null || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "recv --all --json with a closed stdout must exit non-zero"
+    rc=0
+    CCTRL_DATA_DIR="$TMPDIR/recv-closed" "$ROOT/cctrl" peer recv --as bob --status delivered --json >&- 2>/dev/null || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "recv --json with a closed stdout must exit non-zero"
+    echo "ok: recv checks its rewrite: rc 1, nothing printed, mail still queued; a failed stdout write is non-zero"
+}
+
 test_peer_ack_applies_addressee_guard() {
     # A name recycled to a newer occupant must not ack mail delivered to a
     # predecessor: by id (rc 64, reason named), in a batch (rc 0 plus a
