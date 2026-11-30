@@ -20739,6 +20739,63 @@ test_death_cap_is_the_smaller_of_20_and_the_rows_live_at_death() {
     [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "one named row, one launch"
 }
 
+_death_live_elsewhere() { # dir n: n unrelated sessions are live now (on any server)
+    local dir="$1" n="$2"
+    jq --arg host "$_SR_HOST_ID" --argjson n "$n" '.rows += [range(1;($n+1)) | tostring | {provider:"claude", provider_task_id:("live-" + .), host_id:$host,
+        origin:"cctrl", execution_runtime:"tmux", control_owner:"cctrl", lifecycle_state:"active", restore_strategy:"tmux",
+        registered_by_cctrl:true, launched_by_cctrl:true, cwd:"/tmp", tmux_session:("TMUX--live" + .),
+        action_capabilities:{tmux_attach:{supported:true}}}]' "$dir/catalogue.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/catalogue.json"
+}
+
+test_death_a_failure_before_any_launch_is_not_final() {
+    # The fresh evidence cannot be read just before the launch (a gate wait removes it):
+    # the row never started, so a later list shows it pickable and it launches.
+    local dir="$TMPDIR/death-prefail" out rc=0
+    _death_fixture "$dir"
+    cp "$dir/process.json" "$dir/process.bak"
+    _restore_sleep_stub "$dir" "rm -f '$dir/process.json'"
+    out="$(CCTRL_RESTORE_GATE_SAMPLE=1 _death_pick "$dir" TMUX--homelab)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "unreadable fresh evidence must not end in success: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched without fresh evidence"
+    cp "$dir/process.bak" "$dir/process.json"; rm -f "$dir/bin/sleep"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect retry-after-prefail 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "a row that never started must stay pickable: $out"
+}
+
+test_death_a_launch_mark_that_cannot_be_written_stops_the_row() {
+    local dir="$TMPDIR/death-nomark" out rc=0
+    _death_fixture "$dir"
+    _restore_sleep_stub "$dir" "chmod 555 '$dir/data/restore'"
+    out="$(CCTRL_RESTORE_GATE_SAMPLE=1 _death_pick "$dir" TMUX--homelab)" || rc=$?
+    chmod 755 "$dir/data/restore"
+    [[ "$rc" != 0 ]] || fail "a launch that cannot be recorded must not succeed: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched with no record that it started: $out"
+}
+
+test_death_a_reached_cap_stops_at_once_and_leaves_the_rows_pickable() {
+    # 4 sessions were live at death, 4 unrelated ones are live now: the cap (4) is reached.
+    # The run stops (exit 75, nothing waited for) and the lock is free again; it does not hold.
+    local dir="$TMPDIR/death-capstop" out rc=0 dg
+    _death_fixture "$dir"
+    _death_live_elsewhere "$dir" 4
+    dg="$(_death_digest "$dir")"
+    _restore_sleep_stub "$dir" "echo \"\$1\" >> '$dir/slept'"
+    out="$(CCTRL_RESTORE_TIMEOUT=600 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect cap-stop 75 "$out" "$rc"
+    assert_contains "$out" "live ceiling"
+    assert_contains "$out" "Deferred (1): TMUX--homelab"
+    assert_contains "$out" "list again with: cctrl session restore --after-server-death"
+    [[ ! -e "$dir/slept" ]] || fail "a reached cap must stop, not wait: slept for $(tr '\n' ' ' < "$dir/slept")"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched over the cap"
+    [[ ! -d "$dir/data/restore/.restore.lock" ]] || fail "the restore lock was left held"
+    # the row never started, so it is still pickable once there is room
+    jq 'del(.rows[] | select(.provider_task_id | startswith("live-")))' "$dir/catalogue.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/catalogue.json"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect cap-then-room 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the deferred row must stay pickable"
+}
+
 test_death_gates_hold_on_an_unreadable_metric() {
     local dir="$TMPDIR/death-gate" out rc=0
     _death_fixture "$dir"

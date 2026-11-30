@@ -21204,7 +21204,15 @@ _restore_do_row() {
         fi
         # Written before the launch: a run killed in the middle leaves this row
         # as "outcome unknown", which is never retried.
-        _restore_state_row "$(jq -r '.provider_task_id // ""' <<< "$row")" launching "$attempt" ""
+        # A mark that cannot be written stops this row: it would be launched with no record.
+        # shellcheck disable=SC2016
+        if ! _restore_state_apply "$_RS_STATE" '.rows[$id] = {result:"launching", attempts:($attempts|tonumber), launched_name:null, at:$at}' \
+                --arg id "$(jq -r '.provider_task_id // ""' <<< "$row")" --arg attempts "$attempt" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null; then
+            _RR_RESULT=failed; _RR_RETRY=false
+            echo "Not restoring ${recorded:-$resume}: cannot record that the launch started (nothing was started)" >&2
+            _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "cannot record that the launch started; nothing was started" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
+            return 0
+        fi
     fi
     receipt="$_RS_SCRATCH/receipt-$(( ${_RS_LAUNCH_N:-0} + 1 )).json"
     _RS_LAUNCH_N=$(( ${_RS_LAUNCH_N:-0} + 1 ))
@@ -21337,15 +21345,25 @@ _restore_deferred_names() { # plan_file attempts_file: names of every row still 
 _restore_print_deferred() { # plan_file attempts_file: the names of the deferred rows and how to restore them
     local name total=0 shown=0 list="" max=50
     [[ -f "$2" ]] || : > "$2"
+    local shown_name
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         total=$(( total + 1 ))
-        if (( shown < max )); then list+="${list:+, }$name"; shown=$(( shown + 1 )); fi
+        if (( shown < max )); then
+            shown_name="$name"
+            # After a death the names are shell-quoted: they are meant to be pasted.
+            [[ "${_RS_DEATH:-false}" != true ]] || shown_name="$(printf '%q' "$name")"
+            list+="${list:+, }$shown_name"; shown=$(( shown + 1 ))
+        fi
     done < <(_restore_deferred_names "$1" "$2")
     (( total > 0 )) || return 0
     (( total <= max )) || list+=", and $(( total - max )) more (see: cctrl session restore status)"
     echo "Deferred ($total): $list"
-    echo "  restore one later with: cctrl session restore --only-exact NAME   (repeat the flag for more rows)"
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        echo "  they never started and stay pickable: list again with: cctrl session restore --after-server-death   (the plain --only-exact form has none of this mode's checks)"
+    else
+        echo "  restore one later with: cctrl session restore --only-exact NAME   (repeat the flag for more rows)"
+    fi
     return 0
 }
 
@@ -21408,6 +21426,15 @@ _restore_run_queue() {
             break
         fi
         room="$_RS_ROOM"
+        if (( room <= 0 )) && [[ "${_RS_DEATH:-false}" == true ]]; then
+            # After a death the cap stops the run at once (nothing is held with the lock):
+            # the rows that never started stay pickable for a later, fresh list.
+            _RS_STOP="live ceiling $_RS_MAX_ACTIVE reached ($_RS_LIVE_NOW live): stopped, the rest are not started"
+            _RS_STOP_RC=75; _RS_STOP_OUTCOME="partial"
+            _restore_log stop reason "$_RS_STOP"
+            echo "restore: $_RS_STOP" >&2
+            break
+        fi
         if (( room <= 0 )); then
             _RS_GATE_LAST="live ceiling $_RS_MAX_ACTIVE reached ($_RS_LIVE_NOW live)"
             _restore_log gate-hold reason "$_RS_GATE_LAST"
