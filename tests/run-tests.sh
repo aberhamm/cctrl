@@ -20407,10 +20407,38 @@ test_death_a_copy_a_restore_pinned_is_never_replaced() {
     _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 3 failed"
     cp "$snapdir"/deaths/*.json "$ev/pinned-copy.json"
     mkdir -p "$ev/data/restore"
-    printf '{"key":"x","rows":{}}\n' > "$ev/data/restore/death-$(basename "$(ls "$snapdir"/deaths/*.json)")"
+    jq -n --arg sha "$(shasum -a 256 "$ev/pinned-copy.json" | awk '{print $1}')" '{key:"x",rows:{},source:{sha256:$sha}}' > "$ev/data/restore/death-$(basename "$(ls "$snapdir"/deaths/*.json)")"
     sleep 1
     _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture after the death failed"
     cmp -s "$snapdir"/deaths/*.json "$ev/pinned-copy.json" || fail "a copy that a restore pinned was replaced"
+}
+
+test_death_a_pin_on_the_newest_list_keeps_those_bytes() {
+    # An early copy exists; the server dies; a restore starts from the NEWER latest.json and pins
+    # its bytes. The next capture must keep exactly those bytes (the pin), not skip the copy.
+    local bin sdir pdir meta snapdir ev name
+    _death_snap_fixture sk
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 1 failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" "$ev/s2.json" || fail "blip capture failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 3 failed"
+    name="$(basename "$(ls "$snapdir"/deaths/*.json)")"
+    cmp -s "$snapdir/deaths/$name" "$snapdir/latest.json" && fail "fixture invalid: the early copy equals the newest list"
+    cp "$snapdir/latest.json" "$ev/newest.json"
+    mkdir -p "$ev/data/restore"
+    jq -n --arg sha "$(shasum -a 256 "$ev/newest.json" | awk '{print $1}')" '{key:"x",rows:{},source:{sha256:$sha}}' > "$ev/data/restore/death-$name"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture after the death failed"
+    cmp -s "$snapdir/deaths/$name" "$ev/newest.json" || fail "the pinned bytes were not kept"
+    # a state whose pin cannot be read keeps latest.json where it is
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 5 failed"
+    cp "$snapdir/latest.json" "$ev/before.json"
+    printf '{"key":"x","rows":{}}\n' > "$ev/data/restore/death-$name"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" >/dev/null 2>&1 || true
+    cmp -s "$snapdir/latest.json" "$ev/before.json" || fail "latest.json was replaced although a pin could not be read"
 }
 
 test_death_the_preserved_lists_keep_the_newest_five_and_every_unfinished_one() {

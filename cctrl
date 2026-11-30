@@ -20354,7 +20354,7 @@ _snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last go
     # saw (same boot) is absent from the new capture, or has another pid or
     # start time, the old file is the last list of what that server held: copy
     # it to deaths/<boot>-<label>-<pid>-<start>.json (mode 600; a newer list replaces
-    # an earlier copy until a restore pinned it). 0 = nothing
+    # an earlier copy unless a restore pinned that copy's bytes). 0 = nothing
     # to do or kept; 1 = a needed copy failed (the caller leaves latest.json alone).
     local dir="$1" new="$2" old="$1/latest.json" boot label pid start name dest tmp rc=0
     [[ -s "$old" ]] || return 0
@@ -20369,7 +20369,19 @@ _snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last go
         # An earlier copy of this server is only an early guess (a capture that saw
         # the servers change can trigger one): a newer list replaces it, until a
         # restore has pinned it by writing its state file.
-        if [[ -e "$dest" ]] && [[ -s "$(_restore_dir)/death-$name" ]]; then continue; fi
+        # The state file pins the snapshot a restore chose, which may be this very
+        # latest.json: only a copy whose bytes ARE the pin is protected, and the
+        # pinned bytes are kept before latest.json is replaced.
+        local state="$(_restore_dir)/death-$name" pin="" have_sha="" old_sha=""
+        if [[ -s "$state" ]]; then
+            pin="$(jq -r '.source.sha256 // empty' "$state" 2>/dev/null)" || pin=""
+            if [[ -z "$pin" ]]; then rc=1; continue; fi
+            old_sha="$(shasum -a 256 "$old" 2>/dev/null | awk '{print $1}')"
+            [[ -n "$old_sha" ]] || { rc=1; continue; }
+            if [[ -e "$dest" ]]; then have_sha="$(shasum -a 256 "$dest" 2>/dev/null | awk '{print $1}')"; fi
+            [[ "$have_sha" != "$pin" ]] || continue
+            [[ "$old_sha" == "$pin" ]] || continue
+        fi
         if ! _cctrl_data_mkdir "$dir/deaths" 700 2>/dev/null; then rc=1; continue; fi
         tmp="$(mktemp "$dir/deaths/.copy-XXXXXX" 2>/dev/null)" || { rc=1; continue; }
         if cp "$old" "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv "$tmp" "$dest" 2>/dev/null; then :; else rm -f "$tmp"; rc=1; fi
