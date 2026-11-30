@@ -5730,7 +5730,12 @@ _res_compressed_pct() {
     [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )) || return 0
     vm="$(vm_stat 2>/dev/null)" || return 0
     pgsize="$(printf '%s' "$vm" | sed -n 's/.*page size of \([0-9]*\) bytes.*/\1/p' | head -n 1)"
-    [[ "$pgsize" =~ ^[0-9]+$ ]] || pgsize=4096
+    if ! [[ "$pgsize" =~ ^[0-9]+$ ]]; then
+        # After a server death an unread page size is an unreadable metric: the
+        # fallback is four times too small on 16 KB pages.
+        [[ "${_RS_DEATH:-false}" != true ]] || return 0
+        pgsize=4096
+    fi
     pages="$(printf '%s\n' "$vm" | awk '/Pages occupied by compressor/{gsub(/[^0-9]/,"",$5); print $5; exit}')"
     [[ "$pages" =~ ^[0-9]+$ ]] || return 0
     awk -v p="$pages" -v s="$pgsize" -v t="$total" 'BEGIN { printf "%.1f", p * s * 100 / t }'
@@ -5784,12 +5789,16 @@ _res_pressure_reason() {
     # keeps stale swap for days with plenty of RAM free. Under pressure, prints
     # the reason naming the number that tripped and returns 0; otherwise prints
     # nothing and returns 1. An unmeasurable memory reading is never pressure.
+    # Optional args: readings (free percent, swap MB) the caller already checked.
     local mem_min="${CCTRL_MEM_FREE_MIN_PCT:-15}"
     local mem_soft="${CCTRL_MEM_FREE_SOFT_PCT:-20}"
     local swap_hi="${CCTRL_SWAP_USED_HI_MB:-8192}"
     local mem_free swap_used
-    mem_free="$(_res_mem_free_pct)"
-    swap_used="$(_res_swap_used_mb)"
+    if (( $# == 2 )); then mem_free="$1"; swap_used="$2"
+    else
+        mem_free="$(_res_mem_free_pct)"
+        swap_used="$(_res_swap_used_mb)"
+    fi
     [[ "$mem_free" =~ ^[0-9]+$ ]] || return 1
     if (( mem_free < mem_min )); then
         printf 'free memory %s%% is below %s%%' "$mem_free" "$mem_min"
@@ -6033,13 +6042,12 @@ _cmd_role_resolve() {
 _role_infer_from_name() {
     # Legacy name inference (fallback only): TMUX--<host>--fm-* or orch-* is an
     # orchestrator of unknown kind. Prints "orchestrator" or nothing.
-    local name="$1" rest slug
+    local name="$1" rest
     [[ "$name" == TMUX--* ]] || return 0
     rest="${name#TMUX--}"
     [[ "$rest" == *--* ]] || return 0
-    slug="$(printf '%s' "${rest#*--}" | tr '[:upper:]' '[:lower:]')"
-    case "$slug" in
-        fm-*|orch-*) printf 'orchestrator' ;;
+    case "${rest#*--}" in
+        [Ff][Mm]-*|[Oo][Rr][Cc][Hh]-*) printf 'orchestrator' ;;
     esac
 }
 
@@ -20270,6 +20278,8 @@ _restore_plan_json() {
         --host-id "$host_id" --hostname "$hostname_value" \
         --claude-sessions-dir "$CLAUDE_SESSIONS_DIR" --metadata-dir "$SESSION_METADATA_DIR")
     [[ -n "$codex_evidence" ]] && argv+=(--codex-evidence "$codex_evidence")
+    # After a server death a live session file that cannot be read is never "not running".
+    if [[ "${7:-}" == death ]]; then argv+=(--hold-unreadable); fi
     python3 "$SCRIPT_DIR/lib/snapshot_restore.py" "${argv[@]}"
 }
 
@@ -20803,7 +20813,31 @@ _restore_lock_live() { # lock_dir: 0 when a live run holds it (pid alive, this b
     (( now - created <= $(_restore_lock_holder_max_age "$dir") ))
 }
 
-_restore_lock_acquire() { # run_id max_age_seconds. 0 = held by us, 1 = held by another run, 2 = no restore dir
+_restore_lock_stale_sure() { # lock_dir: 0 when every fact that makes this lock stale really was read (builtin reads)
+    local dir="$1" f pid="" created="" holder_max="" lock_boot="" now
+    for f in pid created max_age boot_id; do
+        [[ -s "$dir/$f" ]] || continue
+        case "$f" in
+            pid) read -r pid < "$dir/pid" || [[ -n "$pid" ]] || return 1 ;;
+            created) read -r created < "$dir/created" || [[ -n "$created" ]] || return 1 ;;
+            max_age) read -r holder_max < "$dir/max_age" || [[ -n "$holder_max" ]] || return 1 ;;
+            boot_id) read -r lock_boot < "$dir/boot_id" || [[ -n "$lock_boot" ]] || return 1 ;;
+        esac
+    done 2>/dev/null
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then return 0; fi
+    _restore_boot_id_resolve
+    if [[ -n "$lock_boot" && "$_RR_BOOT_ID_SRC" != epoch && -n "$_RR_BOOT_ID" && "$lock_boot" != "$_RR_BOOT_ID" ]]; then return 0; fi
+    now="$(date +%s)" || return 1
+    [[ "$now" =~ ^[0-9]+$ ]] || return 1
+    [[ "$created" =~ ^[0-9]+$ ]] || created="$(_restore_lock_created "$dir")"
+    [[ "$created" =~ ^[0-9]+$ ]] || return 1
+    if [[ -z "$pid" ]]; then (( now - created >= 5 )); return; fi
+    if ! [[ "$holder_max" =~ ^[0-9]+$ ]]; then holder_max=3300
+    elif (( ${#holder_max} > 7 || holder_max > 86400 )); then holder_max=86400; fi
+    (( now - created > holder_max ))
+}
+
+_restore_lock_acquire() { # run_id max_age_seconds [strict: after a server death, never call a lock stale on a failed read]. 0 = held by us, 1 = held by another run, 2 = no restore dir
     local run_id="$1" max_age="$2" dir attempt now created pid age stale why="" holder_max
     dir="$(_restore_lock_dir)"
     _restore_dir_init || return 2
@@ -20832,6 +20866,7 @@ _restore_lock_acquire() { # run_id max_age_seconds. 0 = held by us, 1 = held by 
         elif ! kill -0 "$pid" 2>/dev/null; then stale=1
         fi
         (( stale )) || return 1
+        if [[ "${3:-}" == strict ]] && ! _restore_lock_stale_sure "$dir"; then return 1; fi
         # Only one run can move a stale lock away; the loser retries mkdir.
         if mv "$dir" "$dir.stale.$$" 2>/dev/null; then
             _RS_LOCK_STOLEN="pid ${pid:-none}, age ${age}s${why}"
@@ -20880,7 +20915,8 @@ _restore_wait() { # seconds: a real sleep that also advances the virtual clock
     local secs="${1:-1}"
     [[ "$secs" =~ ^[0-9]+$ ]] || secs=1
     if (( secs < 1 )); then secs=1; fi
-    sleep "$secs"
+    if [[ "${_RS_DEATH:-false}" == true ]]; then sleep "$secs" || _RS_WAIT_FAILED=true
+    else sleep "$secs"; fi
     _RS_WAITED=$(( ${_RS_WAITED:-0} + secs ))
     return 0
 }
@@ -20889,7 +20925,14 @@ _restore_elapsed() {
     # max(real elapsed, the sum of the waits restore itself asked for): the
     # second term keeps a run whose sleep is stubbed from looping forever.
     local real
-    real=$(( $(date +%s) - ${_RS_START:-$(date +%s)} ))
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        # After a server death a clock that cannot be read counts as time used up.
+        real="$(date +%s)" || real=""
+        if ! [[ "$real" =~ ^[0-9]+$ ]]; then printf '999999999'; return 0; fi
+        real=$(( real - ${_RS_START:-0} ))
+    else
+        real=$(( $(date +%s) - ${_RS_START:-$(date +%s)} ))
+    fi
     if (( real < 0 )); then real=0; fi
     if (( ${_RS_WAITED:-0} > real )); then real="$_RS_WAITED"; fi
     printf '%s' "$real"
@@ -20902,19 +20945,32 @@ _restore_expired() { # 0 when the total timeout is set and used up
     return 0
 }
 
-_restore_num_gt() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !((a + 0) > (b + 0)) }'; }
+_restore_num_gt() {
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        # After a server death the answer must be printed: an awk that died is
+        # unknown (_RS_NUM_UNKNOWN, the gate holds), never "not greater".
+        case "$(awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { print ((a + 0) > (b + 0)) ? "greater" : "no" }' 2>/dev/null)" in
+            greater) return 0 ;;
+            no) return 1 ;;
+            *) _RS_NUM_UNKNOWN=true; return 1 ;;
+        esac
+    fi
+    awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit !((a + 0) > (b + 0)) }'
+}
 
 _restore_gate_probe() {
     # One gate evaluation. Sets _RS_GATE_REASON. Returns 0 to HOLD (a number
     # tripped), 1 to pass. Two readings CCTRL_RESTORE_GATE_SAMPLE seconds
     # apart give the compressor trend and the swap-in rate; an unreadable
-    # metric never holds (fail open for metrics, closed for the live count).
+    # metric never holds (fail open for metrics, closed for the live count),
+    # except after a server death, where anything unreadable holds.
     local sample="${CCTRL_RESTORE_GATE_SAMPLE:-5}" max_load="${CCTRL_RESTORE_MAX_LOAD1:-40}"
     local max_comp="${CCTRL_RESTORE_MAX_COMPRESSED_PCT:-15}" max_swap="${CCTRL_RESTORE_MAX_SWAPINS_PER_S:-50}"
     local load c1 c2 s1 s2 dt rate="" mem pressure hold=1
     [[ "$sample" =~ ^[0-9]+$ ]] || sample=5
     [[ "$max_swap" =~ ^[0-9]+$ ]] || max_swap=50
-    _RS_GATE_REASON=""
+    _RS_GATE_REASON=""; _RS_NUM_UNKNOWN=false; _RS_WAIT_FAILED=false
+    local swap="" unread=""
     load="$(_res_load1)"; c1="$(_res_compressed_pct)"; s1="$(_res_swapins)"
     if (( sample > 0 )); then _restore_wait "$sample"; fi
     c2="$(_res_compressed_pct)"; s2="$(_res_swapins)"
@@ -20923,20 +20979,29 @@ _restore_gate_probe() {
         if (( s2 >= s1 )); then rate=$(( (s2 - s1) / dt )); else rate=0; fi
     fi
     mem="$(_res_mem_free_pct)"
-    if [[ "${_RS_DEATH:-false}" == true && -z "$load" ]]; then
-        _RS_GATE_REASON="load unreadable (held: a restore after a server death never guesses)"; hold=0
-    elif [[ "${_RS_DEATH:-false}" == true && -z "$c2" ]]; then
-        _RS_GATE_REASON="compressed memory unreadable (held: a restore after a server death never guesses)"; hold=0
-    elif [[ "${_RS_DEATH:-false}" == true && -z "$rate" ]]; then
-        _RS_GATE_REASON="swap-ins unreadable (held: a restore after a server death never guesses)"; hold=0
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        swap="$(_res_swap_used_mb)"
+        if ! [[ "$load" =~ ^[0-9]+([.,][0-9]+)?$ ]]; then unread="load"
+        elif ! [[ "$c1" =~ ^[0-9]+([.,][0-9]+)?$ && "$c2" =~ ^[0-9]+([.,][0-9]+)?$ ]]; then unread="compressed memory"
+        elif [[ -z "$rate" || "$_RS_WAIT_FAILED" == true ]]; then unread="swap-ins"
+        elif ! [[ "$mem" =~ ^[0-9]+$ ]]; then unread="free memory"
+        elif ! [[ "$swap" =~ ^[0-9]+$ ]]; then unread="swap used"
+        fi
+    fi
+    if [[ -n "$unread" ]]; then
+        _RS_GATE_REASON="$unread unreadable (held: a restore after a server death never guesses)"; hold=0
     elif [[ -n "$load" ]] && _restore_num_gt "$load" "$max_load"; then
         _RS_GATE_REASON="load $load > $max_load"; hold=0
     elif [[ -n "$c1" && -n "$c2" ]] && _restore_num_gt "$c2" "$max_comp" && _restore_num_gt "$c2" "$c1"; then
         _RS_GATE_REASON="compressed memory ${c2}% > ${max_comp}% and growing (${c1}% -> ${c2}%)"; hold=0
     elif [[ -n "$rate" ]] && (( rate > max_swap )); then
         _RS_GATE_REASON="swap-ins ${rate}/s > ${max_swap}/s"; hold=0
-    elif pressure="$(_res_pressure_reason)"; then
+    elif [[ "${_RS_DEATH:-false}" == true ]] && pressure="$(_res_pressure_reason "$mem" "$swap")"; then
         _RS_GATE_REASON="$pressure"; hold=0
+    elif [[ "${_RS_DEATH:-false}" != true ]] && pressure="$(_res_pressure_reason)"; then
+        _RS_GATE_REASON="$pressure"; hold=0
+    elif [[ "${_RS_DEATH:-false}" == true && "$_RS_NUM_UNKNOWN" == true ]]; then
+        _RS_GATE_REASON="a gate number could not be compared (held: a restore after a server death never guesses)"; hold=0
     fi
     _RS_GATE_N=$(( ${_RS_GATE_N:-0} + 1 ))
     if (( _RS_GATE_N <= 500 )) && [[ -n "${_RS_SCRATCH:-}" ]]; then
@@ -21142,7 +21207,9 @@ _restore_recheck_row() {
         jq -n --argjson selected "$row" --slurpfile known "$_RS_SCRATCH/known-ids.json" '{schema_version:2,tasks:[$selected],known_task_ids:$known[0]}' > "$current_snapshot" || rc=$?
     fi
     if (( rc == 0 )); then
-        _restore_plan_json "$current_snapshot" "$_RS_CATALOGUE" "$_RS_PROCESS" "$_RS_CODEX" "$_RS_HOST_ID" "$_RS_LOCAL_HOSTNAME" > "$current_plan" || rc=$?
+        local death_arg=""
+        if [[ "${_RS_DEATH:-false}" == true ]]; then death_arg=death; fi
+        _restore_plan_json "$current_snapshot" "$_RS_CATALOGUE" "$_RS_PROCESS" "$_RS_CODEX" "$_RS_HOST_ID" "$_RS_LOCAL_HOSTNAME" $death_arg > "$current_plan" || rc=$?
     fi
     if (( rc != 0 )) || ! jq -e '(.rows | length) == 1' "$current_plan" >/dev/null 2>&1; then
         _RR_CHECK=failed; _RR_CHECK_REASON="fresh exact-task ownership evidence could not be read"
@@ -21176,7 +21243,7 @@ _restore_do_row() {
     local started cwd resume purpose label agent spawn_rc=0 key value recorded
     local receipt launch_err flag_role flag_kind
     started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    _RR_RESULT=failed; _RR_HEALTH=""; _RR_NAME=""; _RR_RETRY=true; _RR_LAUNCHED=false
+    _RR_RESULT=failed; _RR_HEALTH=""; _RR_NAME=""; _RR_RETRY=true; _RR_LAUNCHED=false; _RR_FINAL=true; _RR_NAME_UNKNOWN=false
     local flags_tsv="" row_id=""
     if [[ "${_RS_DEATH:-false}" == true ]]; then
         # After a death every value of the row comes from one checked read: a failed
@@ -21236,6 +21303,8 @@ _restore_do_row() {
             return 0 ;;
         skipped)
             _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
+            # "ambiguous" means the evidence could not answer; after a death that is not final.
+            [[ "$_RR_CHECK_ATTENTION" != ambiguous ]] || _RR_FINAL=false
             echo "Skipping restore of ${recorded:-$resume}: $_RR_CHECK_REASON" >&2
             _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "$_RR_CHECK_REASON" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" "$_RR_CHECK_ATTENTION"
             return 0 ;;
@@ -21253,6 +21322,8 @@ _restore_do_row() {
         local held_why="recorded tmux name is held by another live session"
         [[ "${_RR_NAME_UNKNOWN:-false}" != true ]] || held_why="could not tell whether the recorded tmux name is held (the tmux check failed or timed out)"
         echo "Skipping restore of $recorded: $held_why" >&2
+        # A check that could not answer is not final: a later, fresh list shows the row again.
+        [[ "${_RR_NAME_UNKNOWN:-false}" != true ]] || { _RR_FINAL=false; held_why+="; not final, list again"; }
         _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "$held_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
         return 0
     fi
@@ -21271,10 +21342,11 @@ _restore_do_row() {
             return 0
         fi
         touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_SINCE" \
-            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" 2>/dev/null || echo "unknown: the touch check failed")"
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" 2>/dev/null)" || touched_why="unknown: the touch check failed"
         if [[ -n "$touched_why" ]]; then
             _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
-            [[ "$touched_why" == unknown:* ]] || touched_why="touched since the server died: $touched_why"
+            if [[ "$touched_why" == unknown:* ]]; then _RR_FINAL=false; touched_why+="; not final, list again"
+            else touched_why="touched since the server died: $touched_why"; fi
             echo "Skipping restore of ${recorded:-$resume}: $touched_why" >&2
             _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "$touched_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
             return 0
@@ -21400,7 +21472,9 @@ _restore_settle_row() { # row_json phase attempt: launch, note it in the boot st
         restored)
             _RS_RESTORED=$(( _RS_RESTORED + 1 ))
             _restore_state_row "$id" restored "$attempt" "$_RR_NAME" ;;
-        skipped) _restore_state_row "$id" skipped "$attempt" "" ;;
+        skipped)
+            # After a death a check that could not answer leaves no mark: the row stays pickable.
+            if [[ "${_RS_DEATH:-false}" != true || "${_RR_FINAL:-true}" == true ]]; then _restore_state_row "$id" skipped "$attempt" ""; fi ;;
         already-live) _restore_state_row "$id" restored "$attempt" "" ;;
     esac
     return 0
@@ -21876,7 +21950,7 @@ _restore_death() {
         _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
         _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 )); (( _RS_TIMEOUT > 0 )) || _RS_LOCK_MAX_AGE=31536000
         _RS_LOCK_STOLEN=""
-        _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" || lock_rc=$?
+        _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" strict || lock_rc=$?
         if (( lock_rc == 1 )); then _restore_lock_refusal "$json"; return 75; fi
         if (( lock_rc != 0 )); then _restore_death_refuse "$json" 1 "the restore directory cannot be created, so the run cannot be locked; nothing launched"; return 1; fi
         _RS_HAVE_LOCK=true
@@ -22041,16 +22115,18 @@ _restore_death_core() {
     fi
     if [[ -n "$snap_hostname" && ( "$snap_hostname" == "$real_hostname" || "$snap_hostname" == "$local_hostname" ) ]]; then local_hostname="$snap_hostname"; else local_hostname="$real_hostname"; fi
     if [[ -n "${CCTRL_RESTORE_CATALOGUE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CATALOGUE_FILE" "$catalogue_file" || catalogue_rc=$?; else _task_list_json > "$catalogue_file" || catalogue_rc=$?; fi
-    if jq -e 'any((.tasks // .sessions // [])[]?; (.provider == "codex") or (.agent == "codex"))' "$source_path" >/dev/null 2>&1; then
-        if [[ -n "${CCTRL_RESTORE_CODEX_EVIDENCE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CODEX_EVIDENCE_FILE" "$codex_file" || codex_rc=$?; else _session_reconcile_codex --dry-run --json > "$codex_file" 2>/dev/null || codex_rc=$?; fi
-    else
-        printf '{"schema_version":1,"kind":"codex_reconcile_result_v1","records":[],"errors":[]}\n' > "$codex_file"
-    fi
+    local has_codex
+    has_codex="$(jq -r 'any((.tasks // .sessions // [])[]?; (.provider == "codex") or (.agent == "codex"))' "$source_path" 2>/dev/null)" || has_codex=""
+    case "$has_codex" in
+        true) if [[ -n "${CCTRL_RESTORE_CODEX_EVIDENCE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CODEX_EVIDENCE_FILE" "$codex_file" || codex_rc=$?; else _session_reconcile_codex --dry-run --json > "$codex_file" 2>/dev/null || codex_rc=$?; fi ;;
+        false) printf '{"schema_version":1,"kind":"codex_reconcile_result_v1","records":[],"errors":[]}\n' > "$codex_file" ;;
+        *) codex_rc=1 ;;  # the question could not be answered: no evidence, not "no Codex rows"
+    esac
     if (( catalogue_rc != 0 || codex_rc != 0 )); then
         _restore_death_refuse "$json" 69 "mandatory restore evidence unavailable (catalogue or Codex ownership); nothing launched"
         _scratch_rm "$scratch"; return 69
     fi
-    _restore_plan_json "$source_path" "$catalogue_file" "$process_file" "$codex_file" "$host_id" "$local_hostname" > "$planf" 2>/dev/null || plan_rc=$?
+    _restore_plan_json "$source_path" "$catalogue_file" "$process_file" "$codex_file" "$host_id" "$local_hostname" death > "$planf" 2>/dev/null || plan_rc=$?
     if (( plan_rc != 0 )) || ! jq -e 'type == "object" and (.rows | type == "array")' "$planf" >/dev/null 2>&1; then
         _restore_death_refuse "$json" 69 "the restore planner could not read the evidence; nothing launched"
         _scratch_rm "$scratch"; return 69
@@ -22106,7 +22182,7 @@ _restore_death_core() {
             _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
             _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 ))
             _RS_LOCK_STOLEN=""; lock_rc=0
-            _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" || lock_rc=$?
+            _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" strict || lock_rc=$?
             if (( lock_rc == 1 )); then _restore_lock_refusal "$json"; _scratch_rm "$scratch"; return 75; fi
             if (( lock_rc != 0 )); then _restore_death_refuse "$json" 1 "the restore directory cannot be created, so the run cannot be locked; nothing launched"; _scratch_rm "$scratch"; return 1; fi
             _RS_HAVE_LOCK=true
@@ -22170,10 +22246,14 @@ _restore_death_core() {
         _scratch_rm "$scratch"; return 1
     fi
     # The state file pins the source: a source that changed since the first launch refuses.
-    if [[ -s "$state_file" ]]; then
+    # A pin that cannot be read refuses, and the write below checks it once more.
+    if [[ -e "$state_file" ]]; then
         local pinned
-        pinned="$(jq -r '.source.sha256 // empty' "$state_file" 2>/dev/null)"
-        if [[ -n "$pinned" && "$pinned" != "$source_sha" ]]; then
+        if ! pinned="$(jq -er '.source.sha256 | select(type == "string" and length > 0)' "$state_file" 2>/dev/null)" || [[ -z "$pinned" ]]; then
+            _restore_death_refuse "$json" 1 "the snapshot this death was pinned to cannot be read from its restore state; nothing launched"
+            _scratch_rm "$scratch"; return 1
+        fi
+        if [[ "$pinned" != "$source_sha" ]]; then
             _restore_death_refuse "$json" 64 "the snapshot this death was pinned to has changed (sha256 mismatch); nothing launched"
             _scratch_rm "$scratch"; return 64
         fi
@@ -22185,7 +22265,7 @@ _restore_death_core() {
     _RS_LOG_ON=true
     _RS_STATE="$state_file"
     # shellcheck disable=SC2016
-    _restore_state_apply "$state_file" '.key = $key | .source = $source | .dead = $dead | .started_at = (.started_at // $at) | .launched_at_epoch = (.launched_at_epoch // ($now|tonumber)) | del(.final)' \
+    _restore_state_apply "$state_file" '(if (.source.sha256 // $source.sha256) != $source.sha256 then error("pinned to another snapshot") else . end) | .key = $key | .source = $source | .dead = $dead | .started_at = (.started_at // $at) | .launched_at_epoch = (.launched_at_epoch // ($now|tonumber)) | del(.final)' \
         --arg key "$key" --argjson source "$(jq -c '.source' "$dec")" --argjson dead "$(jq -c '{label:.label} + .dead' "$dec")" \
         --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg now "$now" || {
         _restore_death_refuse "$json" 1 "cannot write the restore state; nothing launched"; _scratch_rm "$scratch"; return 1; }
@@ -22200,6 +22280,10 @@ _restore_death_core() {
     _RS_RESTORED=0; _RS_FAILED=0; _RS_DEFERRED=0; _RS_FM_PROBLEM=false; _RS_STOP=""; _RS_STOP_RC=0; _RS_STOP_OUTCOME=""
     _RS_WAITED=0; _RS_START="$(date +%s)"; _RS_GATE_LAST=""; _RS_GATE_N=0; _RS_LAUNCH_N=0; _RS_QUEUE=(); _RS_QH=0; _RS_PINNED=false
     _RS_GATE_HOLD_MAX="${CCTRL_RESTORE_DEATH_HOLD_MAX:-600}"; [[ "$_RS_GATE_HOLD_MAX" =~ ^[0-9]+$ ]] || _RS_GATE_HOLD_MAX=600
+    if ! [[ "$_RS_START" =~ ^[0-9]+$ ]]; then
+        _restore_death_refuse "$json" 1 "the clock cannot be read; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     _RS_MAX_ATTEMPTS=1
     _RS_FM_TIMEOUT="${CCTRL_RESTORE_FM_BOOT_TIMEOUT:-180}"; [[ "$_RS_FM_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_FM_TIMEOUT=180
     _RS_WAVE_SIZE="${CCTRL_RESTORE_WAVE_SIZE:-2}"; [[ "$_RS_WAVE_SIZE" =~ ^[0-9]+$ ]] || _RS_WAVE_SIZE=2
