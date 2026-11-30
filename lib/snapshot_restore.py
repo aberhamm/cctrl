@@ -487,7 +487,7 @@ def claude_config_sessions_dirs(explicit: list[str], metadata_dir: str | None) -
     return seen
 
 
-def claude_live_view(process: dict[str, Any], sessions_dirs: list[str], known_ids: set[str] | None = None) -> tuple[dict[str, int], list[tuple[int, str | None]]]:
+def claude_live_view(process: dict[str, Any], sessions_dirs: list[str], known_ids: set[str] | None = None, hold_unreadable: bool = False) -> tuple[dict[str, int], list[tuple[int, str | None]]]:
     """The conversations live claudes run, read from session files.
 
     Every <sessions dir>/<pid>.json whose pid is alive (it is in the process
@@ -499,6 +499,10 @@ def claude_live_view(process: dict[str, Any], sessions_dirs: list[str], known_id
     A claude resumed without naming a conversation (bare --resume, -c, a
     picker search term) whose pid has no valid session file is "unknown":
     (pid, realpath of its cwd or None). Returns ({session id: pid}, [unknown]).
+
+    hold_unreadable (a restore after a server death): a directory that cannot
+    be listed raises, and a live pid's file that cannot be read makes that pid
+    unknown with no cwd, which holds every Claude row.
     """
     known: dict[str, int] = {}
     unknown: list[tuple[int, str | None]] = []
@@ -514,7 +518,11 @@ def claude_live_view(process: dict[str, Any], sessions_dirs: list[str], known_id
     for directory in sessions_dirs:
         try:
             names = sorted(os.listdir(directory))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if hold_unreadable:
+                raise RuntimeError(f"the live session files cannot be listed ({exc.strerror})") from exc
             continue
         for name in names:
             if not name.endswith(".json") or not name[:-5].isdigit():
@@ -525,7 +533,11 @@ def claude_live_view(process: dict[str, Any], sessions_dirs: list[str], known_id
                 continue
             try:
                 value = json.loads((Path(directory) / name).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
             except Exception:
+                if hold_unreadable:
+                    unknown.append((pid, None))
                 continue
             if not isinstance(value, dict) or not text(value.get("sessionId")) or value.get("pid", pid) != pid:
                 continue
@@ -936,7 +948,7 @@ def plan(args: argparse.Namespace) -> int:
     # still has to know every other conversation of the run.
     known_task_ids |= {i for i in snapshot.get("known_task_ids") or [] if isinstance(i, str)}
     known_task_ids.discard(None)
-    claude_known, claude_unknown = claude_live_view(process, sessions_dirs, known_task_ids) if process_ok else ({}, [])
+    claude_known, claude_unknown = claude_live_view(process, sessions_dirs, known_task_ids, getattr(args, "hold_unreadable", False)) if process_ok else ({}, [])
 
     results = []
     global_errors: list[dict[str, str]] = []
@@ -1330,11 +1342,17 @@ class _Unknown(Exception):
     """Something the touch check needs could not be read: the row counts as touched."""
 
 
-def _record_files(metadata_dir: str | None, name: str | None) -> list[tuple[Path, dict[str, Any]]]:
-    """The launch records of one tmux name. A directory or a record that cannot be read is
-    _Unknown: the unreadable one may be this row's own."""
+def _record_files(metadata_dir: str | None, task: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]:
+    """The launch records of one tmux name. A directory that cannot be read is _Unknown. A record
+    that cannot be read is _Unknown for the row it may belong to: its file name or its text names
+    the row. One whose bytes cannot be read and whose name does not settle it is everybody's."""
+    name = task.get("tmux_session")
     if not metadata_dir or not name:
         raise _Unknown("no launch record directory to read")
+    task_id = task.get("provider_task_id")
+    key = "\0".join(str(part) for part in (task.get("provider"), task.get("host_id"), task_id))
+    own_stems = {str(name), re.sub(r"[/:]", "_", str(name)), "task-" + hashlib.sha256(key.encode()).hexdigest()}
+    own_words = [str(word) for word in (name, task_id) if word]
     root = Path(metadata_dir)
     out: list[tuple[Path, dict[str, Any]]] = []
     try:
@@ -1344,10 +1362,23 @@ def _record_files(metadata_dir: str | None, name: str | None) -> list[tuple[Path
     except OSError as exc:
         raise _Unknown(f"the launch record directory cannot be read ({exc.strerror})") from exc
     for path in entries:
+        raw = ""
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise _Unknown(f"a launch record cannot be read ({path.name})") from exc
+            data = path.read_bytes()
+            raw = data.decode("utf-8", errors="replace")
+            value = json.loads(data.decode("utf-8"))
+        except FileNotFoundError:
+            info = _stat_or_none(path)
+            if info is None and not path.is_symlink():
+                continue  # removed since the listing
+            raise _Unknown(f"a launch record cannot be read ({path.name})")
+        except (OSError, ValueError, RecursionError) as exc:
+            info = _stat_or_none(path)
+            mine = path.stem in own_stems or any(
+                re.search(r"(?<![A-Za-z0-9._-])" + re.escape(word) + r"(?![A-Za-z0-9._-])", raw) for word in own_words)
+            if mine or (not raw and (info is None or info.st_size > 0)):
+                raise _Unknown(f"a launch record cannot be read ({path.name})") from exc
+            continue
         if isinstance(value, dict) and name in {value.get("tmux_session"), value.get("name")}:
             out.append((path, value))
     return out
@@ -1419,8 +1450,7 @@ def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, pr
     that cannot be read, or no record, transcript or rollout at all, comes back as an
     'unknown: ...' reason (the row is then refused, never launched)."""
     try:
-        name = task.get("tmux_session")
-        records = _record_files(metadata_dir, name)
+        records = _record_files(metadata_dir, task)
         if not records:
             raise _Unknown("no launch record for this session")
         extra: list[str] = []
@@ -1593,6 +1623,7 @@ def main() -> int:
     plan_parser.add_argument("--hostname", required=True)
     plan_parser.add_argument("--claude-sessions-dir", action="append", default=[], help="a Claude <config dir>/sessions (repeatable): <pid>.json names the conversation a live claude runs")
     plan_parser.add_argument("--metadata-dir", help="launch records; their claude_config_dir adds more sessions dirs")
+    plan_parser.add_argument("--hold-unreadable", action="store_true", help="after a server death: a live session file that cannot be read holds instead of counting as not running")
     plan_parser.add_argument("--strict", action="store_true", help="exit 75 on any conflict and 69 on any missing evidence (pre-boot-restore behaviour)")
     plan_parser.set_defaults(func=plan)
     flags_parser = sub.add_parser("launch-flags")
