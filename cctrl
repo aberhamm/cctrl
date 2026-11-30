@@ -22018,7 +22018,8 @@ _restore_death_core() {
         _restore_death_refuse "$json" 1 "could not read the known session ids; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
-    _restore_log run-start boot false source "$source_path" selection after-server-death why "$key" boot_id "$boot_id"
+    _restore_log run-start boot false source "$source_path" selection after-server-death why "$key" boot_id "$boot_id" \
+        cap "$_RS_MAX_ACTIVE" wave_size "$_RS_WAVE_SIZE" max_attempts "$_RS_MAX_ATTEMPTS" live_at_death "$at_death"
     # Order: the fleet manager of the picks first and alone, then orchestrators, then workers.
     local row item fm_row="" rrole
     local -a orch_q=() work_q=()

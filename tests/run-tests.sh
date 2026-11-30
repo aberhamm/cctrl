@@ -20506,6 +20506,137 @@ test_death_a_server_label_with_odd_characters_still_lists_its_rows() {
     return 0
 }
 
+_death_run_start() { # dir: the last run-start event of the restore log
+    jq -c 'select(.event == "run-start")' "$1/data/restore/restore.log" 2>/dev/null | tail -n 1
+}
+
+_death_more_live() { # dir n: n more rows that were live in the dead server (they only count toward live-at-death)
+    _death_set_snapshot "$1" ".tasks += [range(0;$2) | {provider:\"claude\", provider_task_id:(\"more-\"+tostring), tmux_session:(\"TMUX--more\"+tostring), tmux_server:\"main\", live:true}]"
+}
+
+test_death_the_run_limits_are_set_by_the_plan() {
+    local dir="$TMPDIR/death-limits" out rc=0 rs now
+    # 4 live at death: the cap is 4 (never more than were live), waves of 2, one attempt per row
+    _death_fixture "$dir"
+    out="$(_death_pick "$dir" TMUX--homelab)" || fail "launch failed: $out"
+    rs="$(_death_run_start "$dir")"
+    [[ "$(jq -r '[.cap, .wave_size, .max_attempts, .live_at_death] | join(",")' <<< "$rs")" == "4,2,1,4" ]] || fail "limits with 4 live at death: $rs"
+    # 25 live at death and a huge ceiling asked for: the cap is 20
+    _death_fixture "$dir-b"
+    _death_more_live "$dir-b" 21
+    out="$(CCTRL_RESTORE_MAX_ACTIVE=99 _death_pick "$dir-b" TMUX--homelab)" || fail "launch failed: $out"
+    rs="$(_death_run_start "$dir-b")"
+    [[ "$(jq -r '.cap' <<< "$rs")" == 20 ]] || fail "the cap must stop at 20: $rs"
+    # a crash loop with --again: cap 10 and one session per wave
+    _death_fixture "$dir-c"
+    _death_more_live "$dir-c" 21
+    now="$(date +%s)"
+    mkdir -p "$dir-c/data/restore"
+    jq -n --argjson n "$now" '{key:"death-boot-aaaa-main-1-1",launched_at_epoch:($n-600),rows:{}}' > "$dir-c/data/restore/death-boot-aaaa-main-1-1.json"
+    out="$(_death_pick "$dir-c" TMUX--homelab --again)" || fail "launch failed: $out"
+    rs="$(_death_run_start "$dir-c")"
+    [[ "$(jq -r '[.cap, .wave_size] | join(",")' <<< "$rs")" == "10,1" ]] || fail "--again limits: $rs"
+}
+
+test_death_a_swap_or_compressor_metric_that_cannot_be_read_holds() {
+    local dir="$TMPDIR/death-metric" out rc=0 which
+    for which in SWAPINS COMPRESSED_PCT; do
+        rc=0
+        _death_fixture "$dir-$which"
+        : > "$dir-$which/empty"
+        _restore_sleep_stub "$dir-$which" 'exit 0'
+        out="$(CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_pick_with_metric "$dir-$which" "$which" TMUX--homelab)" || rc=$?
+        [[ "$rc" != 0 ]] || fail "an unreadable $which must hold the launch: $out"
+        [[ "$(_restore_spawn_count "$dir-$which")" == 0 ]] || fail "launched while $which was unreadable"
+    done
+}
+
+_death_pick_with_metric() { # dir WHICH name: list, then launch NAME with the WHICH metric unreadable
+    local dir="$1" which="$2" name="$3" dg
+    dg="$(_death_digest "$dir")"
+    if [[ "$which" == SWAPINS ]]; then
+        CCTRL_FAKE_SWAPINS="" CCTRL_FAKE_SWAPINS_FILE="$dir/empty" _death_run "$dir" --only-exact "$name" --plan "$dg" </dev/null 2>&1
+    else
+        CCTRL_FAKE_COMPRESSED_PCT="" CCTRL_FAKE_COMPRESSED_PCT_FILE="$dir/empty" _death_run "$dir" --only-exact "$name" --plan "$dg" </dev/null 2>&1
+    fi
+}
+
+test_death_a_name_held_by_a_live_session_is_skipped() {
+    local dir="$TMPDIR/death-held" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    out="$(TMUX_FAKE_SESSIONS=TMUX--homelab _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched over a live session of the same name: $out"
+    assert_contains "$out" "held by another live session"
+}
+
+test_death_a_row_used_between_two_waves_is_not_launched() {
+    # Checked again right before each launch: row two is used by hand while row one starts.
+    local dir="$TMPDIR/death-between" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    mkdir -p "$dir/claude-projects/p"
+    _restore_sleep_stub "$dir" "[ -s '$dir/launch.log' ] && { : > '$dir/claude-projects/p/conv-aaa-111.jsonl'; : > '$dir/claude-projects/p/conv-bbb-222.jsonl'; }; exit 0"
+    out="$(CCTRL_RESTORE_WAVE_SIZE=1 CCTRL_RESTORE_WAVE_PAUSE=1 _death_run "$dir" --only-exact TMUX--homelab --only-exact TMUX--cctrl --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the second row was used before its turn and must not launch (launched $(_restore_spawn_count "$dir")): $out"
+    assert_contains "$out" "touched since the server died"
+}
+
+test_death_the_fleet_manager_launches_first() {
+    local dir="$TMPDIR/death-fmfirst" out rc=0 dg
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222") | .launch_flags) += {role:"orchestrator",orch_kind:"fleet"}'
+    dg="$(_death_digest "$dir")"
+    out="$(CCTRL_RESTORE_WAVE_SIZE=1 _death_run "$dir" --only-exact TMUX--cctrl --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$(_restore_spawn_count "$dir")" == 2 ]] || fail "both rows must launch: $out"
+    [[ "$(sed -n 1p "$dir/launch.log")" == *conv-bbb-222* ]] || fail "the fleet manager must launch first: $(cat "$dir/launch.log")"
+}
+
+test_death_a_digest_from_the_future_is_refused() {
+    local dir="$TMPDIR/death-future" out rc=0 dg now
+    _death_fixture "$dir"
+    now="$(date +%s)"
+    dg="$(SR_NOW=$(( now + 1000 )) _death_digest "$dir")"
+    [[ "$dg" == "$(( now + 1000 ))-"* ]] || fail "fixture invalid: digest $dg"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect future 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a digest from the future launched"
+}
+
+test_death_a_new_server_that_started_before_the_old_one_is_refused() {
+    local dir="$TMPDIR/death-clock" out rc=0 os
+    _death_fixture "$dir"
+    os="$(jq '.servers[0].start_time' "$dir/data/snapshots/latest.json")"
+    jq -n --argjson s $(( os - 5 )) '[{label:"main", socket:"/x/main", pid:2000, start_time:$s, instance_id:null, sessions:0}]' > "$dir/servers-now.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect clock 69 "$out" "$rc"
+    ! grep -q "TMUX--homelab" <<< "$out" || fail "rows were listed for a server that cannot be later than the old one: $out"
+}
+
+test_death_a_capture_that_saw_the_servers_change_records_no_identity() {
+    local bin sdir pdir meta snapdir ev
+    _death_snap_fixture sc
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" "$ev/s2.json" || fail "capture failed"
+    [[ "$(jq -r '.server_identity' "$snapdir/latest.json")" == changed ]] || fail "identity must read changed: $(jq -c '{server_identity,servers}' "$snapdir/latest.json")"
+    [[ "$(jq '(.servers // []) | length' "$snapdir/latest.json")" == 0 ]] || fail "a capture over a changing server must not record a server identity"
+}
+
+test_death_a_partial_or_other_boot_list_is_not_preserved() {
+    local bin sdir pdir meta snapdir ev how
+    for how in partial otherboot; do
+        _death_snap_fixture "sd-$how"
+        _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 1 failed"
+        if [[ "$how" == partial ]]; then
+            jq '.capture_quality.status = "partial"' "$snapdir/latest.json" > "$ev/x.json" && mv "$ev/x.json" "$snapdir/latest.json"
+        else
+            jq '.boot_id = "boot-zzzz"' "$snapdir/latest.json" > "$ev/x.json" && mv "$ev/x.json" "$snapdir/latest.json"
+        fi
+        sleep 1
+        _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture 2 failed"
+        [[ -z "$(ls "$snapdir/deaths" 2>/dev/null)" ]] || fail "a $how list was preserved: $(ls "$snapdir/deaths")"
+    done
+}
+
 test_death_a_codex_session_used_after_the_death_is_touched() {
     # A Codex thread keeps no Claude transcript: its rollout file is the evidence.
     local dir="$TMPDIR/death-codex" out rc=0 ns before after
@@ -20697,13 +20828,14 @@ test_death_digest_changes_when_the_list_changes() {
 }
 
 test_death_a_name_that_matches_two_rows_is_refused() {
+    # Two different conversations carry the same tmux name: naming it is ambiguous and refuses everything.
     local dir="$TMPDIR/death-two" out rc=0
     _death_fixture "$dir"
-    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")).tmux_session = "TMUX--cctrl--2"'
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")).tmux_session = "TMUX--cctrl"'
     out="$(_death_pick "$dir" "TMUX--cctrl")" || rc=$?
-    # An exact name must match exactly one row; a bare repo prefix that fits both is refused.
-    out="$(_death_pick "$dir" "cctrl")" || rc=$?
-    [[ "$(_restore_spawn_count "$dir")" -le 1 ]] || fail "an ambiguous name launched more than one row"
+    _death_expect two-rows 64 "$out" "$rc"
+    assert_contains "$out" "more than one row"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an ambiguous name launched a row"
 }
 
 test_death_second_launch_of_the_same_row_is_final() {
