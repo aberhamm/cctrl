@@ -7753,8 +7753,8 @@ _peer_resolve_json() {
         [ .peers[]
           | select(.name == $n or ((.aliases // []) | index($n)))
         ]
-    ' <<< "$doc")"
-    count="$(jq -r 'length' <<< "$matches")"
+    ' <<< "$doc")" || return 1
+    count="$(jq -r 'length' <<< "$matches")" || return 1
     if [[ "$count" == "0" ]]; then
         skipped="$(jq -r '.derived_skipped' <<< "$doc")"
         reason="$(jq -r '.derived_skip_reason // empty' <<< "$doc")"
@@ -9725,16 +9725,26 @@ _mailbox_read_json() {
 }
 
 # Safe rewrite: backup, same-directory temp file, fsync, rename, fsync the dir
-# (lib/mailbox.py). If the helper cannot run at all, fall back to a temp file in
-# the same directory plus rename, so a rewrite still never half-writes.
+# (lib/mailbox.py). The input must be a JSON array of objects: an empty string
+# (a jq that failed upstream), "null" or anything else is refused (rc 1) before
+# a byte is written, so a failed jq can never replace the mailbox with nothing.
+# If the helper cannot run at all, fall back to a temp file in the same
+# directory, check the jq rc, the line count (non-empty when the array is) and
+# only then rename, so a rewrite never half-writes. On failure the store is
+# untouched.
 _mailbox_rewrite_json_locked() {
-    local messages_json="$1" tmp
+    local messages_json="$1" tmp want got
+    want="$(jq -r 'if type == "array" and all(.[]; type == "object") then length else error("not an array of objects") end' <<< "$messages_json" 2>/dev/null)" || return 1
+    [[ "$want" =~ ^[0-9]+$ ]] || return 1
     if command python3 "$SCRIPT_DIR/lib/mailbox.py" rewrite "$MESSAGES_FILE" <<< "$messages_json"; then
         return 0
     fi
     tmp="$(mktemp "$MESSAGES_FILE.tmp.XXXXXX")" || return 1
-    if jq -c '.[]' <<< "$messages_json" > "$tmp" && mv -f "$tmp" "$MESSAGES_FILE"; then
-        return 0
+    if jq -c '.[]' <<< "$messages_json" > "$tmp"; then
+        got="$(wc -l < "$tmp" 2>/dev/null | tr -d ' ')" || got=""
+        if [[ "$got" == "$want" ]] && { [[ "$want" -eq 0 ]] || [[ -s "$tmp" ]]; } && mv -f "$tmp" "$MESSAGES_FILE"; then
+            return 0
+        fi
     fi
     rm -f "$tmp"
     return 1
@@ -9789,7 +9799,7 @@ _mailbox_status_filter_json() {
     printf '%s\n' "$effective" | tr ',' '\n' | while IFS= read -r status; do
         status="${status//[[:space:]]/}"
         [[ -n "$status" ]] && printf '%s\n' "$status"
-    done | jq -R . | jq -s 'unique'
+    done | jq -Rsc 'split("\n") | map(select(. != "")) | unique'
 }
 
 _mailbox_print_messages_human() {
@@ -9926,17 +9936,29 @@ _mailbox_resolve_identity_for_mode() {
         _mailbox_require_peer "peer" "$identity" false
         return 1
     fi
-    if jq -e '.provider_task_id != null or .external_identity != null' <<< "$peer_json" >/dev/null \
-        && ! _peer_sender_binding_mismatch "$identity" "$peer_json" "" false false; then
+    # A jq that fails here must not read as "no binding" or "no created_at":
+    # that would switch the addressee guard off. Only jq's own false (rc 1)
+    # means "nothing to check".
+    local _bound_rc=0
+    jq -e '.provider_task_id != null or .external_identity != null' <<< "$peer_json" >/dev/null || _bound_rc=$?
+    if [[ $_bound_rc -gt 1 ]]; then
+        [[ "$json" == "true" ]] && _json_error "validation" "Could not read the peer record (jq failed)." || echo -e "${RED}Could not read the peer record (jq failed).${RESET}" >&2
+        return 1
+    fi
+    if [[ $_bound_rc -eq 0 ]] && ! _peer_sender_binding_mismatch "$identity" "$peer_json" "" false false; then
         _json_error "sender-mismatch" "Mailbox identity does not match the exact caller provider session"
         return 66
     fi
-    MAILBOX_RESOLVED_IDENTITY="$(jq -r '.name' <<< "$peer_json")"
+    MAILBOX_RESOLVED_IDENTITY="$(jq -r '.name' <<< "$peer_json")" || MAILBOX_RESOLVED_IDENTITY=""
+    [[ -n "$MAILBOX_RESOLVED_IDENTITY" ]] || {
+        [[ "$json" == "true" ]] && _json_error "validation" "Could not read the peer record (jq failed)." || echo -e "${RED}Could not read the peer record (jq failed).${RESET}" >&2
+        return 1
+    }
     # Stash the current occupant's created_at so read paths (recv, inbox) can
     # apply the addressee guard without re-resolving. Empty when the peer carries
     # no stamp (manual peer) — the guard treats that as absence and delivers.
-    MAILBOX_RESOLVED_PEER_CREATED="$(jq -r '.created_at // ""' <<< "$peer_json")"
-    MAILBOX_RESOLVED_PROVIDER_ID="$(jq -r '.provider_task_id // ""' <<< "$peer_json")"
+    MAILBOX_RESOLVED_PEER_CREATED="$(jq -r '.created_at // ""' <<< "$peer_json")" || return 1
+    MAILBOX_RESOLVED_PROVIDER_ID="$(jq -r '.provider_task_id // ""' <<< "$peer_json")" || return 1
 }
 
 # Plan 077: does a resolved sender peer's tmux_target/session match the
@@ -10846,12 +10868,19 @@ _peer_cmd_send_impl() {
               attest: $attest,
               history: [{at: $now, status: "queued", by: $from}]
             } + (if $unknown then {unknown_peer: true} else {} end)')"
-        message="$(_peer_seal_message "$message" "$seal_host_id")"
-        # A truncated last line (no newline) would swallow this message: end it first.
-        if [[ -s "$MESSAGES_FILE" && -n "$(tail -c 1 "$MESSAGES_FILE" 2>/dev/null)" ]]; then
-            printf '\n' >> "$MESSAGES_FILE"
+        # A jq that failed leaves an empty message: append nothing (an empty or
+        # non-object line would corrupt the file's next read).
+        if ! jq -e 'type == "object"' <<< "$message" >/dev/null 2>&1; then
+            echo "cctrl: could not build the message (jq failed); nothing was sent." >&2
+            rc=1
+        else
+            message="$(_peer_seal_message "$message" "$seal_host_id")"
+            # A truncated last line (no newline) would swallow this message: end it first.
+            if [[ -s "$MESSAGES_FILE" && -n "$(tail -c 1 "$MESSAGES_FILE" 2>/dev/null)" ]]; then
+                printf '\n' >> "$MESSAGES_FILE"
+            fi
+            printf '%s\n' "$message" >> "$MESSAGES_FILE"
         fi
-        printf '%s\n' "$message" >> "$MESSAGES_FILE"
     }; then
         rc=1
     fi
@@ -10908,7 +10937,7 @@ _peer_cmd_inbox() {
     guard="$(_peer_guard_defs)"
     _mailbox_read_json_or_error "$json" || return $?
     messages="$MAILBOX_MESSAGES"
-    statuses="$(_mailbox_status_filter_json "$status_csv" "queued,delivered")"
+    statuses="$(_mailbox_status_filter_json "$status_csv" "queued,delivered")" || return 1
     # Addressee guard: a listing must not reveal mail (or its id) queued for a
     # previous occupant of this name, or a receiver could then `peer show` it.
     messages="$(jq --arg who "$identity" --arg peer "$peer_created" --arg provider "${MAILBOX_RESOLVED_PROVIDER_ID:-}" --argjson statuses "$statuses" "$guard"'
@@ -10944,7 +10973,7 @@ _peer_cmd_outbox() {
     identity="$MAILBOX_RESOLVED_IDENTITY"
     _mailbox_read_json_or_error "$json" || return $?
     messages="$MAILBOX_MESSAGES"
-    statuses="$(_mailbox_status_filter_json "$status_csv" "")"
+    statuses="$(_mailbox_status_filter_json "$status_csv" "")" || return 1
     messages="$(jq --arg who "$identity" --argjson statuses "$statuses" '
         [ .[] | .status as $status | select(.from == $who and (($statuses | length) == 0 or ($statuses | index($status)))) ]
     ' <<< "$messages")"
@@ -11115,7 +11144,10 @@ _peer_cmd_ack() {
                     changed: ($ack | length > 0) }
             ' <<< "$messages")" || rc=1
             if [[ $rc -eq 0 ]] && [[ "$(jq -r '.changed' <<< "$batch_json")" == "true" ]]; then
-                _mailbox_rewrite_json_locked "$(jq -c '.messages' <<< "$batch_json")"
+                _mailbox_rewrite_json_locked "$(jq -c '.messages' <<< "$batch_json")" || {
+                    rc=1
+                    echo "cctrl: could not record the ack (mailbox rewrite failed); nothing was acked." >&2
+                }
             fi
         fi
     }; then
@@ -11276,7 +11308,7 @@ _peer_cmd_recv() {
     identity="$MAILBOX_RESOLVED_IDENTITY"
     local peer_created="$MAILBOX_RESOLVED_PEER_CREATED" guard
     guard="$(_peer_guard_defs)"
-    statuses="$(_mailbox_status_filter_json "$status_csv" "queued")"
+    statuses="$(_mailbox_status_filter_json "$status_csv" "queued")" || return 1
     # One token per recv call: stored on every message this call flips to
     # delivered (outside the sealed fields) and printed with the result, so
     # `ack --batch TOKEN` can ack exactly what this call returned.
@@ -11308,13 +11340,20 @@ _peer_cmd_recv() {
                         else . end)
                 ' <<< "$messages")" || rc=1
                 if [[ $rc -eq 0 ]]; then
-                    if [[ "$(jq -r 'length' <<< "$batch_ids")" -gt 0 ]] && [[ -n "$(jq -r --argjson ids "$batch_ids" '[.[] | select(.status == "queued" and (.id as $i | $ids | index($i)) != null)] | .[0].id // empty' <<< "$messages")" ]]; then
+                    local batch_n="" first_queued=""
+                    batch_n="$(jq -r 'length' <<< "$batch_ids")" || rc=1
+                    if [[ $rc -eq 0 && "$batch_n" -gt 0 ]]; then
+                        first_queued="$(jq -r --argjson ids "$batch_ids" '[.[] | select(.status == "queued" and (.id as $i | $ids | index($i)) != null)] | .[0].id // empty' <<< "$messages")" || rc=1
+                    fi
+                    if [[ $rc -ne 0 ]]; then
+                        echo "cctrl: could not read the mailbox (jq failed); nothing was received, the mail is still queued." >&2
+                    elif [[ -n "$first_queued" ]]; then
                         # A failed rewrite means nothing was marked: print nothing
                         # (the mail is still queued) rather than show mail the
                         # disk still calls queued.
                         _mailbox_rewrite_json_locked "$updated" || { rc=1; echo "cctrl: could not record delivery (mailbox rewrite failed); nothing was received, the mail is still queued." >&2; }
                     fi
-                    [[ $rc -ne 0 ]] || selected="$(jq -c --argjson ids "$batch_ids" '[$ids[] as $i | (.[] | select(.id == $i))]' <<< "$updated")"
+                    [[ $rc -ne 0 ]] || selected="$(jq -c --argjson ids "$batch_ids" '[$ids[] as $i | (.[] | select(.id == $i))]' <<< "$updated")" || rc=1
                 fi
             fi
         elif [[ $rc -eq 0 ]]; then
@@ -11327,13 +11366,18 @@ _peer_cmd_recv() {
                 ([.[] | select(.to == $who and .status == "queued" and allowed("queued") and deliverable_provider($peer;$provider))][0].id)
                 // ([.[] | select(.to == $who and .status == "delivered" and allowed("delivered") and deliverable_provider($peer;$provider))][0].id)
                 // empty
-            ' <<< "$messages")"
-            if [[ -z "$selected_id" ]]; then
+            ' <<< "$messages")" || rc=1
+            if [[ $rc -ne 0 ]]; then
+                echo "cctrl: could not read the mailbox (jq failed); nothing was received, the mail is still queued." >&2
+            elif [[ -z "$selected_id" ]]; then
                 selected="null"
             else
                 local current_status now
-                current_status="$(jq -r --arg id "$selected_id" '[.[] | select(.id == $id)][0].status' <<< "$messages")"
-                if [[ "$current_status" == "queued" ]]; then
+                current_status="$(jq -r --arg id "$selected_id" '[.[] | select(.id == $id)][0].status' <<< "$messages")" || current_status=""
+                if [[ -z "$current_status" ]]; then
+                    rc=1
+                    echo "cctrl: could not read the mailbox (jq failed); nothing was received, the mail is still queued." >&2
+                elif [[ "$current_status" == "queued" ]]; then
                     now="$(_peer_now_utc)"
                     updated="$(jq --arg id "$selected_id" --arg who "$identity" --arg now "$now" --arg tok "$ack_token" '
                         map(
@@ -11345,9 +11389,9 @@ _peer_cmd_recv() {
                             | .history = ((.history // []) + [{at: $now, status: "delivered", by: $who}])
                           else . end
                         )
-                    ' <<< "$messages")"
-                    if _mailbox_rewrite_json_locked "$updated"; then
-                        selected="$(jq --arg id "$selected_id" '[.[] | select(.id == $id)][0]' <<< "$updated")"
+                    ' <<< "$messages")" || updated=""
+                    if [[ -n "$updated" ]] && _mailbox_rewrite_json_locked "$updated"; then
+                        selected="$(jq --arg id "$selected_id" '[.[] | select(.id == $id)][0]' <<< "$updated")" || rc=1
                     else
                         rc=1
                         echo "cctrl: could not record delivery (mailbox rewrite failed); nothing was received, the mail is still queued." >&2
@@ -13800,7 +13844,7 @@ _peer_cmd_gc() {
     older_seconds="$DURATION_SECONDS"
     unset DURATION_SECONDS
     local statuses messages eligible remaining now_epoch count rc=0 lock_rc=0 error=""
-    statuses="$(_mailbox_status_filter_json "$status_csv" "")"
+    statuses="$(_mailbox_status_filter_json "$status_csv" "")" || return 1
     now_epoch="$(_peer_now_epoch)"
     _mailbox_lock_acquire || return $?
     if ! {
