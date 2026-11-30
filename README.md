@@ -1163,6 +1163,44 @@ first launch is refused (exit 1) as `cctrl start` would. Test seams:
 `CCTRL_FAKE_LOAD1[_FILE]`, `CCTRL_FAKE_COMPRESSED_PCT[_FILE]`,
 `CCTRL_FAKE_SWAPINS[_FILE]`.
 
+**Restore after the tmux server died (`--after-server-death`).** A tmux server
+can die while the machine stays up (a crash, a stray kill); `--boot` does not
+cover that, because the boot id is unchanged. Snapshots now record each tmux
+server's identity (`boot_id`, and per server its label, pid, start time and
+process start; additive fields, schema stays 2) and, when a server's identity
+changes, the previous `latest.json` is kept once under `snapshots/deaths/` (the
+newest 5; a copy whose restore has not finished is never pruned).
+`cctrl session restore --after-server-death [--server LABEL] [--death KEY]`
+only LISTS by default and launches nothing. It proves the server died (same
+boot id; the old pid and start absent from a successful process-table read; the
+same label answering with a different, later server), picks the newest complete
+snapshot that carries the dead server's identity and was taken before the new
+server started, and shows the rows that were live in it under that server's
+label (a row without a server label is shown as "server unknown" and cannot be
+launched). cctrl cannot tell a session closed by hand in the last minutes
+before the snapshot from one that died with the server, so nothing is
+pre-selected and there is no bulk option: a launch needs `--only-exact NAME`
+for each session and `--plan DIGEST` from a list at most 60 minutes old (the
+digest changes when anything the list showed changes). A name that matches no
+row or more than one row refuses the whole launch (exit 64). Sessions recorded
+as closed, archived or released, and sessions touched after the new server
+started, are never launched. A snapshot more than 15 minutes older than the new
+server needs `--accept-gap MINUTES` (at least the gap); more than 24 hours is
+refused. Refused flags: `--only --yes --rerun --boot --from --stale-ok
+--force-host`. Exit codes: 64 refused (a reboot, a server that never died, a
+stale digest); 69 the evidence is unavailable, the old server may still be
+running, or the new server is not up (cctrl never starts it); 75 partial or
+another restore holds the lock; 78 needs a decision and there is no terminal.
+Limits: at most 20 sessions (never more than were live at death), waves of 2
+with the boot restore's load, memory and swap gates, where an unreadable metric
+holds the wave; a hold of 10 minutes or a total of 45 minutes stops the run; one
+attempt per row; a row whose launch started but whose outcome is unknown is
+never retried. Another restore in the last 6 hours needs `--again` (cap 10, one
+session per wave); a third is refused. If the tmux server changes during the
+run it stops with outcome `server-died-again`. Inside a session a launch needs
+`--background`. Test seams: `CCTRL_FAKE_SERVER_IDENTITY_FILE`,
+`CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE`, `CCTRL_RESTORE_NOW`.
+
 **Boot restore (`--boot`, mdec-1114).** `cctrl session restore --boot` is what a
 LaunchAgent runs after a power cycle once the tmux server is up. It is the
 human approval for that one invocation: it implies `--yes` and `--from pre-boot`

@@ -83,6 +83,16 @@ cctrl start -d <dir> --orch-kind fleet --succeeds <old-session> -n "<label>" -m 
   **before** any handover, because `--succeeds` needs exactly one.
 - To resume a known conversation under its own tmux name, use `cctrl start -d <dir> -r <id>`, not a bare `--resume` (the picker cannot know the record; it prints a hint). A by-id resume reuses a free recorded name, refuses with exit 65 if the conversation is already live in any session, and takes the next `--N` if another session holds it; `CCTRL_RESUME_KEEP_NAME=0` turns that off. Fleet managers keep `fleet-<runtime>`.
 - A relaunch retires stale claims on its tmux name: see `predecessor-retire.jsonl` under the cctrl state audit dir; undo with `cctrl task predecessor-undo`; disable with `CCTRL_PREDECESSOR_CLOSE=off`. Never run `cctrl task resolve-conflicts --apply` on the live fleet without a supervised dry run first.
+- If the tmux server died but the machine did **not** reboot (every session
+  gone at once, `restore status` shows no run for this boot), do not use
+  `--boot`. Run `cctrl session restore --after-server-death` (it only lists),
+  show the list to the human, and launch only the exact names they choose with
+  `cctrl session restore --after-server-death --only-exact NAME ... --plan
+  DIGEST --background`. cctrl cannot tell a session the human closed by hand
+  just before the crash from one that died with the server, so never pick for
+  them and never pass every name. Exit `69` means the evidence is missing or the
+  old server may still be running: report it; do not start the tmux server
+  yourself to get past it.
 - After a **power cycle**, read `cctrl session restore status` first. The
   boot LaunchAgent runs `cctrl session restore --boot`, and that invocation
   carries the human approval for the boot restore (mdec-1114): it brings back

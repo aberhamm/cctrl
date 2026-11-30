@@ -20369,7 +20369,9 @@ test_death_unlabelled_row_is_server_unknown() {
     local dir="$TMPDIR/death-unlab" out rc=0
     _death_fixture "$dir"
     _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")) |= del(.tmux_server)'
-    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    out="$(_death_run "$dir" </dev/null 2>&1)"
+    grep -q "TMUX--homelab  \[refused: server unknown" <<< "$out" || fail "an unlabelled row must be listed as server unknown: $out"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
     _death_expect unlabelled 64 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an unlabelled row launched"
 }
@@ -20465,7 +20467,7 @@ test_death_an_interrupted_launch_is_never_retried() {
     local dir="$TMPDIR/death-intr" out rc=0 key
     _death_fixture "$dir"
     out="$(_death_pick "$dir" TMUX--cctrl)" || rc=$?
-    key="$(ls "$dir/data/restore" | grep '^death-' | head -n1)"
+    set -- "$dir"/data/restore/death-*.json; key="${1##*/}"
     # Pretend the run died after marking the row launching.
     jq '.rows["conv-bbb-222"] = {result:"launching",attempts:1} | del(.final)' "$dir/data/restore/$key" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/restore/$key"
     : > "$dir/launch.log"
@@ -20491,7 +20493,7 @@ test_death_pinned_snapshot_change_is_refused() {
     local dir="$TMPDIR/death-pin" out rc=0 key
     _death_fixture "$dir"
     out="$(_death_pick "$dir" TMUX--cctrl)" || rc=$?
-    key="$(ls "$dir/data/restore" | grep '^death-' | head -n1)"
+    set -- "$dir"/data/restore/death-*.json; key="${1##*/}"
     jq '.source.sha256 = "0000"' "$dir/data/restore/$key" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/restore/$key"
     : > "$dir/launch.log"
     rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?

@@ -388,6 +388,10 @@ _cctrl() {
                     '--stale-ok[Accept snapshots older than 24h]' \
                     '--force-host[Accept snapshots from a different host]' \
                     '--boot[Boot-time restore: pre-boot snapshot, fleet manager first, waits on gates]' \
+                    '--after-server-death[Tmux server died, no reboot: list, then restore only named rows]' \
+                    '--plan[With --after-server-death: the digest from a list run]:digest:' \
+                    '--accept-gap[With --after-server-death: accept an older snapshot (minutes)]:minutes:' \
+                    '--again[With --after-server-death: allow a second restore within 6 hours]' \
                     '--background[Re-run detached and return the run id]' \
                     '--rerun[With --boot: ignore this boot'"'"'s stored row results]' \
                     '--json[Machine-readable output]' \

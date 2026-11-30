@@ -16680,6 +16680,8 @@ cmd_session() {
             echo "    --yes                        Skip interactive confirmation (required for non-TTY)"
             echo "    --stale-ok                   Accept snapshots older than 24h"
             echo "    --force-host                 Accept snapshots from a different host"
+            echo "    --after-server-death         The tmux server died but the machine did not reboot: LIST what it held"
+            echo "                                 (launches nothing); then --only-exact NAME --plan DIGEST per session"
             echo "    --json                       Machine-readable output"
             echo "    --quiet                      Suppress informational output"
             echo "  cctrl session prune            Propose stale / never-prompted sessions to close"
@@ -20931,7 +20933,7 @@ _restore_wait_gate() {
         if [[ "${_RS_DEATH:-false}" == true ]]; then
             if ! _restore_death_server_same; then
                 _RS_STOP="server-died-again: the tmux server changed during this restore"
-                _RS_STOP_RC=1; _RS_STOP_OUTCOME=server-died-again
+                _RS_STOP_RC=1; _RS_STOP_OUTCOME="server-died-again"
                 _restore_log stop reason "$_RS_STOP"
                 echo "restore: $_RS_STOP" >&2
                 return 1
@@ -21822,7 +21824,7 @@ _restore_death_core() {
     $launching || { _scratch_rm "$scratch"; return 0; }
 
     # ---- launch: every check refuses the WHOLE run before anything starts ----
-    local gap need_gap
+    local gap
     gap="$(jq -r '.gap_minutes' "$dec")"
     if [[ "$(jq -r '.gap_warn' "$dec")" == true ]] && { [[ -z "$accept_gap" ]] || (( accept_gap < gap )); }; then
         _restore_death_refuse "$json" 64 "the snapshot is $gap minutes older than the new server; add --accept-gap $gap (or more) to accept that" "$(jq -n --argjson g "$gap" '{gap_minutes:$g}')"
@@ -21853,8 +21855,8 @@ _restore_death_core() {
         _scratch_rm "$scratch"; return 64
     fi
     # Resolve every name against ALL listed rows; one bad name refuses everything.
-    local pn sess hits hit_n picked_ids="" picked_json bad=""
-    local -a listed=() chosen=()
+    local pn sess hits hit_n picked_json bad=""
+    local -a listed=() death_chosen=()
     while IFS= read -r sess; do listed+=("$sess"); done < <(jq -r '.rows[] | .tmux_session // empty' "$rowsf")
     for pn in "${picks[@]}"; do
         hits=(); hit_n=0
@@ -21867,13 +21869,13 @@ _restore_death_core() {
             bad="${hits[0]} cannot be restored here: $(jq -r --arg s "${hits[0]}" '[.rows[] | select(.tmux_session == $s)][0] | if .status == "live" then "already running now" else .reason end' "$rowsf")"
             break
         fi
-        chosen+=("${hits[0]}")
+        death_chosen+=("${hits[0]}")
     done
     if [[ -n "$bad" ]]; then
         _restore_death_refuse "$json" 64 "$bad; nothing launched"
         _scratch_rm "$scratch"; return 64
     fi
-    picked_json="$(printf '%s\n' "${chosen[@]}" | jq -R . | jq -s 'unique')"
+    picked_json="$(printf '%s\n' "${death_chosen[@]}" | jq -R . | jq -s 'unique')"
     # The state file pins the source: a source that changed since the first launch refuses.
     if [[ -s "$state_file" ]]; then
         local pinned
@@ -21885,10 +21887,12 @@ _restore_death_core() {
     fi
     _restore_dir_init 2>/dev/null && _RS_LOG_ON=true
     _RS_STATE="$state_file"
+    # shellcheck disable=SC2016
     _restore_state_apply "$state_file" '.key = $key | .source = $source | .dead = $dead | .started_at = (.started_at // $at) | .launched_at_epoch = (.launched_at_epoch // ($now|tonumber)) | del(.final)' \
         --arg key "$key" --argjson source "$(jq -c '.source' "$dec")" --argjson dead "$(jq -c '{label:.label} + .dead' "$dec")" \
         --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg now "$now" || {
         _restore_death_refuse "$json" 1 "cannot write the restore state; nothing launched"; _scratch_rm "$scratch"; return 1; }
+    # shellcheck disable=SC2012
     ls -1t "$rdir"/death-*.json 2>/dev/null | tail -n +11 | while IFS= read -r old; do rm -f "$old"; done
 
     # ---- the engine, with the boot restore's gates and stricter limits ----
@@ -21942,6 +21946,7 @@ _restore_death_core() {
     $json || _restore_print_deferred "$planf" "$scratch/attempts.jsonl"
     local fin_rc=0
     _restore_finish "$scratch" "$json" false "$final_outcome" "$final_rc" "$final_note" || fin_rc=$?
+    # shellcheck disable=SC2016
     _restore_state_apply "$state_file" '.final = {outcome:$outcome, exit_code:($rc|tonumber), run_id:$run, at:$at}' \
         --arg outcome "$final_outcome" --arg rc "$final_rc" --arg run "$run_id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
     return "$fin_rc"
