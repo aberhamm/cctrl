@@ -1050,9 +1050,11 @@ launched. `--only` limits which rows count toward the exit code.
 `--only PATTERN` is a case-insensitive substring match on name, label, purpose
 and cwd. `--only-exact NAME` is stricter: it matches a row only when NAME equals
 (case-sensitive) the row's full tmux session name, or that name without its
-`TMUX--` or `TMUX--<tag>--` prefix. A `--2` sequence suffix is part of the name,
+`TMUX--` or `TMUX--<tag>--` prefix, where `<tag>` is this host's device tag or a
+tag cctrl knows (`ms`, `mbp`, a `hosts.json` alias); any other first segment is
+part of the name. A `--2` sequence suffix is part of the name,
 so `web` does not match `TMUX--ms--web--2`; a bare name that fits rows of several
-host tags selects all of them (use the full name to pick one). Both flags are
+known host tags selects all of them (use the full name to pick one). Both flags are
 repeatable and together they are a union. An `--only-exact` NAME that matches no
 row refuses the whole run: exit `64`, nothing launched, the name is listed on
 stderr (and as `error` under `--json`). When the run ends with rows still deferred

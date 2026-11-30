@@ -20260,6 +20260,36 @@ test_restore_only_exact_matches_whole_names() {
     echo "ok: --only-exact matches whole names, never a --N sibling"
 }
 
+test_restore_only_exact_unknown_tag_is_not_stripped() {
+    local dir="$TMPDIR/restore-only-exact-tags" out rc=0
+    _restore_fixture "$dir"
+    _restore_add_named_rows "$dir" TMUX--ms--portal TMUX--web--portal TMUX--portal TMUX--portal--2 TMUX--a--b--c
+    # The first segment is stripped only when it is a known tag (ms, mbp, hosts.json, this host's tag).
+    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "portal failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal"]' ]] \
+        || fail "portal must not match a row under an unknown tag: $(_restore_planned_names "$out")"
+    # A sequence suffix alone is not a name, and a name is not the tail of a longer one.
+    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 2 --dry-run --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "NAME 2 must match nothing (rc=$rc): $(_restore_planned_names "$out")"
+    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact c --dry-run --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "NAME c must not match TMUX--a--b--c (rc=$rc): $(_restore_planned_names "$out")"
+    # The full tmux name always works, whatever its tag.
+    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact TMUX--web--portal --dry-run --json)" || fail "full name failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--web--portal"]' ]] || fail "full name: $(_restore_planned_names "$out")"
+    # This host's own tag is known, so the bare name reaches the row.
+    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=web _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "host tag failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal","TMUX--web--portal"]' ]] \
+        || fail "this host's tag must be stripped: $(_restore_planned_names "$out")"
+    # The front door's pre-scan must skip the value: here NAME is the word --background, so nothing detaches.
+    : > "$dir/bg.log"; rc=0
+    out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact --background --yes --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 && ! -s "$dir/bg.log" ]] || fail "--only-exact --background must take the flag as the name, not detach (rc=$rc): $out"
+    # A NAME with backslashes is printed as typed.
+    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 'a\nb\c' --dry-run --json 2>"$dir/err")" || rc=$?
+    assert_contains "$(cat "$dir/err")" 'a\nb\c'
+    echo "ok: --only-exact strips only a known device tag"
+}
+
 test_restore_only_exact_unmatched_name_refused() {
     local dir="$TMPDIR/restore-only-exact-miss" out rc=0 err
     _restore_fixture "$dir"
@@ -20276,8 +20306,10 @@ test_restore_only_exact_unmatched_name_refused() {
     [[ "$rc" -eq 64 && "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "a typo next to a good name must refuse everything (rc=$rc)"
     rc=0; out="$(_restore_run "$dir" --only cctrl --only-exact nosuch --dry-run --json 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 ]] || fail "a dry run must report the unmatched name too, got $rc"
-    rc=0; out="$(_restore_run "$dir" --only-exact --json 2>/dev/null)" || rc=$?
+    rc=0; out="$(_restore_run "$dir" --yes --only-exact 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 ]] || fail "--only-exact without a value must exit 64, got $rc"
+    rc=0; out="$(_restore_run "$dir" --only-exact --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "--only-exact --json takes --json as the name and matches nothing, got $rc"
     echo "ok: an --only-exact name that matches no row is refused (64) and named"
 }
 
@@ -20336,6 +20368,11 @@ $listed
 expected:
 $expected"
     assert_contains "$(grep -i 'only-exact' <<< "$out" | grep -v '^Deferred' | head -n 1)" "--only-exact"
+    # Nothing launched at all (--limit 0) still names every deferred row.
+    : > "$dir/launch.log"; rc=0
+    out="$(_restore_run "$dir" --limit 0 --yes 2>/dev/null)" || rc=$?
+    line="$(grep '^Deferred' <<< "$out")"
+    [[ -n "$line" && "$(sed -e 's/^[^:]*: //' <<< "$line" | tr ',' '\n' | wc -l | tr -d ' ')" -eq 25 ]] || fail "--limit 0 must name all 25 rows: $out"
     # --json keeps stdout a single document; --quiet prints nothing of this.
     rc=0; : > "$dir/launch.log"
     out="$(_restore_run "$dir" --limit 3 --yes --json 2>/dev/null)" || rc=$?

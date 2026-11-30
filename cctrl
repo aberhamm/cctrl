@@ -21024,14 +21024,17 @@ _restore_settle_row() { # row_json phase attempt: launch, note it in the boot st
 
 _restore_exact_match() { # NAME SESSION: does NAME name SESSION as a whole? (case-sensitive)
     # True for the full tmux name, the name without TMUX--, or the name without
-    # TMUX--<tag>--, where <tag> is a valid device tag (_device_tag_valid). A
-    # sequence suffix (--2) is part of the name, never trimmed.
+    # TMUX--<tag>--, where <tag> is this host's device tag or a tag cctrl knows
+    # (_launch_known_device_tag). Any other first segment is part of the name, so
+    # a bare name never reaches a row under an unknown tag, and a sequence
+    # suffix (--2) is never trimmed.
     local name="$1" sess="$2" tag
     [[ -n "$name" && -n "$sess" ]] || return 1
     [[ "$sess" == "$name" || "$sess" == "TMUX--$name" ]] && return 0
     if [[ "$sess" == TMUX--*"--$name" ]]; then
         tag="${sess#TMUX--}"; tag="${tag%"--$name"}"
-        _device_tag_valid "$tag" && return 0
+        [[ -n "${_RESTORE_EXACT_HOST_TAG+x}" ]] || _RESTORE_EXACT_HOST_TAG="$(_device_tag 2>/dev/null || true)"
+        if [[ "$tag" == "$_RESTORE_EXACT_HOST_TAG" ]] || _launch_known_device_tag "$tag"; then return 0; fi
     fi
     return 1
 }
@@ -21494,7 +21497,7 @@ _session_restore_core() {
                 echo "       cctrl session restore status [--json]"
                 echo "Plan or execute ownership-aware tmux resumes. Provider-managed tasks are never relaunched."
                 echo "A conflict or ambiguous row is skipped on its own; the other rows still restore. Every row is attempted before the exit code is chosen."
-                echo "--only PATTERN matches a substring of the name, label, purpose or cwd. --only-exact NAME matches a whole session name: the full tmux name, or that name without its TMUX-- or TMUX--<tag>-- prefix"
+                echo "--only PATTERN matches a substring of the name, label, purpose or cwd. --only-exact NAME matches a whole session name: the full tmux name, or that name without its TMUX-- or TMUX--<tag>-- prefix (<tag> known on this host)"
                 echo "  (case-sensitive; a --N suffix is part of the name, so 'web' does not match 'web--2'; a bare name matches the row of every host tag). Both flags together are a union."
                 echo "  An --only-exact NAME that matches no row refuses the run (exit 64, nothing launched). A summary lists the rows left deferred (live ceiling, --limit, timeout)."
                 echo "--from pre-boot reads the newest complete snapshot with live sessions captured before this boot (max age CCTRL_RESTORE_BOOT_MAX_AGE, default 7 days)."
@@ -21781,7 +21784,7 @@ _session_restore_core() {
     fi
     if [[ -n "$exact_missing" ]]; then
         # A typo must never quietly restore a subset (or nothing): refuse before any launch.
-        echo -e "${RED}--only-exact matches no row in this snapshot: $exact_missing${RESET}" >&2
+        printf '%b--only-exact matches no row in this snapshot: %s%b\n' "$RED" "$exact_missing" "$RESET" >&2
         _restore_finish "$scratch" "$json" "$dry_run" refused 64 "--only-exact matches no row: $exact_missing"; return $?
     fi
     local attention_count
