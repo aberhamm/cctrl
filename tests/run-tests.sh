@@ -21244,6 +21244,21 @@ test_death_a_server_swapped_inside_a_wave_stops_the_next_launch() {
     done
 }
 
+test_death_a_stop_inside_a_wave_ends_the_wave_at_once() {
+    # Three rows in one wave; the server is replaced before the second. The third row is not even
+    # looked at: it is deferred, and nothing else reads the server again.
+    local dir="$(_death_tmp wavebreak)" dg rc=0 out
+    _death_fixture "$dir"
+    _restore_sleep_stub "$dir" 'exit 0'
+    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:3000,start_time:($ns+50),instance_id:null,sessions:0}]' > "$dir/servers-later.json"
+    dg="$(_death_digest "$dir")"
+    out="$(CCTRL_RESTORE_WAVE_SIZE=3 CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE="$dir/servers-later.json" CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT=3 \
+        CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE="$dir/reads" _death_run "$dir" --only-exact TMUX--cctrl --only-exact TMUX--homelab --only-exact TMUX--codexproj --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 1 && "$(_restore_spawn_count "$dir")" == 1 ]] || fail "want rc 1 and one launch, got rc $rc: $out"
+    assert_contains "$out" "Deferred (1): TMUX--codexproj"
+    [[ "$(cat "$dir/reads")" == 3 ]] || fail "the wave went on after the stop: $(cat "$dir/reads") server re-reads, want 3"
+}
+
 test_restore_host_prefix_does_not_break_host_check() {
     # A host with CCTRL_HOST_PREFIX set has `hostname -s` != prefix. The check
     # compares the durable host id, so a same-host snapshot restores.
