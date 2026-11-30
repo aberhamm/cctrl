@@ -20265,27 +20265,27 @@ test_restore_only_exact_unknown_tag_is_not_stripped() {
     _restore_fixture "$dir"
     _restore_add_named_rows "$dir" TMUX--ms--portal TMUX--web--portal TMUX--portal TMUX--portal--2 TMUX--a--b--c
     # The first segment is stripped only when it is a known tag (ms, mbp, hosts.json, this host's tag).
-    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "portal failed: $out"
+    out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "portal failed: $out"
     [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal"]' ]] \
         || fail "portal must not match a row under an unknown tag: $(_restore_planned_names "$out")"
     # A sequence suffix alone is not a name, and a name is not the tail of a longer one.
-    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 2 --dry-run --json 2>/dev/null)" || rc=$?
+    rc=0; out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 2 --dry-run --json 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 ]] || fail "NAME 2 must match nothing (rc=$rc): $(_restore_planned_names "$out")"
-    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact c --dry-run --json 2>/dev/null)" || rc=$?
+    rc=0; out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact c --dry-run --json 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 ]] || fail "NAME c must not match TMUX--a--b--c (rc=$rc): $(_restore_planned_names "$out")"
     # The full tmux name always works, whatever its tag.
-    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact TMUX--web--portal --dry-run --json)" || fail "full name failed: $out"
+    out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact TMUX--web--portal --dry-run --json)" || fail "full name failed: $out"
     [[ "$(_restore_planned_names "$out")" == '["TMUX--web--portal"]' ]] || fail "full name: $(_restore_planned_names "$out")"
     # This host's own tag is known, so the bare name reaches the row.
-    out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=web _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "host tag failed: $out"
+    out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=web _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "host tag failed: $out"
     [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal","TMUX--web--portal"]' ]] \
         || fail "this host's tag must be stripped: $(_restore_planned_names "$out")"
     # The front door's pre-scan must skip the value: here NAME is the word --background, so nothing detaches.
     : > "$dir/bg.log"; rc=0
-    out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact --background --yes --json 2>/dev/null)" || rc=$?
+    out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact --background --yes --json 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 && ! -s "$dir/bg.log" ]] || fail "--only-exact --background must take the flag as the name, not detach (rc=$rc): $out"
     # A NAME with backslashes is printed as typed.
-    rc=0; out="$(CCTRL_HOST_PREFIX= CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 'a\nb\c' --dry-run --json 2>"$dir/err")" || rc=$?
+    rc=0; out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 'a\nb\c' --dry-run --json 2>"$dir/err")" || rc=$?
     assert_contains "$(cat "$dir/err")" 'a\nb\c'
     echo "ok: --only-exact strips only a known device tag"
 }
