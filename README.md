@@ -1184,8 +1184,11 @@ pre-selected and there is no bulk option: a launch needs `--only-exact NAME`
 for each session and `--plan DIGEST` from a list at most 60 minutes old (the
 digest changes when anything the list showed changes). A name that matches no
 row or more than one row refuses the whole launch (exit 64). Sessions recorded
-as closed, archived or released, and sessions touched after the new server
-started, are never launched. A snapshot more than 15 minutes older than the new
+as closed, archived or released, and sessions touched after the server died
+(a changed launch record, Claude transcript or Codex rollout), are never
+launched. When that evidence is missing or cannot be read (no launch record, no
+transcript or rollout, a compressed rollout, an unreadable folder), the session
+is refused too: unknown counts as touched. A snapshot more than 15 minutes older than the new
 server needs `--accept-gap MINUTES` (at least the gap); more than 24 hours is
 refused. A host with tmux routing off is not
 supported: nothing is launchable there. Refused flags: `--only --yes --rerun --boot --from --stale-ok
