@@ -20971,7 +20971,7 @@ _restore_wait_gate() {
             [[ -n "$held_since" ]] && (( $(_restore_elapsed) - held_since >= ${_RS_GATE_HOLD_MAX:-600} )) && return 1
         fi
         if _restore_gate_probe; then
-            [[ -n "$held_since" ]] || held_since="$(_restore_elapsed)"
+            if [[ "${_RS_DEATH:-false}" == true && -z "$held_since" ]]; then held_since="$(_restore_elapsed)"; fi
             _RS_GATE_LAST="$_RS_GATE_REASON"
             _restore_log gate-hold reason "$_RS_GATE_REASON"
             [[ "${_RS_QUIET:-false}" == true ]] || echo "restore: holding: $_RS_GATE_REASON" >&2
@@ -21020,11 +21020,13 @@ _restore_row_role() { # row_json: sets _RR_ROLE and _RR_KIND (current record, th
     flag_role="$(jq -r '.launch_flags.role // empty' <<< "$row")" || _RR_ROLE_OK=false
     flag_kind="$(jq -r '.launch_flags.orch_kind // empty' <<< "$row")" || _RR_ROLE_OK=false
     rec_id="$(jq -r '.provider_task_id // .resume_identity // empty' <<< "$row")" || _RR_ROLE_OK=false
-    rec_prov="$(jq -r '.provider // empty' <<< "$row")" || _RR_ROLE_OK=false
-    [[ -n "$rec_id" ]] && rec_file="$(_task_record_file "$rec_prov" "$_RS_HOST_ID" "$rec_id" 2>/dev/null || true)"
+    if [[ -n "$rec_id" ]]; then
+        rec_prov="$(jq -r '.provider // empty' <<< "$row")" || _RR_ROLE_OK=false
+        rec_file="$(_task_record_file "$rec_prov" "$_RS_HOST_ID" "$rec_id" 2>/dev/null)" || _RR_ROLE_OK=false
+    fi
     if [[ -n "$rec_file" && -f "$rec_file" ]]; then
-        rec_role="$(jq -r '.role // empty' "$rec_file" 2>/dev/null)" || { rec_role=""; _RR_ROLE_OK=false; }
-        rec_kind="$(jq -r '.orch_kind // empty' "$rec_file" 2>/dev/null)" || { rec_kind=""; _RR_ROLE_OK=false; }
+        rec_role="$(jq -r '.role // empty' "$rec_file" 2>/dev/null)" || _RR_ROLE_OK=false
+        rec_kind="$(jq -r '.orch_kind // empty' "$rec_file" 2>/dev/null)" || _RR_ROLE_OK=false
     fi
     # A record that has a role wins over the snapshot row (a snapshot older
     # than `set-role` must not erase a newer tag); replay never overwrites a
@@ -21035,7 +21037,7 @@ _restore_row_role() { # row_json: sets _RR_ROLE and _RR_KIND (current record, th
         if [[ "$rec_role" == orchestrator && -n "$rec_kind" ]]; then flag_kind="$rec_kind"; fi
     elif [[ -z "$flag_role" ]]; then
         tname="$(jq -r '.tmux_session // empty' <<< "$row")" || _RR_ROLE_OK=false
-        flag_role="$(_role_infer_from_name "$tname")"
+        flag_role="$(_role_infer_from_name "$tname")" || _RR_ROLE_OK=false
     fi
     _RR_ROLE="$flag_role"; _RR_KIND="$flag_kind"
     return 0
@@ -21062,9 +21064,14 @@ _restore_record_attempt() {
     return 0
 }
 
-_restore_name_live() { # tmux session name: is a session of exactly this name live? Unknown (a timeout, any other error) counts as live.
+_restore_name_live() { # tmux session name: is a session of exactly this name live?
     local name="$1" rc=0
     [[ -n "$name" ]] || return 1
+    if [[ "${_RS_DEATH:-false}" != true ]]; then
+        _tmux_run_with_timeout has-session -t "=$name" 2>/dev/null
+        return
+    fi
+    # After a server death only: unknown (a timeout, any other error) counts as live.
     _RR_NAME_UNKNOWN=false
     _tmux_run_with_timeout has-session -t "=$name" 2>/dev/null || rc=$?
     (( rc != 0 )) || return 0
@@ -21122,8 +21129,9 @@ _restore_recheck_row() {
     _RR_CHECK=ok; _RR_CHECK_REASON=""; _RR_CHECK_ATTENTION=""; _RR_RETRY=true
     if [[ -n "${CCTRL_RESTORE_CATALOGUE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CATALOGUE_FILE" "$_RS_CATALOGUE" || rc=$?; else _task_list_json > "$_RS_CATALOGUE" || rc=$?; fi
     _snapshot_process_source "$_RS_PROCESS" || rc=$?
-    local prov
-    if ! prov="$(jq -r '.provider // empty' <<< "$row")"; then
+    local prov prov_rc=0
+    prov="$(jq -r '.provider // empty' <<< "$row")" || prov_rc=$?
+    if [[ "${_RS_DEATH:-false}" == true ]] && (( prov_rc != 0 )); then
         _RR_CHECK=failed; _RR_CHECK_REASON="fresh exact-task ownership evidence could not be read"
         return 0
     fi
@@ -21185,8 +21193,6 @@ _restore_do_row() {
         purpose="$(jq -r '.purpose // "restored task"' <<< "$row")"; label="$(jq -r '.display_label // empty' <<< "$row")"
         agent="$(jq -r '.agent // .provider // empty' <<< "$row")"
         recorded="$(jq -r '.tmux_session // empty' <<< "$row")"
-        flags_tsv="$(jq -r '.launch_flags // {} | to_entries[] | [.key,(.value|tostring)] | @tsv' <<< "$row")" || flags_tsv=""
-        row_id="$(jq -r '.provider_task_id // ""' <<< "$row")"
     fi
     local -a launch_argv=(-d "$cwd" -r "$resume" --purpose "$purpose")
     if [[ -n "$label" ]]; then launch_argv+=(--name "$label"); fi
@@ -21207,7 +21213,8 @@ _restore_do_row() {
             no_bridge) if [[ "$value" == true ]]; then launch_argv+=(--no-bridge); fi ;;
             mcp_mode) case "$value" in none|minimal) launch_argv+=(--mcp "$value") ;; esac ;;
         esac
-    done <<< "$flags_tsv"
+    done < <(if [[ "${_RS_DEATH:-false}" == true ]]; then printf '%s\n' "$flags_tsv"
+             else jq -r '.launch_flags // {} | to_entries[] | [.key,(.value|tostring)] | @tsv' <<< "$row"; fi)
     _restore_row_role "$row"
     flag_role="$_RR_ROLE"; flag_kind="$_RR_KIND"
     if [[ "${_RS_DEATH:-false}" == true && "${_RR_ROLE_OK:-false}" != true ]]; then
@@ -21369,11 +21376,15 @@ _restore_do_row() {
 
 _restore_settle_row() { # row_json phase attempt: launch, note it in the boot state, queue a retry when due. 0 = finished with the row
     local row="$1" phase="$2" attempt="$3" id
-    id="$(jq -r '.provider_task_id // ""' <<< "$row")" || id=""
-    if [[ "${_RS_DEATH:-false}" == true && -z "$id" ]]; then
-        _restore_death_fail "a row's id could not be read; nothing more is started"
-        _RS_FAILED=$(( _RS_FAILED + 1 ))
-        return 0
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        id="$(jq -r '.provider_task_id // ""' <<< "$row")" || id=""
+        if [[ -z "$id" ]]; then
+            _restore_death_fail "a row's id could not be read; nothing more is started"
+            _RS_FAILED=$(( _RS_FAILED + 1 ))
+            return 0
+        fi
+    else
+        id="$(jq -r '.provider_task_id // ""' <<< "$row")"
     fi
     _restore_do_row "$row" "$phase" "$attempt"
     case "$_RR_RESULT" in
@@ -22274,10 +22285,16 @@ _session_restore() {
     # around the real work in _session_restore_core. A dry run and --help
     # never take the lock.
     local a boot=false background=false dry=false json=false helpf=false skip=false yes=false
+    _RS_DEATH=false  # only _restore_death_core sets it; never taken from the environment
     if [[ "${1:-}" == status ]]; then shift; _restore_status "$@"; return $?; fi
     for a in "$@"; do
-        [[ "$a" == --after-server-death ]] && { _restore_death "$@"; return $?; }
+        if $skip; then skip=false; continue; fi
+        case "$a" in
+            --from|--only|--only-exact|--limit) skip=true ;;
+            --after-server-death) _restore_death "$@"; return $? ;;
+        esac
     done
+    skip=false
     for a in "$@"; do
         if $skip; then skip=false; continue; fi
         case "$a" in
