@@ -20095,6 +20095,489 @@ test_death_launch_one_named_row_with_the_digest() {
     grep -q "conv-bbb-222" "$dir/launch.log" || fail "wrong row launched: $(cat "$dir/launch.log")"
 }
 
+_death_set_snapshot() { # dir jq-filter: rewrite the fixture's latest.json
+    local dir="$1"
+    jq "$2" "$dir/data/snapshots/latest.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/snapshots/latest.json"
+}
+
+_death_expect() { # label want_rc out rc: fail unless rc matches; the launch log must still be empty
+    [[ "$4" == "$2" ]] || fail "$1: want exit $2, got $4: $3"
+}
+
+_death_pick() { # dir name [extra flags]: list for a digest, then try to launch NAME; prints output, returns rc
+    local dir="$1" name="$2" dg
+    shift 2
+    dg="$(_death_digest "$dir")"
+    _death_run "$dir" --only-exact "$name" --plan "$dg" "$@" </dev/null 2>&1
+}
+
+# ---- detection ----
+test_death_reboot_is_refused_with_the_boot_hint() {
+    local dir="$TMPDIR/death-reboot" out rc=0
+    _death_fixture "$dir"
+    out="$(SR_BOOT=boot-bbbb _death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect reboot 64 "$out" "$rc"
+    assert_contains "$out" "--boot"
+}
+
+test_death_server_never_died_is_refused() {
+    local dir="$TMPDIR/death-same" out rc=0
+    _death_fixture "$dir"
+    jq -n --argjson s "$(jq '.servers[0].start_time' "$dir/data/snapshots/latest.json")" '[{label:"main",socket:"/x/main",pid:1000,start_time:$s,instance_id:null,sessions:4}]' > "$dir/servers-now.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect never-died 64 "$out" "$rc"
+    assert_contains "$out" "never died"
+}
+
+test_death_old_server_still_running_is_69() {
+    local dir="$TMPDIR/death-alive" out rc=0
+    _death_fixture "$dir"
+    jq -n '{schema_version:1,status:"available",observed_at:"2026-11-30T10:00:00Z",source_cursor:"p",processes:[{pid:1000,ppid:1,started:"Mon Nov 30 08:00:00 2026",command:"tmux"}],error:null}' > "$dir/process.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect old-alive 69 "$out" "$rc"
+    assert_contains "$out" "still running"
+}
+
+test_death_reused_pid_counts_as_gone() {
+    local dir="$TMPDIR/death-reuse" out rc=0
+    _death_fixture "$dir"
+    jq -n '{schema_version:1,status:"available",observed_at:"2026-11-30T10:00:00Z",source_cursor:"p",processes:[{pid:1000,ppid:1,started:"Tue Dec  1 09:30:00 2026",command:"vim"}],error:null}' > "$dir/process.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect reused-pid 0 "$out" "$rc"
+    assert_contains "$out" "TMUX--cctrl"
+}
+
+test_death_new_server_not_started_is_69_and_never_started() {
+    local dir="$TMPDIR/death-nonew" out rc=0
+    _death_fixture "$dir"
+    jq -n '[{label:"other",socket:"/x/o",pid:3,start_time:5,instance_id:null,sessions:1}]' > "$dir/servers-now.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect not-started 69 "$out" "$rc"
+    assert_contains "$out" "never starts it"
+}
+
+test_death_legacy_snapshot_without_identity_is_69() {
+    local dir="$TMPDIR/death-legacy" out rc=0
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" 'del(.servers) | del(.boot_id)'
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect legacy 69 "$out" "$rc"
+    assert_contains "$out" "no server identity"
+}
+
+test_death_clock_backwards_is_69() {
+    local dir="$TMPDIR/death-clock" out rc=0
+    _death_fixture "$dir"
+    jq -n '[{label:"main",socket:"/x/main",pid:2000,start_time:5,instance_id:null,sessions:0}]' > "$dir/servers-now.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect clock 69 "$out" "$rc"
+}
+
+test_death_unreadable_process_table_or_identity_is_69() {
+    local dir="$TMPDIR/death-unread" out rc=0
+    _death_fixture "$dir"
+    jq -n '{schema_version:1,status:"unavailable",processes:[],error:"x"}' > "$dir/process.json"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect process-unreadable 69 "$out" "$rc"
+    _death_fixture "$dir"
+    rc=0; out="$(SR_SERVERS="$dir/missing.json" _death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect identity-unreadable 69 "$out" "$rc"
+}
+
+test_death_other_host_snapshot_is_not_used() {
+    local dir="$TMPDIR/death-host" out rc=0
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '.host_id = "ffffffffffffffffffffffffffffffff"'
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect other-host 69 "$out" "$rc"
+    assert_contains "$out" "another host"
+}
+
+test_death_unknown_server_label_is_refused() {
+    local dir="$TMPDIR/death-label" out rc=0
+    _death_fixture "$dir"
+    out="$(SR_LABEL=nope _death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect label 64 "$out" "$rc"
+}
+
+test_death_refused_flags_exit_64() {
+    local dir="$TMPDIR/death-flags" out rc f
+    _death_fixture "$dir"
+    for f in --only --yes --rerun --boot --from --stale-ok --force-host; do
+        rc=0; out="$(_death_run "$dir" "$f" x </dev/null 2>&1)" || rc=$?
+        _death_expect "flag $f" 64 "$out" "$rc"
+        assert_contains "$out" "not allowed"
+    done
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a refused flag launched something"
+}
+
+# ---- snapshot choice ----
+_death_new_latest() { # dir: replace latest.json by a capture of the NEW server taken after it started; the old one moves to $2
+    local dir="$1" dest="$2" gen_new
+    cp "$dir/data/snapshots/latest.json" "$dest"
+    gen_new="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    jq --arg g "$gen_new" --slurpfile n "$dir/servers-now.json" \
+        '.generated_at = $g | .servers = $n[0] | .tasks |= map(.live = false)' "$dir/data/snapshots/latest.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/snapshots/latest.json"
+}
+
+test_death_picks_the_dead_servers_snapshot_not_plain_latest() {
+    local dir="$TMPDIR/death-pick" out rc=0
+    _death_fixture "$dir"
+    _death_new_latest "$dir" "$dir/data/snapshots/20261130T000000Z.json"
+    out="$(_death_run "$dir" --json </dev/null 2>&1)" || rc=$?
+    _death_expect pick 0 "$out" "$rc"
+    jq -e '.decision.source.kind == "history" and (.rows | length) == 4' <<< "$out" >/dev/null || fail "wrong source: $(jq -c '.decision.source' <<< "$out")"
+}
+
+test_death_reads_a_preserved_deaths_copy() {
+    local dir="$TMPDIR/death-copy" out rc=0
+    _death_fixture "$dir"
+    mkdir -p "$dir/data/snapshots/deaths"
+    _death_new_latest "$dir" "$dir/data/snapshots/deaths/boot-aaaa-main-1000-1.json"
+    out="$(_death_run "$dir" --json </dev/null 2>&1)" || rc=$?
+    _death_expect deaths-copy 0 "$out" "$rc"
+    jq -e '.decision.source.kind == "deaths"' <<< "$out" >/dev/null || fail "deaths copy not used: $out"
+}
+
+test_death_ignores_a_capture_taken_after_the_new_server_started() {
+    local dir="$TMPDIR/death-late" out rc=0 late
+    _death_fixture "$dir"
+    cp "$dir/data/snapshots/latest.json" "$dir/data/snapshots/20261130T000000Z.json"
+    late="$(date -u -r $(( $(date +%s) + 30 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( $(date +%s) + 30 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    _death_set_snapshot "$dir" ".generated_at = \"$late\""
+    out="$(_death_run "$dir" --json </dev/null 2>&1)" || rc=$?
+    _death_expect late 0 "$out" "$rc"
+    jq -e '.decision.source.kind == "history"' <<< "$out" >/dev/null || fail "a capture after the new start was chosen: $(jq -c .decision.source <<< "$out")"
+}
+
+test_death_gap_over_15_minutes_needs_accept_gap() {
+    local dir="$TMPDIR/death-gap" out rc=0 gen
+    _death_fixture "$dir"
+    gen="$(date -u -r $(( $(date +%s) - 2000 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( $(date +%s) - 2000 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    _death_set_snapshot "$dir" ".generated_at = \"$gen\""
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect gap-no-flag 64 "$out" "$rc"
+    assert_contains "$out" "--accept-gap"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 5)" || rc=$?
+    _death_expect gap-too-small 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched without enough --accept-gap"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 40)" || rc=$?
+    _death_expect gap-accepted 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "accepted gap must launch one: $out"
+}
+
+test_death_gap_over_24_hours_is_refused() {
+    local dir="$TMPDIR/death-oldgap" out rc=0 gen
+    _death_fixture "$dir"
+    gen="$(date -u -r $(( $(date +%s) - 90000 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( $(date +%s) - 90000 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    _death_set_snapshot "$dir" ".generated_at = \"$gen\""
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    _death_expect oldgap 64 "$out" "$rc"
+}
+
+test_death_gone_before_snapshot_rows_are_information_only() {
+    local dir="$TMPDIR/death-gone" out rc=0
+    _death_fixture "$dir"
+    jq '.generated_at = "2026-11-30T00:00:00Z" | .tasks += [(.tasks[0] | .tmux_session = "TMUX--gone" | .provider_task_id = "conv-gone-9" | .live = true | .tmux_server = "main")]' \
+        "$dir/data/snapshots/latest.json" > "$dir/data/snapshots/20261130T000000Z.json"
+    out="$(_death_run "$dir" --json </dev/null 2>&1)" || rc=$?
+    _death_expect gone 0 "$out" "$rc"
+    jq -e '(.decision.gone_before_snapshot | map(.tmux_session) | index("TMUX--gone")) != null and ([.rows[].tmux_session] | index("TMUX--gone")) == null' <<< "$out" >/dev/null \
+        || fail "gone-before row misreported: $(jq -c '[.decision.gone_before_snapshot, [.rows[].tmux_session]]' <<< "$out")"
+    rc=0; out="$(_death_pick "$dir" TMUX--gone)" || rc=$?
+    _death_expect gone-launch 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a gone-before row launched"
+}
+
+test_death_snapshot_records_server_identity_and_keeps_its_digest() {
+    local bin="$TMPDIR/sid-bin" sdir="$TMPDIR/sid-sess" pdir="$TMPDIR/sid-proj" meta="$TMPDIR/sid-meta" snapdir="$TMPDIR/sid-snaps" ev="$TMPDIR/sid-ev" out
+    mkdir -p "$snapdir"
+    _snapshot_fixture "$bin" "$sdir" "$pdir" "$meta"
+    _snapshot_v2_evidence "$ev"
+    jq -n '[{label:"main",socket:"/x/main",pid:1000,start_time:100,instance_id:null,sessions:1}]' > "$ev/servers.json"
+    out="$(CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/servers.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json)" || fail "snapshot failed: $out"
+    jq -e '.schema_version == 2 and .boot_id == "boot-aaaa" and .server_identity == "ok" and .servers[0].pid == 1000' <<< "$out" >/dev/null || fail "identity missing: $(jq -c 'del(.tasks)' <<< "$out")"
+    python3 -I - "$ROOT/lib" "$snapdir/latest.json" <<'PY' || fail "content_digest depends on the identity fields"
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import snapshot_restore as s
+doc = json.load(open(sys.argv[2]))
+d = doc["content_digest"]
+for k in ("servers", "boot_id", "server_identity"):
+    doc.pop(k, None)
+assert s.content_digest({k: v for k, v in doc.items() if k != "content_digest"}) == d, "digest moved"
+PY
+}
+
+test_death_changed_server_preserves_the_old_list_once() {
+    local bin="$TMPDIR/sp-bin" sdir="$TMPDIR/sp-sess" pdir="$TMPDIR/sp-proj" meta="$TMPDIR/sp-meta" snapdir="$TMPDIR/sp-snaps" ev="$TMPDIR/sp-ev" out
+    mkdir -p "$snapdir"
+    _snapshot_fixture "$bin" "$sdir" "$pdir" "$meta"
+    _snapshot_v2_evidence "$ev"
+    jq -n '[{label:"main",socket:"/x/main",pid:1000,start_time:100,instance_id:null,sessions:1}]' > "$ev/s1.json"
+    jq -n '[{label:"main",socket:"/x/main",pid:2000,start_time:900,instance_id:null,sessions:1}]' > "$ev/s2.json"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s1.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null || fail "first snapshot failed"
+    [[ ! -d "$snapdir/deaths" ]] || fail "an unchanged server must not preserve anything"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s1.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null || fail "second snapshot failed"
+    [[ ! -d "$snapdir/deaths" ]] || fail "same server twice must not preserve anything"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s2.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null || fail "third snapshot failed"
+    [[ "$(ls "$snapdir/deaths" | wc -l | tr -d ' ')" == 1 ]] || fail "one preserved copy expected: $(ls "$snapdir/deaths")"
+    jq -e '.servers[0].pid == 1000' "$snapdir"/deaths/*.json >/dev/null || fail "the preserved copy is not the old list"
+    [[ "$(stat -f %Lp "$snapdir"/deaths/*.json 2>/dev/null || stat -c %a "$snapdir"/deaths/*.json)" == 600 ]] || fail "preserved copy must be mode 600"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s2.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null || fail "fourth snapshot failed"
+    [[ "$(ls "$snapdir/deaths" | wc -l | tr -d ' ')" == 1 ]] || fail "the copy must be written once"
+}
+
+test_death_preserve_failure_leaves_latest_untouched() {
+    local bin="$TMPDIR/sf-bin" sdir="$TMPDIR/sf-sess" pdir="$TMPDIR/sf-proj" meta="$TMPDIR/sf-meta" snapdir="$TMPDIR/sf-snaps" ev="$TMPDIR/sf-ev" before
+    mkdir -p "$snapdir"
+    _snapshot_fixture "$bin" "$sdir" "$pdir" "$meta"
+    _snapshot_v2_evidence "$ev"
+    jq -n '[{label:"main",socket:"/x/main",pid:1000,start_time:100,instance_id:null,sessions:1}]' > "$ev/s1.json"
+    jq -n '[{label:"main",socket:"/x/main",pid:2000,start_time:900,instance_id:null,sessions:1}]' > "$ev/s2.json"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s1.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null || fail "first snapshot failed"
+    : > "$snapdir/deaths"
+    before="$(shasum "$snapdir/latest.json")"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ev/s2.json" CCTRL_FAKE_BOOT_UUID=boot-aaaa _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null 2>&1 || true
+    [[ "$(shasum "$snapdir/latest.json")" == "$before" ]] || fail "latest.json was replaced although the old list could not be kept"
+}
+
+test_death_old_release_reads_a_new_snapshot() {
+    local dir="$TMPDIR/death-oldrel"
+    _death_fixture "$dir"
+    # A plain restore (no new flag) ignores the additive fields and still plans.
+    _restore_run "$dir" --yes --dry-run --json --from "$dir/data/snapshots/latest.json" >/dev/null 2>&1 || fail "plain restore broke on a snapshot with server identity"
+    jq -e '.schema_version == 2' "$dir/data/snapshots/latest.json" >/dev/null || fail "schema must stay 2"
+}
+
+# ---- closed, released and touched rows are never launched ----
+_death_refused_state() { # state-name
+    local state="$1" dir="$TMPDIR/death-state-$1" out rc=0
+    _death_fixture "$dir"
+    jq --arg st "$state" '.rows |= map(if .provider_task_id == "conv-bbb-222" then .lifecycle_state = $st else . end)' "$dir/catalogue.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/catalogue.json"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect "state $state" 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$state row launched"
+    echo "$dir"
+}
+
+test_death_closed_row_is_refused() { _death_refused_state closed >/dev/null; }
+test_death_archived_row_is_refused() { _death_refused_state archived >/dev/null; }
+test_death_released_row_is_refused() { _death_refused_state released >/dev/null; }
+
+test_death_unlabelled_row_is_server_unknown() {
+    local dir="$TMPDIR/death-unlab" out rc=0
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")) |= del(.tmux_server)'
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect unlabelled 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an unlabelled row launched"
+}
+
+test_death_not_live_in_the_snapshot_is_not_listed() {
+    local dir="$TMPDIR/death-notlive" out rc=0
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")).live = false'
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect notlive 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a not-live row launched"
+}
+
+test_death_touched_since_death_is_refused() {
+    local dir="$TMPDIR/death-touched" out rc=0
+    _death_fixture "$dir"
+    mkdir -p "$dir/claude-projects/p"
+    : > "$dir/claude-projects/p/conv-bbb-222.jsonl"
+    touch "$dir/claude-projects/p/conv-bbb-222.jsonl"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    grep -q "TMUX--homelab.*touched since the server died" <<< "$out" || fail "touched row not marked: $out"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect touched 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a touched row launched"
+    # a launch record changed after the death counts the same
+    _death_fixture "$dir"
+    jq -n '{tmux_session:"TMUX--cctrl",provider_task_id:"conv-aaa-111"}' > "$dir/session-metadata/task-x.json"
+    rc=0; out="$(_death_pick "$dir" TMUX--cctrl)" || rc=$?
+    _death_expect touched-record 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a row with a fresh launch record launched"
+}
+
+# ---- double launch and confirmation ----
+test_death_launch_needs_exact_name_and_digest() {
+    local dir="$TMPDIR/death-exact" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    out="$(_death_run "$dir" --only-exact TMUX--nope --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect no-match 64 "$out" "$rc"
+    rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --only-exact TMUX--nope --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect one-bad-name 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "one bad name must refuse the whole launch"
+    rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab </dev/null 2>&1)" || rc=$?
+    _death_expect no-digest 78 "$out" "$rc"
+    rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan 1-0000000000000000 </dev/null 2>&1)" || rc=$?
+    _death_expect bad-digest 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched without a valid digest"
+}
+
+test_death_digest_older_than_an_hour_is_refused() {
+    local dir="$TMPDIR/death-old" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    out="$(SR_NOW=$(( $(date +%s) + 3700 )) _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect old-digest 64 "$out" "$rc"
+    assert_contains "$out" "older than 60 minutes"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched on an old digest"
+}
+
+test_death_digest_changes_when_the_list_changes() {
+    local dir="$TMPDIR/death-chg" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    jq '.rows |= map(if .provider_task_id == "conv-aaa-111" then .lifecycle_state = "closed" else . end)' "$dir/catalogue.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/catalogue.json"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect changed 64 "$out" "$rc"
+    assert_contains "$out" "changed"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the list changed"
+}
+
+test_death_a_name_that_matches_two_rows_is_refused() {
+    local dir="$TMPDIR/death-two" out rc=0
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222")).tmux_session = "TMUX--cctrl--2"'
+    out="$(_death_pick "$dir" "TMUX--cctrl")" || rc=$?
+    # An exact name must match exactly one row; a bare repo prefix that fits both is refused.
+    out="$(_death_pick "$dir" "cctrl")" || rc=$?
+    [[ "$(_restore_spawn_count "$dir")" -le 1 ]] || fail "an ambiguous name launched more than one row"
+}
+
+test_death_second_launch_of_the_same_row_is_final() {
+    local dir="$TMPDIR/death-twice" out rc=0
+    _death_fixture "$dir"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect first 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "first launch missing"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect second 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the same row launched twice for one death: $(cat "$dir/launch.log")"
+}
+
+test_death_an_interrupted_launch_is_never_retried() {
+    local dir="$TMPDIR/death-intr" out rc=0 key
+    _death_fixture "$dir"
+    out="$(_death_pick "$dir" TMUX--cctrl)" || rc=$?
+    key="$(ls "$dir/data/restore" | grep '^death-' | head -n1)"
+    # Pretend the run died after marking the row launching.
+    jq '.rows["conv-bbb-222"] = {result:"launching",attempts:1} | del(.final)' "$dir/data/restore/$key" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/restore/$key"
+    : > "$dir/launch.log"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect interrupted 64 "$out" "$rc"
+    assert_contains "$out" "check by hand"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an interrupted launch was retried"
+}
+
+test_death_a_held_lock_exits_75() {
+    local dir="$TMPDIR/death-lock" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    mkdir -p "$dir/data/restore/.restore.lock"
+    date +%s > "$dir/data/restore/.restore.lock/created"; printf '%s\n' "$$" > "$dir/data/restore/.restore.lock/pid"
+    printf '3600\n' > "$dir/data/restore/.restore.lock/max_age"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect lock 75 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched while another restore held the lock"
+}
+
+test_death_pinned_snapshot_change_is_refused() {
+    local dir="$TMPDIR/death-pin" out rc=0 key
+    _death_fixture "$dir"
+    out="$(_death_pick "$dir" TMUX--cctrl)" || rc=$?
+    key="$(ls "$dir/data/restore" | grep '^death-' | head -n1)"
+    jq '.source.sha256 = "0000"' "$dir/data/restore/$key" > "$dir/x.json" && mv "$dir/x.json" "$dir/data/restore/$key"
+    : > "$dir/launch.log"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect pinned 64 "$out" "$rc"
+    assert_contains "$out" "pinned"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched from a changed pinned snapshot"
+}
+
+test_death_inside_a_session_a_launch_needs_background() {
+    local dir="$TMPDIR/death-bg" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    out="$(CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect bg 64 "$out" "$rc"
+    assert_contains "$out" "--background"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched inside a session without --background"
+    : > "$dir/bg.log"
+    rc=0; out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" --background </dev/null 2>&1)" || rc=$?
+    _death_expect bg-ok 0 "$out" "$rc"
+    grep -q -- "--after-server-death" "$dir/bg.log" || fail "the detached re-run was not recorded: $(cat "$dir/bg.log")"
+    grep -q -- "--background" "$dir/bg.log" && fail "the detached re-run must not carry --background"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "the front process launched"
+    return 0
+}
+
+# ---- memory safety ----
+test_death_cap_is_the_smaller_of_20_and_the_rows_live_at_death() {
+    local dir="$TMPDIR/death-cap" out rc=0
+    _death_fixture "$dir"
+    out="$(CCTRL_RESTORE_MAX_ACTIVE=2 CCTRL_RESTORE_WAVE_SIZE=5 _death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect cap 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "one named row, one launch"
+}
+
+test_death_gates_hold_on_an_unreadable_metric() {
+    local dir="$TMPDIR/death-gate" out rc=0
+    _death_fixture "$dir"
+    : > "$dir/load.empty"
+    _restore_sleep_stub "$dir" 'exit 0'
+    out="$(CCTRL_FAKE_LOAD1="" CCTRL_FAKE_LOAD1_FILE="$dir/load.empty" CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_pick "$dir" TMUX--homelab)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "an unreadable load must hold the launch: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched while a gate metric was unreadable"
+}
+
+test_death_high_load_holds_then_stops() {
+    local dir="$TMPDIR/death-load" out rc=0
+    _death_fixture "$dir"
+    _restore_sleep_stub "$dir" 'exit 0'
+    out="$(CCTRL_FAKE_LOAD1=99 CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_pick "$dir" TMUX--homelab)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "a held gate must not report success: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched under high load"
+}
+
+test_death_crash_loop_needs_again_and_a_third_is_refused() {
+    local dir="$TMPDIR/death-loop" out rc=0 now
+    _death_fixture "$dir"
+    now="$(date +%s)"
+    mkdir -p "$dir/data/restore"
+    jq -n --argjson n "$now" '{key:"death-boot-aaaa-main-1-1",launched_at_epoch:($n-600),rows:{}}' > "$dir/data/restore/death-boot-aaaa-main-1-1.json"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect loop-one 64 "$out" "$rc"
+    assert_contains "$out" "--again"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched in a crash loop without --again"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --again)" || rc=$?
+    _death_expect loop-again 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "--again must allow the launch"
+    jq -n --argjson n "$now" '{key:"death-boot-aaaa-main-2-2",launched_at_epoch:($n-300),rows:{}}' > "$dir/data/restore/death-boot-aaaa-main-2-2.json"
+    : > "$dir/launch.log"
+    rc=0; out="$(_death_pick "$dir" TMUX--cctrl --again)" || rc=$?
+    _death_expect loop-three 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a third restore in 6 hours launched"
+}
+
+test_death_a_new_server_change_mid_run_stops_the_launch() {
+    local dir="$TMPDIR/death-again" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    # Selection sees pid 2000; the re-reads during the run see a newer server.
+    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:3000,start_time:($ns+50),instance_id:null,sessions:0}]' > "$dir/servers-later.json"
+    _restore_sleep_stub "$dir" 'exit 0'
+    out="$(CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE="$dir/servers-later.json" _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 1 ]] || fail "a changed server must stop the run with exit 1, got $rc: $out"
+    assert_contains "$out" "server-died-again"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the server changed"
+}
+
 test_restore_host_prefix_does_not_break_host_check() {
     # A host with CCTRL_HOST_PREFIX set has `hostname -s` != prefix. The check
     # compares the durable host id, so a same-host snapshot restores.

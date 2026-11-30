@@ -21629,7 +21629,7 @@ _restore_death_refuse() { # json rc message [extra_json]
 _restore_death_server_same() { # 0 while the server is still the one this run started under
     local f="${_RS_SCRATCH:-/nonexistent}/servers-recheck.json"
     [[ -n "${_RS_DEATH_LABEL:-}" ]] || return 0
-    _snapshot_server_identity "$f" || return 1
+    _snapshot_server_identity "$f" after || return 1
     jq -e --arg l "$_RS_DEATH_LABEL" --argjson p "$_RS_DEATH_NEW_PID" --argjson s "$_RS_DEATH_NEW_START" \
         'any(.[]; .label == $l and .pid == $p and .start_time == $s)' "$f" >/dev/null 2>&1
 }

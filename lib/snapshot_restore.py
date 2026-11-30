@@ -1153,8 +1153,8 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _death_refuse(code: int, reason: str, **extra: Any) -> dict[str, Any]:
-    return {"ok": False, "exit_code": code, "reason": reason, **extra}
+def _death_refuse(rc: int, reason: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "exit_code": rc, "reason": reason, **extra}
 
 
 def _server_entry(document: dict[str, Any], label: str) -> dict[str, Any] | None:
