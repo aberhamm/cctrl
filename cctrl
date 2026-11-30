@@ -11144,11 +11144,18 @@ _peer_cmd_ack() {
                       else . end)),
                     changed: ($ack | length > 0) }
             ' <<< "$messages")" || rc=1
-            if [[ $rc -eq 0 ]] && [[ "$(jq -r '.changed' <<< "$batch_json")" == "true" ]]; then
-                _mailbox_rewrite_json_locked "$(jq -c '.messages' <<< "$batch_json")" || {
+            if [[ $rc -eq 0 ]]; then
+                local ack_changed=""
+                ack_changed="$(jq -r '.changed' <<< "$batch_json")" || ack_changed=""
+                if [[ "$ack_changed" == "true" ]]; then
+                    _mailbox_rewrite_json_locked "$(jq -c '.messages' <<< "$batch_json")" || {
+                        rc=1
+                        echo "cctrl: could not record the ack (mailbox rewrite failed); nothing was acked." >&2
+                    }
+                elif [[ "$ack_changed" != "false" ]]; then
                     rc=1
-                    echo "cctrl: could not record the ack (mailbox rewrite failed); nothing was acked." >&2
-                }
+                    echo "cctrl: could not tell whether anything needed acking (jq failed); the mailbox was not changed, so the messages keep their status (delivered, not acked)." >&2
+                fi
             fi
         fi
     }; then
@@ -13867,23 +13874,59 @@ _peer_cmd_gc() {
                   | select(($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older))
                 ]
             ' <<< "$messages")"
-            count="$(jq -r 'length' <<< "$eligible")"
-            if [[ "$dry_run" != "true" && "$count" -gt 0 ]]; then
+            if [[ -z "$eligible" ]] || ! count="$(jq -r 'length' <<< "$eligible")" || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+                error="could not select the messages to archive (jq failed); nothing was changed"
+                rc=1
+            elif [[ "$dry_run" != "true" && "$count" -gt 0 ]]; then
+                # Any doubt leaves the store and the archive as they were: the
+                # moved rows must be in the archive, byte for byte, before the
+                # store drops them.
+                local arch_lines arch_bytes arch_before=0 arch_after total remaining_len
                 _cctrl_data_mkdir "$(dirname "$archive_file")"
-                if ! { jq -c '.[]' <<< "$eligible" >> "$archive_file"; } 2>/dev/null; then
-                    error="failed to append archive: $archive_file"
+                if [[ -s "$archive_file" && "$(tail -c 1 "$archive_file" | od -An -tx1 | tr -d ' \n')" != "0a" ]]; then
+                    error="archive ends in a partial line, nothing was archived: $archive_file"
+                    rc=1
+                elif ! arch_lines="$(jq -c '.[]' <<< "$eligible")" || [[ -z "$arch_lines" ]] \
+                    || [[ "$(printf '%s\n' "$arch_lines" | wc -l | tr -d ' ')" != "$count" ]]; then
+                    error="could not render the messages for the archive (jq failed); nothing was changed"
                     rc=1
                 else
-                    remaining="$(jq -c --argjson statuses "$statuses" --argjson now "$now_epoch" --argjson older "$older_seconds" '
-                        [ .[]
-                          | .status as $status
-                          | ((.acked_at // .delivered_at // .updated_at // .created_at // "") | try fromdateiso8601 catch null) as $seen
-                          | select((($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older)) | not)
-                        ]
-                    ' <<< "$messages")"
-                    if ! _mailbox_rewrite_json_locked "$remaining"; then
-                        error="failed to rewrite mailbox: $MESSAGES_FILE"
+                    arch_bytes="$(printf '%s\n' "$arch_lines" | wc -c | tr -d ' ')"
+                    [[ -e "$archive_file" ]] && arch_before="$(wc -c < "$archive_file" | tr -d ' ')"
+                    if ! { printf '%s\n' "$arch_lines" >> "$archive_file"; } 2>/dev/null; then
+                        error="failed to append archive: $archive_file"
                         rc=1
+                    else
+                        arch_after="$(wc -c < "$archive_file" 2>/dev/null | tr -d ' ')"
+                        if [[ "$arch_after" != "$((arch_before + arch_bytes))" ]] \
+                            || [[ "$(tail -c "$arch_bytes" "$archive_file")" != "$arch_lines" ]]; then
+                            error="the archive does not hold the messages after the append; the mailbox was not changed: $archive_file"
+                            rc=1
+                        fi
+                    fi
+                    if [[ $rc -eq 0 ]]; then
+                        total="$(jq -r 'length' <<< "$messages")" || total=""
+                        remaining="$(jq -c --argjson statuses "$statuses" --argjson now "$now_epoch" --argjson older "$older_seconds" '
+                            [ .[]
+                              | .status as $status
+                              | ((.acked_at // .delivered_at // .updated_at // .created_at // "") | try fromdateiso8601 catch null) as $seen
+                              | select((($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older)) | not)
+                            ]
+                        ' <<< "$messages")" || remaining=""
+                        remaining_len=""
+                        [[ -z "$remaining" ]] || remaining_len="$(jq -r 'length' <<< "$remaining")" || remaining_len=""
+                        if [[ ! "$total" =~ ^[0-9]+$ || ! "$remaining_len" =~ ^[0-9]+$ ]] || (( remaining_len + count != total )); then
+                            error="could not compute the remaining mailbox (jq failed); nothing was changed"
+                            rc=1
+                        elif ! _mailbox_rewrite_json_locked "$remaining"; then
+                            error="failed to rewrite mailbox: $MESSAGES_FILE"
+                            rc=1
+                        fi
+                    fi
+                    if [[ $rc -ne 0 && -e "$archive_file" ]]; then
+                        # Put the archive back as it was (the store was not changed).
+                        python3 -c 'import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))' "$archive_file" "$arch_before" 2>/dev/null \
+                            || error="$error (the archive may now also hold copies of the messages)"
                     fi
                 fi
             fi
