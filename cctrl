@@ -21771,6 +21771,16 @@ _restore_death_core() {
         if [[ "$(jq '(.considered // []) | length' "$dec")" -gt 0 ]]; then jq -r '.considered[] | "  considered " + .' "$dec" >&2; fi
         _scratch_rm "$scratch"; return "$code"
     fi
+    # Every field a refusal below reads must be present and of the right type: a
+    # jq that fails or a field that is missing must never read as "no problem".
+    # shellcheck disable=SC2016
+    if ! jq -e '(.key | type == "string" and length > 0) and (.label | type == "string") and (.source.path | type == "string") and (.source.sha256 | type == "string")
+            and (.gap_minutes | type == "number") and (.gap_warn | type == "boolean") and (.live_at_death | type == "number")
+            and (.crash_loop.refused | type == "boolean") and (.crash_loop.again_required | type == "boolean")
+            and (.new.pid | type == "number") and (.new.start_time | type == "number") and (.since | type == "number")' "$dec" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 1 "the selection result is unreadable or incomplete; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     local key source_path source_sha state_file
     key="$(jq -r '.key' "$dec")"; source_path="$(jq -r '.source.path' "$dec")"; source_sha="$(jq -r '.source.sha256' "$dec")"
     state_file="$rdir/${key}.json"
@@ -21800,6 +21810,10 @@ _restore_death_core() {
         --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" 2>"$scratch/py.err" || rc=$?
     if (( rc != 0 )) || ! jq -e '.rows | type == "array"' "$rowsf" >/dev/null 2>&1; then
         echo "cctrl: restore --after-server-death: the row helper failed: $(head -c 300 "$scratch/py.err" 2>/dev/null)" >&2
+        _scratch_rm "$scratch"; return 1
+    fi
+    if ! jq -e '(.digest | type == "string") and (.rows | type == "array") and (.digest_ok == null or (.digest_ok | type == "boolean"))' "$rowsf" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 1 "the row result is unreadable or incomplete; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
     if $json && ! $launching; then
@@ -21889,7 +21903,11 @@ _restore_death_core() {
         _restore_death_refuse "$json" 64 "$bad; nothing launched"
         _scratch_rm "$scratch"; return 64
     fi
-    picked_json="$(printf '%s\n' "${death_chosen[@]}" | jq -R . | jq -s 'unique')"
+    picked_json="$(printf '%s\n' "${death_chosen[@]}" | jq -R . | jq -s 'unique')" || picked_json=""
+    if ! jq -e 'type == "array" and length > 0' <<< "$picked_json" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 1 "could not build the list of picked sessions; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     # The state file pins the source: a source that changed since the first launch refuses.
     if [[ -s "$state_file" ]]; then
         local pinned
@@ -21932,12 +21950,22 @@ _restore_death_core() {
     _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$(jq -r '.new.pid' "$dec")"; _RS_DEATH_NEW_START="$(jq -r '.new.start_time' "$dec")"; _RS_DEATH_SINCE="$(jq -r '.since' "$dec")"
     : > "$scratch/attempts.jsonl"
     jq -c '{path:.source.path, generated_at:.source.generated_at, content_digest:null, live_count:.live_at_death, selection:"after-server-death", why:("newest complete snapshot of the dead server: " + .key)}' "$dec" > "$scratch/source.json"
-    jq --argjson ids "$picked_json" '
+    # A filter or file step that fails stops the run: the unfiltered plan would launch every row.
+    if ! jq --argjson ids "$picked_json" '
         .rows |= map(if (.disposition == "restore" and ((.tmux_session // "") as $t | ($ids | index($t)) == null))
                      then (del(.attention)) + {disposition:"insufficient-evidence", reason:"not picked", action_capabilities:{restore:{supported:false,reason:"not picked"}}}
                      elif ((.tmux_session // "") as $t | ($ids | index($t)) == null) then del(.attention)
-                     else . end)' "$planf" > "$scratch/plan2.json" && mv "$scratch/plan2.json" "$planf"
-    jq -c '[.rows[] | (.provider_task_id, ((.shadowed_task_ids // [])[])) | select(. != null)] | unique' "$planf" > "$scratch/known-ids.json" || echo '[]' > "$scratch/known-ids.json"
+                     else . end)' "$planf" > "$scratch/plan2.json" \
+        || ! jq -e '.rows | type == "array"' "$scratch/plan2.json" >/dev/null 2>&1 \
+        || ! mv -f "$scratch/plan2.json" "$planf"; then
+        _restore_death_refuse "$json" 1 "could not mark the sessions that were not picked; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
+    if ! jq -c '[.rows[] | (.provider_task_id, ((.shadowed_task_ids // [])[])) | select(. != null)] | unique' "$planf" > "$scratch/known-ids.json" \
+        || ! jq -e 'type == "array"' "$scratch/known-ids.json" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 1 "could not read the known session ids; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     _restore_log run-start boot false source "$source_path" selection after-server-death why "$key" boot_id "$boot_id"
     # Order: the fleet manager of the picks first and alone, then orchestrators, then workers.
     local row item fm_row="" rrole

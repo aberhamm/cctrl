@@ -1302,6 +1302,7 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 st = load(str(sf))
             except (OSError, ValueError):
+                recent += 1  # an unreadable record of another death counts: never guess it away
                 continue
             at = st.get("launched_at_epoch") if isinstance(st, dict) else None
             if isinstance(at, int) and 0 <= now - at <= DEATH_LOOP_WINDOW_SECONDS:
@@ -1365,10 +1366,10 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
     now = int(args.now)
     state: dict[str, Any] = {}
     if args.state and Path(args.state).is_file():
-        try:
-            state = load(args.state)
-        except (OSError, ValueError):
-            state = {}
+        # An unreadable state must not read as "nothing happened yet": the helper fails and nothing launches.
+        state = load(args.state)
+        if not isinstance(state, dict):
+            raise ValueError("the restore state is not an object")
     plan_rows = {r.get("provider_task_id"): r for r in plan.get("rows", []) if isinstance(r, dict) and r.get("provider_task_id")}
     source = load(decision["source"]["path"])
     label = decision["label"]

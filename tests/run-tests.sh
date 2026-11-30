@@ -20395,6 +20395,52 @@ test_death_a_list_is_void_when_another_server_takes_over() {
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a list made under another server launched"
 }
 
+_death_jq_breaks_on() { # dir pattern: a jq that dies (killed, like an out-of-memory) when its arguments contain PATTERN
+    local dir="$1" pattern="$2" real
+    real="$(command -v jq)"
+    cat > "$dir/bin/jq" <<SH
+#!/bin/bash
+case "\$*" in *'$pattern'*) exit 137 ;; esac
+exec "$real" "\$@"
+SH
+    chmod +x "$dir/bin/jq"
+}
+
+test_death_a_failing_jq_launches_nothing() {
+    # Every filter or parse step that decides what launches must fail closed:
+    # a jq that dies (memory pressure, a full disk) never turns into "launch all".
+    local pat dir out rc
+    for pat in "not picked" ".gap_warn" ".crash_loop.refused" ".crash_loop.again_required" ".live_at_death" ".digest_ok" "unique" "shadowed_task_ids"; do
+        dir="$TMPDIR/death-jq-$(printf '%s' "$pat" | tr -c 'A-Za-z' x)"
+        _death_fixture "$dir"
+        local dg
+        dg="$(_death_digest "$dir")"
+        _death_jq_breaks_on "$dir" "$pat"
+        rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        [[ "$rc" != 0 ]] || fail "a jq that fails on '$pat' must not end in success: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a jq that fails on '$pat' still launched: $(cat "$dir/launch.log")"
+    done
+}
+
+test_death_an_unreadable_state_file_is_never_read_as_nothing() {
+    local dir="$TMPDIR/death-badstate" out rc=0 dg key
+    _death_fixture "$dir"
+    mkdir -p "$dir/data/restore"
+    printf '{broken' > "$dir/data/restore/death-boot-aaaa-main-7-7.json"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect other-state-unreadable 64 "$out" "$rc"
+    assert_contains "$out" "--again"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an unreadable state of another death was ignored"
+    rm -f "$dir/data/restore/death-boot-aaaa-main-7-7.json"
+    key="death-boot-aaaa-main-1000-$(jq '.servers[0].start_time' "$dir/data/snapshots/latest.json")"
+    printf '{broken' > "$dir/data/restore/$key.json"
+    rc=0; out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "a list must not show rows as launchable over an unreadable state: $out"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "an unreadable state of this death must stop the run: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched with an unreadable state"
+}
+
 # ---- closed, released and touched rows are never launched ----
 _death_refused_state() { # state-name
     local state="$1" dir="$TMPDIR/death-state-$1" out rc=0
