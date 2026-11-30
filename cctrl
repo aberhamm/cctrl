@@ -20324,9 +20324,21 @@ _snapshot_server_identity() { # out_file [after]: JSON array, one entry per tmux
     # (instance id is extra evidence, set lazily). Read-only. TEST SEAM:
     # CCTRL_FAKE_SERVER_IDENTITY_FILE (a JSON array of the same shape; a missing
     # file reads as unreadable) replaces the live read, and
-    # CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE replaces it for the second read of a capture.
+    # CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE replaces it for the second read of a capture
+    # (and for a restore's re-reads; see the SWAP_AT seam below).
     local out="$1" phase="${2:-}" seam="${CCTRL_FAKE_SERVER_IDENTITY_FILE:-}" s line count label pid start inst rows='[]'
-    if [[ "$phase" == after && -n "${CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE:-}" ]]; then seam="$CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE"; fi
+    if [[ "$phase" == after && -n "${CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE:-}" ]]; then
+        seam="$CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE"
+        # In-wave seam: with CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT=N and a counter file, the
+        # first N-1 re-reads see the normal identity and read N onward see the AFTER file.
+        if [[ -n "${CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT:-}" && -n "${CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE:-}" ]]; then
+            local n=0
+            [[ -f "$CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE" ]] && n="$(cat "$CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE")"
+            n=$(( n + 1 ))
+            printf '%s\n' "$n" > "$CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE"
+            if (( n < CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT )); then seam="${CCTRL_FAKE_SERVER_IDENTITY_FILE:-}"; fi
+        fi
+    fi
     if [[ -n "$seam" ]]; then
         [[ -f "$seam" ]] && jq -ce 'select(type == "array")' "$seam" > "$out" 2>/dev/null && [[ -s "$out" ]] || return 1
         return 0

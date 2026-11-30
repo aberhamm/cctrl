@@ -21214,6 +21214,36 @@ test_death_a_new_server_change_mid_run_stops_the_launch() {
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the server changed"
 }
 
+_death_swap_run() { # dir swap_at: two named rows, the server is replaced from re-read number swap_at on; prints "rc launches reads"
+    local dir="$1" at="$2" dg rc=0
+    rm -rf "$dir/reads" "$dir/data/restore"; : > "$dir/launch.log"
+    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:3000,start_time:($ns+50),instance_id:null,sessions:0}]' > "$dir/servers-later.json"
+    dg="$(_death_digest "$dir")"
+    CCTRL_RESTORE_WAVE_SIZE=1 CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE="$dir/servers-later.json" CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT="$at" \
+        CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE="$dir/reads" _death_run "$dir" --only-exact TMUX--cctrl --only-exact TMUX--homelab --plan "$dg" </dev/null >"$dir/swap.out" 2>&1 || rc=$?
+    echo "$rc $(_restore_spawn_count "$dir") $(cat "$dir/reads" 2>/dev/null || echo 0)"
+}
+
+test_death_a_server_swapped_inside_a_wave_stops_the_next_launch() {
+    # The server is replaced between two launches of one run. Whatever re-read first sees the new
+    # server, no row starts after it: the first row may already be out (its check came first), the
+    # second never is. Each of the two checks (per row, and at the gate) must hold its own read.
+    local dir="$(_death_tmp swapwave)" r rc n reads at first_launches
+    _death_fixture "$dir"
+    _restore_sleep_stub "$dir" 'exit 0'
+    r="$(_death_swap_run "$dir" 99)"; read -r rc n reads <<< "$r"
+    [[ "$rc" == 0 && "$n" == 2 ]] || fail "baseline (no swap) must launch both rows: $r"
+    (( reads >= 4 )) || fail "two rows need at least two server re-reads each (gate and row): $reads"
+    for (( at = 1; at <= reads; at++ )); do
+        dir="$(_death_tmp swapwave)"; _death_fixture "$dir"; _restore_sleep_stub "$dir" 'exit 0'
+        r="$(_death_swap_run "$dir" "$at")"; read -r rc n _ <<< "$r"
+        # a launch happens only after a same-server read of its own: row k needs reads 2k-1 and 2k clean
+        local want=$(( (at - 1) / 2 )); (( want <= 2 )) || want=2
+        [[ "$n" == "$want" ]] || fail "swap at re-read $at: want $want launched, got $n (rc $rc): $(cat "$dir/swap.out")"
+        [[ "$rc" == 1 ]] || fail "swap at re-read $at: want rc 1, got $rc: $(cat "$dir/swap.out")"
+    done
+}
+
 test_restore_host_prefix_does_not_break_host_check() {
     # A host with CCTRL_HOST_PREFIX set has `hostname -s` != prefix. The check
     # compares the durable host id, so a same-host snapshot restores.
