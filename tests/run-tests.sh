@@ -14610,6 +14610,51 @@ test_peer_recv_no_rereturn() {
     echo "ok: plain recv never re-returns delivered mail; --status delivered still can"
 }
 
+test_peer_ack_applies_addressee_guard() {
+    # A name recycled to a newer occupant must not ack mail delivered to a
+    # predecessor: by id (rc 64, reason named), in a batch (rc 0 plus a
+    # `blocked` list, valid ids still acked) and by reply's auto-ack. Blocked
+    # rows stay delivered.
+    local data="$TMPDIR/ack-guard" out rc=0 old1 old2 new1 st
+    mkdir -p "$data"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register carol >/dev/null
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-01-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject o1 -- old1 >/dev/null
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-01-01T00:00:01Z "$ROOT/cctrl" peer send bob --from carol --subject o2 -- old2 >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    jq '.bob.created_at = "2026-06-01T00:00:00Z"' "$data/peers.json" > "$data/p" && mv "$data/p" "$data/peers.json"
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-07-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject n1 -- new1 >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    old1="$(jq -r 'select(.subject == "o1") | .id' "$data/messages.jsonl")"
+    old2="$(jq -r 'select(.subject == "o2") | .id' "$data/messages.jsonl")"
+    new1="$(jq -r 'select(.subject == "n1") | .id' "$data/messages.jsonl")"
+    # by id
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" --as bob --json 2>&1)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "ack by id of a predecessor's mail must exit 64, got $rc: $out"
+    [[ "$out" == *"earlier session of this name"* ]] || fail "ack by id: reason not named: $out"
+    st="$(jq -r --arg i "$old1" 'select(.id == $i) | .status' "$data/messages.jsonl")"
+    [[ "$st" == "delivered" ]] || fail "a blocked id must stay delivered, is $st"
+    # batch: valid id acked, blocked ones listed, rc 0
+    rc=0
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" "$new1" "$old2" --as bob --json)" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "a batch with blocked rows must exit 0, got $rc: $out"
+    jq -e --arg n "$new1" --arg a "$old1" --arg b "$old2" '.acked == [$n] and .errors == []
+        and ([.blocked[].id] == [$a,$b]) and (.blocked[0].reason | contains("earlier session"))' <<< "$out" >/dev/null         || fail "ack batch must ack the valid id and list the blocked ones: $out"
+    for st in "$old1" "$old2"; do
+        [[ "$(jq -r --arg i "$st" 'select(.id == $i) | .status' "$data/messages.jsonl")" == "delivered" ]] || fail "blocked $st was acked"
+    done
+    # human batch output names the blocked row
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" "$new1" --as bob 2>&1)"
+    [[ "$out" == *"Blocked: 1"* && "$out" == *"$old1"* ]] || fail "human ack output must report the blocked row: $out"
+    # reply's auto-ack goes through the same rule
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer reply "$old1" --as bob --no-deliver --json -- "re" 2>&1)" || true
+    [[ "$(jq -r --arg i "$old1" 'select(.id == $i) | .status' "$data/messages.jsonl")" == "delivered" ]] \
+        || fail "reply auto-ack acked a predecessor's mail: $out"
+    jq -e '.ack.state == "failed" or .ack == "failed" or (tostring | contains("earlier session"))' <<< "$out" >/dev/null \
+        || fail "reply must report its failed auto-ack: $out"
+    echo "ok: ack refuses mail addressed to an earlier occupant of the name (id, batch, reply auto-ack); rows stay delivered"
+}
+
 test_peer_ack_multi_and_all() {
     local data="$TMPDIR/ack-multi" out rc=0 id1 id2 id3 q
     mkdir -p "$data"

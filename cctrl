@@ -11039,7 +11039,8 @@ _peer_cmd_ack() {
     fi
     _mailbox_resolve_identity_for_mode "$as_identity" "$json" || return $?
     identity="$MAILBOX_RESOLVED_IDENTITY"
-    local ids_json
+    local ids_json guard peer_created="${MAILBOX_RESOLVED_PEER_CREATED:-}" provider_id="${MAILBOX_RESOLVED_PROVIDER_ID:-}"
+    guard="$(_peer_guard_defs)"
     ids_json="$(printf '%s\n' ${ids[@]+"${ids[@]}"} | jq -R . | jq -sc 'map(select(. != "")) | reduce .[] as $i ([]; if any(.[]; . == $i) then . else . + [$i] end)')"
 
     _mailbox_lock_acquire || return $?
@@ -11050,7 +11051,7 @@ _peer_cmd_ack() {
             messages="$MAILBOX_MESSAGES"
             now="$(_peer_now_utc)"
             # One pass classifies every requested id and applies the acks.
-            batch_json="$(jq -c --argjson ids "$ids_json" --argjson all "$(_peer_json_bool "$all")" --arg who "$identity" --arg now "$now" '
+            batch_json="$(jq -c --argjson ids "$ids_json" --argjson all "$(_peer_json_bool "$all")" --arg who "$identity" --arg now "$now" --arg peer "$peer_created" --arg provider "$provider_id" "$guard"'
                 . as $msgs
                 | (if $all then [$msgs[] | select(.to == $who and .status == "delivered") | .id] else $ids end) as $want
                 | [ $want[] as $id
@@ -11060,7 +11061,8 @@ _peer_cmd_ack() {
                          elif $m.to != $who then "forbidden"
                          elif $m.status == "acked" then "noop"
                          elif $m.status == "queued" then "queued"
-                         elif $m.status == "delivered" then "ack"
+                         elif $m.status == "delivered" then
+                           (if ($m | deliverable_provider($peer;$provider)) then "ack" else "blocked" end)
                          else "invalid:" + ($m.status // "unknown") end)} ] as $res
                 | ([$res[] | select(.outcome == "ack") | .id]) as $ack
                 | { res: $res,
@@ -11094,6 +11096,9 @@ _peer_cmd_ack() {
             queued)
                 $json && _json_error "validation" "Message '$id' is still queued; receive it first: cctrl peer recv --all --as $identity" || echo -e "${RED}Message '$id' is still queued; receive it first: cctrl peer recv --all --as $identity${RESET}" >&2
                 return 64 ;;
+            blocked)
+                $json && _json_error "validation" "Message '$id' is addressed to an earlier session of this name; it was not acked." || echo -e "${RED}Message '$id' is addressed to an earlier session of this name; it was not acked.${RESET}" >&2
+                return 64 ;;
             invalid:*)
                 $json && _json_error "validation" "Message '$id' cannot be acked from status '${result#invalid:}'." || echo -e "${RED}Message '$id' cannot be acked from status '${result#invalid:}'.${RESET}" >&2
                 return 64 ;;
@@ -11116,13 +11121,14 @@ _peer_cmd_ack() {
         { peer: $peer,
           acked: [.res[] | select(.outcome == "ack") | .id],
           noop: [.res[] | select(.outcome == "noop") | .id],
-          errors: [.res[] | select(.outcome != "ack" and .outcome != "noop") | {id, reason: (.outcome | reason)}] }
+          blocked: [.res[] | select(.outcome == "blocked") | {id, reason: "addressed to an earlier session of this name"}],
+          errors: [.res[] | select(.outcome != "ack" and .outcome != "noop" and .outcome != "blocked") | {id, reason: (.outcome | reason)}] }
     ' <<< "$batch_json")"
     errors="$(jq -r '.errors | length' <<< "$report")"
     if $json; then
         printf '%s\n' "$report"
     else
-        jq -r '"Acked: \(.acked | length)  Already acked: \(.noop | length)  Errors: \(.errors | length)", (.errors[] | "  \(.id): \(.reason)")' <<< "$report"
+        jq -r '"Acked: \(.acked | length)  Already acked: \(.noop | length)  Errors: \(.errors | length)" + (if (.blocked | length) > 0 then "  Blocked: \(.blocked | length)" else "" end), (.errors[] | "  \(.id): \(.reason)"), (.blocked[] | "  \(.id): blocked, \(.reason); left delivered")' <<< "$report"
     fi
     [[ "$errors" -eq 0 ]] || return 64
 }
