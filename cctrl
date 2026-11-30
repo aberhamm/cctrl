@@ -21117,7 +21117,7 @@ _restore_do_row() {
     local started cwd resume purpose label agent spawn_rc=0 key value recorded
     local receipt launch_err flag_role flag_kind
     started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    _RR_RESULT=failed; _RR_HEALTH=""; _RR_NAME=""; _RR_RETRY=true
+    _RR_RESULT=failed; _RR_HEALTH=""; _RR_NAME=""; _RR_RETRY=true; _RR_LAUNCHED=false
     cwd="$(jq -r '.cwd' <<< "$row")"; resume="$(jq -r '.resume_identity' <<< "$row")"
     purpose="$(jq -r '.purpose // "restored task"' <<< "$row")"; label="$(jq -r '.display_label // empty' <<< "$row")"
     agent="$(jq -r '.agent // .provider // empty' <<< "$row")"
@@ -21181,7 +21181,16 @@ _restore_do_row() {
         # Touched after the server died (resumed by hand, then perhaps closed by
         # hand): never launched, no override. Checked again right before the launch.
         local touched_why
-        touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_NEW_START" \
+        if ! _restore_death_server_same; then
+            _RS_STOP="server-died-again: the tmux server changed during this restore"
+            _RS_STOP_RC=1; _RS_STOP_OUTCOME="server-died-again"
+            _restore_log stop reason "$_RS_STOP"
+            echo "restore: $_RS_STOP" >&2
+            _RR_RESULT=failed; _RR_RETRY=false
+            _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$_RS_STOP" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
+            return 0
+        fi
+        touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_SINCE" \
             --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" 2>/dev/null || echo "touched check failed")"
         if [[ -n "$touched_why" ]]; then
             _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
@@ -21217,6 +21226,7 @@ _restore_do_row() {
     _RR_HEALTH_MARKED=true
     [[ -n "${CCTRL_RESTORE_LAUNCH_LOG:-}" ]] || _restore_health_mark "$recorded" "$resume"
     _restore_log launch task "$resume" name "$recorded" phase "$phase" attempt "$attempt"
+    _RR_LAUNCHED=true
     # Every launch runs in a subshell with the caller's session identity
     # removed, so a restore started from inside a session (or a re-exec of
     # one) can never nest into it. Placement uses the explicit tmux routing,
@@ -21279,7 +21289,9 @@ _restore_settle_row() { # row_json phase attempt: launch, note it in the boot st
                 return 1
             fi
             _RS_FAILED=$(( _RS_FAILED + 1 ))
-            _restore_state_row "$id" failed "$attempt" "" ;;
+            # After a death only a failure AFTER the launch started is final; a row
+            # that never started (evidence unreadable, server changed) stays pickable.
+            if [[ "${_RS_DEATH:-false}" != true || "${_RR_LAUNCHED:-false}" == true ]]; then _restore_state_row "$id" failed "$attempt" ""; fi ;;
         restored)
             _RS_RESTORED=$(( _RS_RESTORED + 1 ))
             _restore_state_row "$id" restored "$attempt" "$_RR_NAME" ;;
@@ -21409,6 +21421,8 @@ _restore_run_queue() {
             attempt="${item%% *}"; row="${item#* }"; attempt=$(( attempt + 1 ))
             if ! _restore_settle_row "$row" "wave-$wave" "$attempt"; then _RS_QUEUE+=("$attempt $row"); fi
             i=$(( i + 1 ))
+            # After a death a stop (the server changed) ends the run at once.
+            if [[ "${_RS_DEATH:-false}" == true && -n "$_RS_STOP" ]]; then break 2; fi
         done
         wave=$(( wave + 1 ))
         if (( pause > 0 && _RS_QH < ${#_RS_QUEUE[@]} )); then _restore_wait "$pause"; fi
@@ -21915,7 +21929,7 @@ _restore_death_core() {
     _RS_MAX_ACTIVE="$cap"
     _RS_HOST_ID="$host_id"; _RS_LOCAL_HOSTNAME="$local_hostname"
     _RS_SCRATCH="$scratch"; _RS_CATALOGUE="$catalogue_file"; _RS_PROCESS="$process_file"; _RS_CODEX="$codex_file"
-    _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$(jq -r '.new.pid' "$dec")"; _RS_DEATH_NEW_START="$(jq -r '.new.start_time' "$dec")"
+    _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$(jq -r '.new.pid' "$dec")"; _RS_DEATH_NEW_START="$(jq -r '.new.start_time' "$dec")"; _RS_DEATH_SINCE="$(jq -r '.since' "$dec")"
     : > "$scratch/attempts.jsonl"
     jq -c '{path:.source.path, generated_at:.source.generated_at, content_digest:null, live_count:.live_at_death, selection:"after-server-death", why:("newest complete snapshot of the dead server: " + .key)}' "$dec" > "$scratch/source.json"
     jq --argjson ids "$picked_json" '

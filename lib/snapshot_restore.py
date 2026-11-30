@@ -1267,11 +1267,21 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(new_start, int) or not isinstance(dead.get("start_time"), int) or new_start <= dead["start_time"]:
         return _death_refuse(69, "the new server's start time is not later than the old one's (clock moved back?)")
     key = _death_key(args.boot_id, label, dead.get("pid"), dead.get("start_time"))
-    klass = [item for item in ordered if _same_server(_server_entry(item[1], label), dead) and item[2] < new_start]
+    # The death happened before the EARLIEST later server of this label that any
+    # snapshot of this boot saw (a server that lived and died between the dead one
+    # and the current one counts), and anything done by hand after that point is
+    # "touched". A middle server no snapshot saw cannot be known: a residual.
+    later_starts = [new_start]
+    for _, other, _ in docs:
+        for ent in other.get("servers") or []:
+            if isinstance(ent, dict) and ent.get("label") == label and isinstance(ent.get("start_time"), int) and ent["start_time"] > dead["start_time"]:
+                later_starts.append(ent["start_time"])
+    since = min(later_starts)
+    klass = [item for item in ordered if _same_server(_server_entry(item[1], label), dead) and item[2] < since]
     if not klass:
-        return _death_refuse(69, "no complete snapshot of the dead server from before the new server started", considered=considered)
+        return _death_refuse(69, "no complete snapshot of the dead server from before the next server started", considered=considered)
     path, doc, gen = klass[0]
-    gap_minutes = int((new_start - gen) // 60)
+    gap_minutes = int((since - gen) // 60)
     if gap_minutes > DEATH_MAX_GAP_MINUTES:
         return _death_refuse(64, f"the newest snapshot of the dead server is {gap_minutes} minutes older than the new server (limit {DEATH_MAX_GAP_MINUTES})", code="gap-too-old")
     # Rows live in the two captures before the chosen one but missing from it.
@@ -1299,7 +1309,7 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "ok": True, "exit_code": 0, "key": key, "label": label,
         "dead": {"pid": dead.get("pid"), "start_time": dead.get("start_time")},
-        "new": {"pid": now_entry.get("pid"), "start_time": new_start},
+        "new": {"pid": now_entry.get("pid"), "start_time": new_start}, "since": since,
         "source": {"path": str(path), "sha256": _sha256_file(path), "generated_at": doc.get("generated_at"),
                    "kind": "deaths" if path.parent.name == "deaths" else ("latest" if path.name == "latest.json" else "history")},
         "gap_minutes": gap_minutes, "gap_warn": gap_minutes > DEATH_WARN_GAP_MINUTES,
@@ -1341,8 +1351,10 @@ def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, pr
     return None
 
 
-def death_digest(source_sha: str, key: str, rows: list[dict[str, Any]], stamp: int) -> str:
-    basis = {"source": source_sha, "key": key, "stamp": stamp,
+def death_digest(source_sha: str, key: str, rows: list[dict[str, Any]], stamp: int, server: Any = None) -> str:
+    # `server` is the current server's pid and start: a list made under one server
+    # never launches under another (the "touched" bound moved with it).
+    basis = {"source": source_sha, "key": key, "stamp": stamp, "server": server,
              "rows": sorted([[r["provider_task_id"], r["tmux_session"], r["status"], r["state"]] for r in rows], key=json.dumps)}
     return f"{stamp}-{hashlib.sha256(json.dumps(basis, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]}"
 
@@ -1360,8 +1372,9 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
     plan_rows = {r.get("provider_task_id"): r for r in plan.get("rows", []) if isinstance(r, dict) and r.get("provider_task_id")}
     source = load(decision["source"]["path"])
     label = decision["label"]
-    since = decision["new"]["start_time"]
+    since = decision["since"]
     records = launch_records(args.metadata_dir) if args.metadata_dir else {}
+    server_key = [decision["new"]["pid"], decision["new"]["start_time"], since]
     rows: list[dict[str, Any]] = []
     for task in source.get("tasks", []):
         if task.get("live") is not True:
@@ -1405,7 +1418,7 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
                     row["status"], row["reason"] = "launchable", ""
         rows.append(row)
     stamp = now
-    digest = death_digest(decision["source"]["sha256"], decision["key"], rows, stamp)
+    digest = death_digest(decision["source"]["sha256"], decision["key"], rows, stamp, server_key)
     out: dict[str, Any] = {"rows": rows, "digest": digest, "digest_ok": None, "digest_reason": None}
     if args.plan_digest:
         m = re.fullmatch(r"(\d{9,12})-([0-9a-f]{16})", args.plan_digest)
@@ -1415,7 +1428,7 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
             age = now - int(m.group(1))
             if age < 0 or age > DEATH_DIGEST_MAX_AGE_SECONDS:
                 out["digest_ok"], out["digest_reason"] = False, "the --plan digest is older than 60 minutes (or from the future); list again"
-            elif death_digest(decision["source"]["sha256"], decision["key"], rows, int(m.group(1))) != args.plan_digest:
+            elif death_digest(decision["source"]["sha256"], decision["key"], rows, int(m.group(1)), server_key) != args.plan_digest:
                 out["digest_ok"], out["digest_reason"] = False, "what the list showed has changed since (a row, a record or the snapshot); list again"
             else:
                 out["digest_ok"] = True

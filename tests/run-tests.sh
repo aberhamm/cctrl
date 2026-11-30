@@ -20350,6 +20350,51 @@ test_death_old_release_reads_a_new_snapshot() {
     jq -e '.schema_version == 2' "$dir/data/snapshots/latest.json" >/dev/null || fail "schema must stay 2"
 }
 
+_death_touch_at() { # file epoch: set the file's mtime
+    local f="$1" e="$2" t
+    t="$(date -r "$e" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$e" +%Y%m%d%H%M.%S)"
+    touch -t "$t" "$f"
+}
+
+_death_middle_server() { # dir: a snapshot saw a middle server (pid 1500) that lived and died before the current one
+    local dir="$1" now new_start mid_start gen
+    new_start="$(cat "$dir/new-start")"; mid_start=$(( new_start - 60 ))
+    gen="$(date -u -r $(( new_start - 30 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( new_start - 30 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    jq --arg g "$gen" --argjson ms "$mid_start" \
+        '.generated_at = $g | .servers = [{label:"main",socket:"/x/main",pid:1500,start_time:$ms,process_started:"Mon Nov 30 09:00:00 2026",instance_id:null,sessions:0}] | .tasks |= map(.live = false)' \
+        "$dir/data/snapshots/latest.json" > "$dir/data/snapshots/20261130T000000Z.json"
+    echo "$mid_start"
+}
+
+test_death_a_session_used_on_a_middle_server_is_touched() {
+    # A died, B lived and died, C runs. The session was resumed by hand on B and
+    # closed by hand there: its transcript is newer than B's start but older than C's.
+    local dir="$TMPDIR/death-mid" out rc=0 mid old_start key
+    _death_fixture "$dir"
+    mid="$(_death_middle_server "$dir")"
+    old_start="$(jq '.servers[0].start_time' "$dir/data/snapshots/latest.json")"
+    key="death-boot-aaaa-main-1000-$old_start"
+    mkdir -p "$dir/claude-projects/p"
+    : > "$dir/claude-projects/p/conv-bbb-222.jsonl"
+    _death_touch_at "$dir/claude-projects/p/conv-bbb-222.jsonl" $(( mid + 30 ))
+    out="$(_death_run "$dir" --death "$key" </dev/null 2>&1)" || rc=$?
+    grep -q "TMUX--homelab.*touched since the server died" <<< "$out" || fail "a session used on the middle server must be touched: $out"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --death "$key")" || rc=$?
+    _death_expect middle-server 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a session used on a middle server launched"
+}
+
+test_death_a_list_is_void_when_another_server_takes_over() {
+    # Listed under pid 2000; before the launch pid 3000 takes over and the row is used by hand.
+    local dir="$TMPDIR/death-swap" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:3000,start_time:($ns+50),instance_id:null,sessions:0}]' > "$dir/servers-now.json"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect server-swap 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a list made under another server launched"
+}
+
 # ---- closed, released and touched rows are never launched ----
 _death_refused_state() { # state-name
     local state="$1" dir="$TMPDIR/death-state-$1" out rc=0
