@@ -14670,6 +14670,7 @@ h="\$(printf '%s' "\$sig" | cksum | cut -d' ' -f1)"
 if [[ -n "\${JQ_FAIL_HASH:-}" && "\$h" == "\$JQ_FAIL_HASH" ]]; then exit 5; fi
 if [[ -n "\${JQ_TRUNCATE:-}" && "\$sig" == \$'-c\\n.[]\\n' ]]; then "$real_jq" "\$@" | head -n 1; exit 0; fi
 if [[ -n "\${JQ_EMPTY:-}" && "\$sig" == \$'-c\\n.[]\\n' ]]; then exit 0; fi
+if [[ -n "\${JQ_CUT:-}" && "\$sig" == \$'-c\\n.[]\\n' ]]; then out="\$("$real_jq" "\$@")"; printf '%s' "\${out%?}"; exit 0; fi
 exec "$real_jq" "\$@"
 SH
     chmod +x "$bin/jq"
@@ -14901,8 +14902,15 @@ test_peer_gc_keeps_mail_on_any_doubt() {
         [[ "$rc" -ne 0 ]] || fail "gc ($case_name) must exit non-zero: $out"
         jq -e '.ok == false' <<< "$out" >/dev/null 2>&1 || fail "gc ($case_name) must report ok:false: $out"
         [[ "$(cat "$data/messages.jsonl")" == "$store_before" ]] || fail "gc ($case_name) changed the store"
-        [[ "$(cat "$arch")" == "$arch_before" ]] || fail "gc ($case_name) changed the archive"
-        cmp -s <(printf '%s\n' "$arch_before") "$arch" || cmp -s <(printf '%s' "$arch_before") "$arch" || fail "gc ($case_name) changed the archive bytes"
+        if [[ "$case_name" == failed-rewrite ]]; then
+            # The rows stay in the archive (a copy in both files is harmless);
+            # the old archive lines are untouched, and a repeat does not grow it.
+            [[ "$(head -n 1 "$arch")" == '{"id":"old-1"}' ]] || fail "gc ($case_name) changed the old archive line"
+            for id in $ids; do grep -qF "\"id\":\"$id\"" "$arch" || fail "gc ($case_name): $id is in neither file"; done
+        else
+            [[ "$(cat "$arch")" == "$arch_before" ]] || fail "gc ($case_name) changed the archive"
+            cmp -s <(printf '%s\n' "$arch_before") "$arch" || cmp -s <(printf '%s' "$arch_before") "$arch" || fail "gc ($case_name) changed the archive bytes"
+        fi
     done
     # With nothing wrong, every moved row is in the archive and gone from the store.
     printf '{"id":"old-1"}\n' > "$arch"
@@ -14914,6 +14922,119 @@ test_peer_gc_keeps_mail_on_any_doubt() {
     [[ "$(wc -l < "$arch" | tr -d ' ')" -eq 3 ]] || fail "gc: the archive must hold the old line plus the two moved rows"
     rm -rf -- "$data" "$bin" "$jbin" "$pybin"
     echo "ok: peer gc leaves store and archive untouched on a torn archive, a silent jq or a failed rewrite; a clean run archives before it drops"
+}
+
+_gc_two_acked() { # data-dir -> a store with two acked rows old enough for gc; ids in $GC_IDS
+    local data="$1" id
+    mkdir -p "$data"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register carol >/dev/null
+    for id in 1 2; do
+        CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject "g$id" --no-deliver -- "b$id" >/dev/null 2>&1 || fail "gc setup: send $id"
+    done
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:01Z "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    GC_IDS="$(jq -r '.id' "$data/messages.jsonl")"
+    # shellcheck disable=SC2086
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:02Z "$ROOT/cctrl" peer ack $GC_IDS --as bob >/dev/null
+}
+
+_gc_run() { # data-dir [PATH-prefix] -> runs gc on the old rows, prints stdout+stderr, returns its rc
+    local data="$1" pre="${2:-}"
+    PATH="${pre:+$pre:}$PATH" CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1
+}
+
+_gc_assert_each_id() { # what data-dir -> every moved id is in the archive once, and at least in one file
+    local what="$1" data="$2" id n
+    for id in $GC_IDS; do
+        n="$(grep -cF "\"id\":\"$id\"" "$data/messages-archive.jsonl" 2>/dev/null || true)"
+        if [[ "$n" -eq 0 ]]; then
+            grep -qF "$id" "$data/messages.jsonl" || fail "gc ($what): $id is in neither file"
+        fi
+    done
+}
+
+test_peer_gc_never_ends_with_a_row_in_neither_file() {
+    # The archive only gains rows. After a failure the rows may be in both files
+    # (harmless) but never in neither; a repeat gc adds no second copies.
+    local data="$TMPDIR/gc-nl" bin="$TMPDIR/gc-nl-bin" mvbin="$TMPDIR/gc-nl-mv" jbin="$TMPDIR/gc-nl-jq" fbin="$TMPDIR/gc-nl-fail" real_py out rc id n
+    mkdir -p "$bin" "$mvbin"
+    real_py="$(command -v python3)"
+    # mailbox.py renames the new store into place, then reports failure; the
+    # fallback's mv fails too.
+    cat > "$bin/python3" <<SH
+#!/bin/bash
+if [[ "\${2:-}" == "rewrite" && "\$1" == */lib/mailbox.py ]]; then "$real_py" "\$@"; exit 1; fi
+exec "$real_py" "\$@"
+SH
+    printf '#!/bin/bash\nexit 1\n' > "$bin/mv"
+    chmod +x "$bin/python3" "$bin/mv"
+    _jqfail_shim "$jbin"
+    _failing_rewrite_bin "$fbin"
+
+    # A: store renamed, then failure, fallback fails too.
+    _gc_two_acked "$data"
+    rc=0; out="$(_gc_run "$data" "$bin")" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "gc (renamed then failed) must exit non-zero: $out"
+    [[ "$(wc -l < "$data/messages-archive.jsonl" | tr -d ' ')" -eq 2 ]] || fail "gc (renamed then failed): the archive must keep both rows"
+    _gc_assert_each_id "renamed then failed" "$data"
+    rc=0; out="$(_gc_run "$data")" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "gc repeat after renamed-then-failed must succeed: $out"
+    [[ "$(wc -l < "$data/messages-archive.jsonl" | tr -d ' ')" -eq 2 ]] || fail "gc repeat grew the archive"
+    rm -rf -- "$data"
+
+    # B: killed between the append and the rewrite = rows in both files.
+    _gc_two_acked "$data"
+    jq -c '.' "$data/messages.jsonl" > "$data/messages-archive.jsonl"
+    rc=0; out="$(_gc_run "$data")" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "gc after a kill between append and rewrite must succeed: $out"
+    [[ "$(wc -l < "$data/messages-archive.jsonl" | tr -d ' ')" -eq 2 ]] || fail "gc copied rows the archive already held"
+    for id in $GC_IDS; do grep -qF "$id" "$data/messages.jsonl" && fail "gc left $id in the store"; done
+    rm -rf -- "$data"
+
+    # C: failing rewrite, repeated: no growth, nothing lost; then a clean run.
+    _gc_two_acked "$data"
+    for n in 1 2; do
+        rc=0; out="$(_gc_run "$data" "$fbin")" || rc=$?
+        [[ "$rc" -ne 0 ]] || fail "gc (failing rewrite, run $n) must exit non-zero"
+        [[ "$(wc -l < "$data/messages-archive.jsonl" | tr -d ' ')" -eq 2 ]] || fail "gc (failing rewrite, run $n): the archive grew or lost rows"
+    done
+    rc=0; out="$(_gc_run "$data")" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "gc clean run after failures must succeed: $out"
+    [[ "$(wc -l < "$data/messages-archive.jsonl" | tr -d ' ')" -eq 2 ]] || fail "gc clean run grew the archive"
+    [[ "$(wc -l < "$data/messages.jsonl" | tr -d ' ')" -eq 0 ]] || fail "gc clean run left rows in the store"
+    rm -rf -- "$data"
+
+    # D: a jq that exits 0 but cuts the last row: nothing changes.
+    _gc_two_acked "$data"
+    printf '{"id":"old-1"}\n' > "$data/messages-archive.jsonl"
+    cp "$data/messages.jsonl" "$TMPDIR/gc-nl.store"
+    rc=0; out="$(PATH="$jbin:$PATH" JQ_CUT=1 CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1)" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "gc with a cut row must exit non-zero: $out"
+    cmp -s "$data/messages.jsonl" "$TMPDIR/gc-nl.store" || fail "gc with a cut row changed the store"
+    [[ "$(cat "$data/messages-archive.jsonl")" == '{"id":"old-1"}' ]] || fail "gc with a cut row changed the archive"
+    rc=0; out="$(PATH="$jbin:$PATH" JQ_TRUNCATE=1 CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1)" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "gc with a missing row must exit non-zero: $out"
+    cmp -s "$data/messages.jsonl" "$TMPDIR/gc-nl.store" || fail "gc with a missing row changed the store"
+    rm -rf -- "$data"
+
+    # D2: an archive that swallows the append (/dev/null): the store keeps the rows.
+    _gc_two_acked "$data"
+    ln -s /dev/null "$data/messages-archive.jsonl"
+    cp "$data/messages.jsonl" "$TMPDIR/gc-nl.store"
+    rc=0; out="$(_gc_run "$data")" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "gc into /dev/null must exit non-zero: $out"
+    cmp -s "$data/messages.jsonl" "$TMPDIR/gc-nl.store" || fail "gc into /dev/null changed the store"
+    rm -rf -- "$data"
+
+    # E: a torn archive names the file and says what to do.
+    _gc_two_acked "$data"
+    printf '{"id":"old-1"}\n{"id":"par' > "$data/messages-archive.jsonl"
+    rc=0; out="$(_gc_run "$data")" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "gc on a torn archive must exit non-zero"
+    [[ "$out" == *"messages-archive.jsonl"* && "$out" == *"partial line"* && "$out" == *"then run gc again"* ]] || fail "torn-archive message must name the file and the fix: $out"
+    rm -rf -- "$data" "$bin" "$mvbin" "$jbin" "$fbin"
+    rm -f -- "$TMPDIR/gc-nl.store"
+    echo "ok: peer gc never leaves a row in neither file, adds no duplicates on repeat, and refuses a cut row"
 }
 
 test_peer_recv_single_stamps_and_prints_the_ack_command() {
