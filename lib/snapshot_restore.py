@@ -755,6 +755,20 @@ def capture(args: argparse.Namespace) -> int:
         "session_count": len(tasks),
     }
     document["content_digest"] = content_digest(document)
+    # Which tmux server(s) this capture saw. Additive and outside content_digest:
+    # a restore after a server death needs it; every older reader ignores it.
+    # "changed" means the servers were not stable while the capture ran, so no
+    # identity is written.
+    identity = "unavailable"
+    if args.servers_status == "ok" and args.servers:
+        servers = load(args.servers)
+        if isinstance(servers, list) and servers and args.boot_id:
+            document["boot_id"] = args.boot_id
+            document["servers"] = servers
+            identity = "ok"
+    elif args.servers_status == "changed":
+        identity = "changed"
+    document["server_identity"] = identity
     dump(document)
     return 0 if complete else 69
 
@@ -1119,6 +1133,308 @@ def launch_flags_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- restore after the tmux server died (the machine did not reboot) ----------
+# Pure policy: which snapshot lists what the dead server held, whether the
+# server really died, and which rows a person may pick. Nothing here launches
+# anything or writes a file; the bash side does that with exact names.
+
+DEATH_MAX_GAP_MINUTES = 24 * 60
+DEATH_WARN_GAP_MINUTES = 15
+DEATH_LOOP_WINDOW_SECONDS = 6 * 3600
+DEATH_DIGEST_MAX_AGE_SECONDS = 3600
+
+
+def _death_key(boot_id: str, label: str, pid: Any, start: Any) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", label)
+    return f"death-{boot_id}-{safe}-{pid}-{start}"
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _death_refuse(code: int, reason: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "exit_code": code, "reason": reason, **extra}
+
+
+def _server_entry(document: dict[str, Any], label: str) -> dict[str, Any] | None:
+    for entry in document.get("servers") or []:
+        if isinstance(entry, dict) and entry.get("label") == label:
+            return entry
+    return None
+
+
+def _same_server(left: dict[str, Any] | None, right: dict[str, Any] | None) -> bool:
+    return left is not None and right is not None and left.get("pid") == right.get("pid") and left.get("start_time") == right.get("start_time")
+
+
+def death_select(args: argparse.Namespace) -> dict[str, Any]:
+    snap_dir = Path(args.snapshots_dir)
+    label = args.label
+    now = int(args.now)
+    try:
+        now_servers = load(args.servers_now)
+    except (OSError, ValueError):
+        now_servers = None
+    if not isinstance(now_servers, list):
+        return _death_refuse(69, "the running tmux server could not be read")
+    try:
+        process = load(args.process)
+    except (OSError, ValueError):
+        process = None
+    if not isinstance(process, dict) or process.get("status") != "available" or not isinstance(process.get("processes"), list):
+        return _death_refuse(69, "the process table could not be read")
+    if not args.boot_id:
+        return _death_refuse(69, "this boot's id could not be read")
+    files: list[Path] = []
+    latest = snap_dir / "latest.json"
+    if latest.is_file():
+        files.append(latest)
+    files += sorted(p for p in snap_dir.glob("[0-9]*T*Z.json") if p.is_file())
+    files += sorted(p for p in (snap_dir / "deaths").glob("*.json") if p.is_file())
+    considered: list[str] = []
+    docs: list[tuple[Path, dict[str, Any], float]] = []
+    legacy = 0
+    other_boot = 0
+    for path in files:
+        try:
+            doc = load(str(path))
+        except (OSError, ValueError):
+            considered.append(f"{path.name}: unreadable")
+            continue
+        if not isinstance(doc, dict) or doc.get("schema_version") != 2:
+            considered.append(f"{path.name}: not a schema 2 snapshot")
+            continue
+        gen = _parse_rfc3339_utc(doc.get("generated_at"))
+        if gen is None:
+            considered.append(f"{path.name}: no usable time")
+            continue
+        if (doc.get("capture_quality") or {}).get("status") != "complete":
+            considered.append(f"{path.name}: capture not complete")
+            continue
+        if doc.get("host_id") != args.host_id:
+            considered.append(f"{path.name}: another host")
+            continue
+        if not isinstance(doc.get("servers"), list) or not doc.get("servers") or not doc.get("boot_id"):
+            legacy += 1
+            considered.append(f"{path.name}: no server identity")
+            continue
+        if doc.get("boot_id") != args.boot_id:
+            other_boot += 1
+            considered.append(f"{path.name}: another boot")
+            continue
+        docs.append((path, doc, gen.replace(tzinfo=dt.timezone.utc).timestamp()))
+    if not docs:
+        if other_boot and not legacy:
+            return _death_refuse(64, "the snapshots with server identity belong to an earlier boot: the machine rebooted; use: cctrl session restore --boot", considered=considered)
+        return _death_refuse(69, "no complete snapshot with server identity for this boot (a snapshot taken before this feature carries none)", considered=considered)
+    with_label = [item for item in docs if _server_entry(item[1], label) is not None]
+    if not with_label:
+        known = sorted({e.get("label") for _, d, _ in docs for e in d.get("servers") if isinstance(e, dict)})
+        return _death_refuse(64, f"no snapshot saw a tmux server labelled '{label}' (seen: {', '.join(str(k) for k in known)})", considered=considered)
+    now_entry = next((e for e in now_servers if isinstance(e, dict) and e.get("label") == label), None)
+    ordered = sorted(with_label, key=lambda item: item[2], reverse=True)
+    dead: dict[str, Any] | None = None
+    if args.death_key:
+        for _, doc, _ in ordered:
+            ent = _server_entry(doc, label)
+            if _death_key(args.boot_id, label, ent.get("pid"), ent.get("start_time")) == args.death_key and not _same_server(ent, now_entry):
+                dead = ent
+                break
+        if dead is None:
+            return _death_refuse(64, f"no earlier death matches {args.death_key}", considered=considered)
+    else:
+        for _, doc, _ in ordered:
+            ent = _server_entry(doc, label)
+            if not _same_server(ent, now_entry):
+                dead = ent
+                break
+    if dead is None:
+        return _death_refuse(64, f"the tmux server '{label}' never died: its pid and start time are unchanged since the last snapshots", code="never-died")
+    old_alive = None
+    for proc in process["processes"]:
+        if isinstance(proc, dict) and proc.get("pid") == dead.get("pid"):
+            old_alive = proc
+            break
+    if old_alive is not None:
+        recorded = dead.get("process_started")
+        if recorded is None or old_alive.get("started") == recorded:
+            where = "answers under another pid" if now_entry is not None else "does not answer"
+            return _death_refuse(69, f"the old tmux server (pid {dead.get('pid')}) is still running but {('a new server ' + where) if now_entry is not None else 'its socket ' + where}; its sessions may be running", code="old-alive")
+    if now_entry is None:
+        return _death_refuse(69, f"the tmux server '{label}' is not running; cctrl never starts it", code="server-not-started", hint=True)
+    new_start = now_entry.get("start_time")
+    if not isinstance(new_start, int) or not isinstance(dead.get("start_time"), int) or new_start <= dead["start_time"]:
+        return _death_refuse(69, "the new server's start time is not later than the old one's (clock moved back?)")
+    key = _death_key(args.boot_id, label, dead.get("pid"), dead.get("start_time"))
+    klass = [item for item in ordered if _same_server(_server_entry(item[1], label), dead) and item[2] < new_start]
+    if not klass:
+        return _death_refuse(69, "no complete snapshot of the dead server from before the new server started", considered=considered)
+    path, doc, gen = klass[0]
+    gap_minutes = int((new_start - gen) // 60)
+    if gap_minutes > DEATH_MAX_GAP_MINUTES:
+        return _death_refuse(64, f"the newest snapshot of the dead server is {gap_minutes} minutes older than the new server (limit {DEATH_MAX_GAP_MINUTES})", code="gap-too-old")
+    # Rows live in the two captures before the chosen one but missing from it.
+    chosen_names = {t.get("tmux_session") for t in doc.get("tasks", []) if t.get("live") is True}
+    earlier = [item for item in klass[1:3]]
+    gone: dict[str, str] = {}
+    for _, older, _ in earlier:
+        for task in older.get("tasks", []):
+            if task.get("live") is True and task.get("tmux_server") == label and task.get("tmux_session") not in chosen_names:
+                gone[str(task.get("tmux_session"))] = str(task.get("provider_task_id"))
+    # Other deaths with a launch in the last 6 hours.
+    recent = 0
+    rdir = Path(args.restore_dir) if args.restore_dir else None
+    if rdir and rdir.is_dir():
+        for sf in rdir.glob("death-*.json"):
+            if sf.stem == key:
+                continue
+            try:
+                st = load(str(sf))
+            except (OSError, ValueError):
+                continue
+            at = st.get("launched_at_epoch") if isinstance(st, dict) else None
+            if isinstance(at, int) and 0 <= now - at <= DEATH_LOOP_WINDOW_SECONDS:
+                recent += 1
+    return {
+        "ok": True, "exit_code": 0, "key": key, "label": label,
+        "dead": {"pid": dead.get("pid"), "start_time": dead.get("start_time")},
+        "new": {"pid": now_entry.get("pid"), "start_time": new_start},
+        "source": {"path": str(path), "sha256": _sha256_file(path), "generated_at": doc.get("generated_at"),
+                   "kind": "deaths" if path.parent.name == "deaths" else ("latest" if path.name == "latest.json" else "history")},
+        "gap_minutes": gap_minutes, "gap_warn": gap_minutes > DEATH_WARN_GAP_MINUTES,
+        "crash_loop": {"recent": recent, "refused": recent >= 2, "again_required": recent == 1},
+        "gone_before_snapshot": [{"tmux_session": k, "provider_task_id": v} for k, v in sorted(gone.items())],
+        "live_at_death": sum(1 for t in doc.get("tasks", []) if t.get("live") is True and t.get("tmux_server") == label),
+        "considered": considered,
+    }
+
+
+def _record_files(metadata_dir: str | None, name: str | None) -> list[Path]:
+    if not metadata_dir or not name:
+        return []
+    out: list[Path] = []
+    root = Path(metadata_dir)
+    if not root.is_dir():
+        return out
+    for path in sorted(root.glob("*.json")):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(value, dict) and name in {value.get("tmux_session"), value.get("name")}:
+            out.append(path)
+    return out
+
+
+def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, projects: list[str]) -> str | None:
+    """Why a session counts as touched after the server died, or None."""
+    for path in _record_files(metadata_dir, task.get("tmux_session")):
+        try:
+            if path.stat().st_mtime > since:
+                return "its launch record changed after the server died"
+        except OSError:
+            continue
+    stat = transcript_stat(task.get("provider_task_id"), projects)
+    if stat is not None and stat[0] > since:
+        return "its transcript changed after the server died"
+    return None
+
+
+def death_digest(source_sha: str, key: str, rows: list[dict[str, Any]], stamp: int) -> str:
+    basis = {"source": source_sha, "key": key, "stamp": stamp,
+             "rows": sorted([[r["provider_task_id"], r["tmux_session"], r["status"], r["state"]] for r in rows], key=json.dumps)}
+    return f"{stamp}-{hashlib.sha256(json.dumps(basis, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]}"
+
+
+def death_rows(args: argparse.Namespace) -> dict[str, Any]:
+    decision = load(args.decision)
+    plan = load(args.plan)
+    now = int(args.now)
+    state: dict[str, Any] = {}
+    if args.state and Path(args.state).is_file():
+        try:
+            state = load(args.state)
+        except (OSError, ValueError):
+            state = {}
+    plan_rows = {r.get("provider_task_id"): r for r in plan.get("rows", []) if isinstance(r, dict) and r.get("provider_task_id")}
+    source = load(decision["source"]["path"])
+    label = decision["label"]
+    since = decision["new"]["start_time"]
+    records = launch_records(args.metadata_dir) if args.metadata_dir else {}
+    rows: list[dict[str, Any]] = []
+    for task in source.get("tasks", []):
+        if task.get("live") is not True:
+            continue
+        server = task.get("tmux_server")
+        name = task.get("tmux_session")
+        tid = task.get("provider_task_id")
+        row = {"tmux_session": name, "provider_task_id": tid, "last_active": task.get("last_active"), "status": "refused", "reason": "", "state": ""}
+        if server is None:
+            row["reason"] = "server unknown: the snapshot does not say which tmux server held it"
+            rows.append(row)
+            continue
+        if server != label:
+            continue
+        rec = records.get(name or "") or {}
+        row["anchored"] = bool(rec.get("pane_id")) and bool(rec.get("pane_pid"))
+        pr = plan_rows.get(tid)
+        prior = (state.get("rows") or {}).get(tid) if isinstance(state.get("rows"), dict) else None
+        if prior:
+            outcome = prior.get("result")
+            row["reason"] = ("launch started earlier in this death and its outcome is unknown: check by hand" if outcome in ("launching", "pending")
+                             else f"{outcome} earlier in this death; final")
+            row["state"] = f"settled:{outcome}"
+        elif pr is None:
+            row["reason"] = "no current evidence for this session"
+            row["state"] = "no-plan"
+        else:
+            row["state"] = f"{pr.get('disposition')}:{pr.get('lifecycle_state', '')}"
+            ok = pr.get("disposition") == "restore" and (pr.get("action_capabilities") or {}).get("restore", {}).get("supported") is True \
+                and (pr.get("action_capabilities") or {}).get("restore", {}).get("reason") == "tmux-resume"
+            if pr.get("disposition") == "already-live":
+                row["status"], row["reason"] = "live", "already running now"
+            elif not ok:
+                row["reason"] = str(pr.get("reason") or "not restorable")
+            else:
+                touched = death_touched(task, since, args.metadata_dir, list(args.claude_projects_dir or []))
+                if touched:
+                    row["reason"] = f"touched since the server died: {touched}"
+                    row["state"] += ":touched"
+                else:
+                    row["status"], row["reason"] = "launchable", ""
+        rows.append(row)
+    stamp = now
+    digest = death_digest(decision["source"]["sha256"], decision["key"], rows, stamp)
+    out: dict[str, Any] = {"rows": rows, "digest": digest, "digest_ok": None, "digest_reason": None}
+    if args.plan_digest:
+        m = re.fullmatch(r"(\d{9,12})-([0-9a-f]{16})", args.plan_digest)
+        if not m:
+            out["digest_ok"], out["digest_reason"] = False, "the --plan digest is malformed; list again"
+        else:
+            age = now - int(m.group(1))
+            if age < 0 or age > DEATH_DIGEST_MAX_AGE_SECONDS:
+                out["digest_ok"], out["digest_reason"] = False, "the --plan digest is older than 60 minutes (or from the future); list again"
+            elif death_digest(decision["source"]["sha256"], decision["key"], rows, int(m.group(1))) != args.plan_digest:
+                out["digest_ok"], out["digest_reason"] = False, "what the list showed has changed since (a row, a record or the snapshot); list again"
+            else:
+                out["digest_ok"] = True
+    return out
+
+
+def death_cmd(args: argparse.Namespace) -> int:
+    result = death_select(args) if args.death_command == "select" else death_rows(args)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def death_touched_cmd(args: argparse.Namespace) -> int:
+    row = json.loads(args.row)
+    reason = death_touched(row, int(args.since), args.metadata_dir, list(args.claude_projects_dir or []))
+    print(reason or "")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1133,6 +1449,9 @@ def main() -> int:
     capture_parser.add_argument("--metadata-dir", required=True)
     capture_parser.add_argument("--claude-projects-dir", action="append", default=[], help="Claude transcript root (repeatable); evidence for the duplicate-claim tie-break")
     capture_parser.add_argument("--tie-margin", type=int, default=TIE_MARGIN_DEFAULT, help="seconds the newest claim must lead the runner-up")
+    capture_parser.add_argument("--servers", help="JSON array: the tmux servers seen (label, socket, pid, start_time, process_started, instance_id, sessions)")
+    capture_parser.add_argument("--servers-status", default="unavailable", choices=["ok", "changed", "unavailable"])
+    capture_parser.add_argument("--boot-id", default="")
     capture_parser.set_defaults(func=capture)
     adapt_parser = sub.add_parser("adapt-v1")
     adapt_parser.add_argument("--snapshot", required=True)
@@ -1154,6 +1473,33 @@ def main() -> int:
     flags_parser.add_argument("--metadata-dir", required=True)
     flags_parser.add_argument("--name", required=True)
     flags_parser.set_defaults(func=launch_flags_cmd)
+    death_parser = sub.add_parser("death")
+    death_sub = death_parser.add_subparsers(dest="death_command", required=True)
+    sel = death_sub.add_parser("select")
+    sel.add_argument("--snapshots-dir", required=True)
+    sel.add_argument("--servers-now", required=True)
+    sel.add_argument("--process", required=True)
+    sel.add_argument("--boot-id", default="")
+    sel.add_argument("--host-id", required=True)
+    sel.add_argument("--label", required=True)
+    sel.add_argument("--restore-dir", default="")
+    sel.add_argument("--death-key", default="")
+    sel.add_argument("--now", required=True)
+    rws = death_sub.add_parser("rows")
+    rws.add_argument("--decision", required=True)
+    rws.add_argument("--plan", required=True)
+    rws.add_argument("--state", default="")
+    rws.add_argument("--metadata-dir", default="")
+    rws.add_argument("--claude-projects-dir", action="append", default=[])
+    rws.add_argument("--plan-digest", default="")
+    rws.add_argument("--now", required=True)
+    death_parser.set_defaults(func=death_cmd)
+    touched_parser = sub.add_parser("death-touched")
+    touched_parser.add_argument("--row", required=True)
+    touched_parser.add_argument("--since", required=True)
+    touched_parser.add_argument("--metadata-dir", default="")
+    touched_parser.add_argument("--claude-projects-dir", action="append", default=[])
+    touched_parser.set_defaults(func=death_touched_cmd)
     args = parser.parse_args()
     try:
         return args.func(args)

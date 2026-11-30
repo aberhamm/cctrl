@@ -20118,6 +20118,7 @@ _snapshot_retention_prune() {
     [[ -d "$dir" ]] || return 0
     _snapshot_retention_prune_age "$dir"
     _snapshot_retention_prune_caps "$dir"
+    _snapshot_deaths_prune "$dir/deaths"
 }
 
 _snapshot_retention_prune_caps() {
@@ -20316,6 +20317,75 @@ _restore_busy() {
     return 1
 }
 
+_snapshot_server_identity() { # out_file [after]: JSON array, one entry per tmux server that answers; 1 = unreadable
+    # Identity of each running tmux server: pid plus start time is the key
+    # (instance id is extra evidence, set lazily). Read-only. TEST SEAM:
+    # CCTRL_FAKE_SERVER_IDENTITY_FILE (a JSON array of the same shape; a missing
+    # file reads as unreadable) replaces the live read, and
+    # CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE replaces it for the second read of a capture.
+    local out="$1" phase="${2:-}" seam="${CCTRL_FAKE_SERVER_IDENTITY_FILE:-}" s line count label pid start inst rows='[]'
+    if [[ "$phase" == after && -n "${CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE:-}" ]]; then seam="$CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE"; fi
+    if [[ -n "$seam" ]]; then
+        [[ -f "$seam" ]] && jq -ce 'select(type == "array")' "$seam" > "$out" 2>/dev/null && [[ -s "$out" ]] || return 1
+        return 0
+    fi
+    while IFS= read -r s; do
+        [[ -n "$s" ]] || continue
+        line="$(command tmux -S "$s" list-sessions -F '#{pid}|#{start_time}|#{@cctrl_server_instance_id}|#{session_name}' 2>/dev/null)" || continue
+        [[ -n "$line" ]] || continue
+        count="$(printf '%s\n' "$line" | grep -c . || true)"
+        IFS='|' read -r pid start inst _ <<< "${line%%$'\n'*}"
+        [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || continue
+        label="$(_tmux_server_label "$s" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
+        rows="$(jq -c --arg label "$label" --arg sock "$s" --argjson pid "$pid" --argjson start "$start" --arg inst "$inst" --argjson n "$count" \
+            '. + [{label:$label, socket:$sock, pid:$pid, start_time:$start, instance_id:(if $inst == "" then null else $inst end), sessions:$n}]' <<< "$rows")"
+    done < <(_tmux_servers)
+    printf '%s\n' "$rows" > "$out"
+}
+
+_snapshot_server_key() { # identity_file: the servers' (label, pid, start) triples, sorted, one JSON line
+    jq -c 'map({label, pid, start_time}) | sort_by(.label)' "$1" 2>/dev/null
+}
+
+_snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last good capture of a server that changed or went missing
+    # Run just before latest.json is replaced. If a server the old latest.json
+    # saw (same boot) is absent from the new capture, or has another pid or
+    # start time, the old file is the last list of what that server held: copy
+    # it once to deaths/<boot>-<label>-<pid>-<start>.json (mode 600). 0 = nothing
+    # to do or kept; 1 = a needed copy failed (the caller leaves latest.json alone).
+    local dir="$1" new="$2" old="$1/latest.json" boot label pid start name dest tmp rc=0
+    [[ -s "$old" ]] || return 0
+    boot="$(_restore_boot_id)"
+    [[ -n "$boot" ]] || return 0
+    jq -e --arg boot "$boot" '.capture_quality.status == "complete" and (.boot_id // "") == $boot and ((.servers // []) | length) > 0' "$old" >/dev/null 2>&1 || return 0
+    while IFS=$'\t' read -r label pid start; do
+        [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ && -n "$label" ]] || continue
+        if jq -e --arg l "$label" --argjson p "$pid" --argjson s "$start" '(.servers // []) | any(.label == $l and .pid == $p and .start_time == $s)' "$new" >/dev/null 2>&1; then continue; fi
+        name="${boot}-$(printf '%s' "$label" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')-${pid}-${start}.json"
+        dest="$dir/deaths/$name"
+        [[ -e "$dest" ]] && continue
+        if ! _cctrl_data_mkdir "$dir/deaths" 700 2>/dev/null; then rc=1; continue; fi
+        tmp="$(mktemp "$dir/deaths/.copy-XXXXXX" 2>/dev/null)" || { rc=1; continue; }
+        if cp "$old" "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv "$tmp" "$dest" 2>/dev/null; then :; else rm -f "$tmp"; rc=1; fi
+    done < <(jq -r '.servers[] | [.label, (.pid|tostring), (.start_time|tostring)] | @tsv' "$old" 2>/dev/null)
+    return "$rc"
+}
+
+_snapshot_deaths_prune() { # deaths_dir: keep the newest 5 preserved lists; never one whose restore state is unfinished
+    local dir="$1" f n=0 state rdir
+    [[ -d "$dir" ]] || return 0
+    rdir="$(_restore_dir)"
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        n=$(( n + 1 ))
+        (( n > 5 )) || continue
+        state="$rdir/death-$(basename "$f")"
+        if [[ -s "$state" && -z "$(jq -r '.final.outcome // empty' "$state" 2>/dev/null)" ]]; then continue; fi
+        rm -f "$f"
+    done < <(ls -1t "$dir"/*.json 2>/dev/null)
+    return 0
+}
+
 _session_snapshot() {
     # Schema-v2 snapshots are references plus recovery policy, not a bag of
     # tmux names. Capture is read-only and refuses to replace a healthy latest
@@ -20347,6 +20417,8 @@ _session_snapshot() {
     hostname_value="${CCTRL_HOST_PREFIX:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)}"
     host_id="$(_cctrl_host_id)" || { _scratch_rm "$scratch"; return 69; }
 
+    local ident_before="$scratch/ident-before.json" ident_after="$scratch/ident-after.json" servers_file="$scratch/servers.json" servers_status=unavailable boot_id=""
+    _snapshot_server_identity "$ident_before" || rm -f "$ident_before"
     if [[ -n "${CCTRL_SNAPSHOT_CATALOGUE_FILE:-}" ]]; then
         cp "$CCTRL_SNAPSHOT_CATALOGUE_FILE" "$catalogue_file" || catalogue_rc=$?
     else
@@ -20358,6 +20430,17 @@ _session_snapshot() {
         _session_list --json > "$sessions_file" 2>/dev/null || sessions_rc=$?
     fi
     _snapshot_process_source "$process_file" || process_rc=$?
+    # The servers are read again after the catalogue: if they differ, a server
+    # changed while the capture ran and no identity is written.
+    if [[ -s "$ident_before" ]] && _snapshot_server_identity "$ident_after" after; then
+        if [[ "$(_snapshot_server_key "$ident_before")" == "$(_snapshot_server_key "$ident_after")" ]]; then
+            boot_id="$(_restore_boot_id)"
+            jq --slurpfile proc "$process_file" '($proc[0].processes // []) as $p
+                | map(. + {process_started: (.pid as $pid | ([$p[] | select(.pid == $pid) | .started][0] // null))})' "$ident_after" > "$servers_file" 2>/dev/null && servers_status=ok
+        else
+            servers_status=changed
+        fi
+    fi
     jq -n --arg mem "$(_res_mem_free_pct)" --arg swap "$(_res_swap_used_mb)" --arg load "$(_res_load1)" \
         '{memory_free_percent:(if $mem=="" then null else ($mem|tonumber) end),swap_used_mb:(if $swap=="" then null else ($swap|tonumber) end),load_1m:(if $load=="" then null else ($load|tonumber) end)}' > "$resources_file"
 
@@ -20369,7 +20452,8 @@ _session_snapshot() {
     python3 "$SCRIPT_DIR/lib/snapshot_restore.py" capture --catalogue "$catalogue_file" --sessions "$sessions_file" \
         --process "$process_file" --resources "$resources_file" --host-id "$host_id" \
         --hostname "$hostname_value" --generated-at "$generated_at" --metadata-dir "$SESSION_METADATA_DIR" \
-        --claude-projects-dir "$CLAUDE_PROJECTS_DIR" > "$snapshot_file" || capture_rc=$?
+        --claude-projects-dir "$CLAUDE_PROJECTS_DIR" \
+        --servers-status "$servers_status" --servers "$servers_file" --boot-id "$boot_id" > "$snapshot_file" || capture_rc=$?
     if (( capture_rc != 0 )); then
         $quiet || echo "snapshot: capture quality degraded; existing latest/history preserved." >&2
         $json_out && cat "$snapshot_file"
@@ -20442,6 +20526,16 @@ _session_snapshot() {
         if $json_out; then cat "$snapshot_file"; else
             $quiet || echo "snapshot: no live sessions (after a reboot?); keeping latest.json with ${old_live} live session(s)$($write_history && printf '; capture saved to history')."
         fi
+        _snapshot_retention_prune "$snapshot_dir"
+        _scratch_rm "$scratch"
+        return 0
+    fi
+    # A server that changed or went missing since the old latest.json: that file
+    # is the last list of what it held. Keep a copy before it is replaced; if
+    # the copy fails latest.json stays as it is (the capture is in history).
+    if ! _snapshot_deaths_preserve "$snapshot_dir" "$snapshot_file"; then
+        echo "snapshot: could not preserve the last list of a changed tmux server; latest.json left unchanged$($write_history && printf '; capture saved to history')." >&2
+        if $json_out; then cat "$snapshot_file"; fi
         _snapshot_retention_prune "$snapshot_dir"
         _scratch_rm "$scratch"
         return 0
@@ -20743,7 +20837,7 @@ _restore_state_apply() { # file jq-filter [jq options...]: apply FILTER to the s
 }
 
 _restore_state_row() { # id result attempts launched_name: remember what happened to a row in this boot
-    [[ "${_RS_BOOT:-false}" == true && "${_RS_LOG_ON:-false}" == true && -n "$1" ]] || return 0
+    [[ ( "${_RS_BOOT:-false}" == true || "${_RS_DEATH:-false}" == true ) && "${_RS_LOG_ON:-false}" == true && -n "$1" ]] || return 0
     _restore_state_apply "$_RS_STATE" '.rows[$id] = {result:$result, attempts:($attempts|tonumber), launched_name:(if $name == "" then null else $name end), at:$at}' \
         --arg id "$1" --arg result "$2" --arg attempts "${3:-1}" --arg name "${4:-}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
     return 0
@@ -20798,7 +20892,13 @@ _restore_gate_probe() {
         if (( s2 >= s1 )); then rate=$(( (s2 - s1) / dt )); else rate=0; fi
     fi
     mem="$(_res_mem_free_pct)"
-    if [[ -n "$load" ]] && _restore_num_gt "$load" "$max_load"; then
+    if [[ "${_RS_DEATH:-false}" == true && -z "$load" ]]; then
+        _RS_GATE_REASON="load unreadable (held: a restore after a server death never guesses)"; hold=0
+    elif [[ "${_RS_DEATH:-false}" == true && -z "$c2" ]]; then
+        _RS_GATE_REASON="compressed memory unreadable (held: a restore after a server death never guesses)"; hold=0
+    elif [[ "${_RS_DEATH:-false}" == true && -z "$rate" ]]; then
+        _RS_GATE_REASON="swap-ins unreadable (held: a restore after a server death never guesses)"; hold=0
+    elif [[ -n "$load" ]] && _restore_num_gt "$load" "$max_load"; then
         _RS_GATE_REASON="load $load > $max_load"; hold=0
     elif [[ -n "$c1" && -n "$c2" ]] && _restore_num_gt "$c2" "$max_comp" && _restore_num_gt "$c2" "$c1"; then
         _RS_GATE_REASON="compressed memory ${c2}% > ${max_comp}% and growing (${c1}% -> ${c2}%)"; hold=0
@@ -20825,9 +20925,21 @@ _restore_wait_gate() {
     local poll="${CCTRL_RESTORE_GATE_POLL:-30}"
     [[ "$poll" =~ ^[0-9]+$ ]] || poll=30
     if (( poll < 1 )); then poll=1; fi
+    local held_since=""
     while true; do
         if _restore_expired; then return 1; fi
+        if [[ "${_RS_DEATH:-false}" == true ]]; then
+            if ! _restore_death_server_same; then
+                _RS_STOP="server-died-again: the tmux server changed during this restore"
+                _RS_STOP_RC=1; _RS_STOP_OUTCOME=server-died-again
+                _restore_log stop reason "$_RS_STOP"
+                echo "restore: $_RS_STOP" >&2
+                return 1
+            fi
+            [[ -n "$held_since" ]] && (( $(_restore_elapsed) - held_since >= ${_RS_GATE_HOLD_MAX:-600} )) && return 1
+        fi
         if _restore_gate_probe; then
+            [[ -n "$held_since" ]] || held_since="$(_restore_elapsed)"
             _RS_GATE_LAST="$_RS_GATE_REASON"
             _restore_log gate-hold reason "$_RS_GATE_REASON"
             [[ "${_RS_QUIET:-false}" == true ]] || echo "restore: holding: $_RS_GATE_REASON" >&2
@@ -21056,13 +21168,29 @@ _restore_do_row() {
     # A recorded name that another live session holds. At boot the row is
     # skipped and reported (no --N suffix: approvals carry over by name);
     # interactive restore keeps the next-free-index behaviour of start.
-    if [[ "$_RS_BOOT" == true ]] && _restore_name_live "$recorded"; then
+    if [[ "$_RS_BOOT" == true || "${_RS_DEATH:-false}" == true ]] && _restore_name_live "$recorded"; then
         _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
         echo "Skipping restore of $recorded: the recorded tmux name is held by another live session" >&2
         _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "recorded tmux name is held by another live session" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
         return 0
     fi
 
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        # Touched after the server died (resumed by hand, then perhaps closed by
+        # hand): never launched, no override. Checked again right before the launch.
+        local touched_why
+        touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_NEW_START" \
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" 2>/dev/null || echo "touched check failed")"
+        if [[ -n "$touched_why" ]]; then
+            _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
+            echo "Skipping restore of ${recorded:-$resume}: touched since the server died ($touched_why)" >&2
+            _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "touched since the server died: $touched_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
+            return 0
+        fi
+        # Written before the launch: a run killed in the middle leaves this row
+        # as "outcome unknown", which is never retried.
+        _restore_state_row "$(jq -r '.provider_task_id // ""' <<< "$row")" launching "$attempt" ""
+    fi
     receipt="$_RS_SCRATCH/receipt-$(( ${_RS_LAUNCH_N:-0} + 1 )).json"
     _RS_LAUNCH_N=$(( ${_RS_LAUNCH_N:-0} + 1 ))
     launch_err="$_RS_SCRATCH/launch-err"
@@ -21467,12 +21595,367 @@ _restore_background() {
     return 0
 }
 
+# ── restore after the tmux server died (the machine did not reboot) ────
+# A list of what the dead server held, then ONLY the exact names a person
+# picks. cctrl cannot tell a session closed by hand after the last snapshot
+# from one that died with the server, so nothing is ever pre-selected and no
+# bulk option exists. The decisions (which snapshot, whether the server really
+# died, which rows are launchable) live in lib/snapshot_restore.py.
+
+_restore_death_help() {
+    echo "Usage: cctrl session restore --after-server-death [--server LABEL] [--death KEY]"
+    echo "       cctrl session restore --after-server-death --only-exact NAME [--only-exact NAME ...] --plan DIGEST [--accept-gap MINUTES] [--again] [--background] [--json]"
+    echo "For a tmux server that died while the machine stayed up (a reboot uses --boot). With no --only-exact it only LISTS what the dead server held; it launches nothing."
+    echo "  --server LABEL    the tmux server to look at (default: the primary server)"
+    echo "  --death KEY       an older death of the same boot (default: the newest)"
+    echo "  --only-exact NAME one session to bring back (repeat for more). A name that matches no row, or more than one row, refuses the whole run."
+    echo "  --plan DIGEST     the digest printed by a list run at most 60 minutes ago; it changes when anything the list showed changes"
+    echo "  --accept-gap MIN  needed when the snapshot is more than 15 minutes older than the new server (MIN at least the gap)"
+    echo "  --again           allow a second restore within 6 hours of an earlier one (cap 10, one session per wave); a third is refused"
+    echo "  --background      run detached (required inside a session)"
+    echo "Not allowed here: --only --yes --rerun --boot --from --stale-ok --force-host --limit --dry-run."
+    echo "cctrl refuses any session it recorded as closed, and any session touched after the server died. It cannot tell whether a session was closed by hand in the last minutes before the snapshot: a person decides, per name."
+    echo "Exit: 0 listed or restored; 1 a launch failed; 64 refused (input, reboot, server never died, stale digest); 69 evidence unavailable or the old server may still be running; 75 partial or locked; 78 needs a decision and no terminal."
+}
+
+_restore_death_refuse() { # json rc message [extra_json]
+    local json="$1" rc="$2" msg="$3" extra="${4:-}"
+    [[ -n "$extra" ]] || extra='{}'
+    if [[ "$json" == true ]]; then _restore_refusal_json "$rc" "$msg" "$extra"; fi
+    echo "cctrl: restore --after-server-death: $msg" >&2
+    return "$rc"
+}
+
+_restore_death_server_same() { # 0 while the server is still the one this run started under
+    local f="${_RS_SCRATCH:-/nonexistent}/servers-recheck.json"
+    [[ -n "${_RS_DEATH_LABEL:-}" ]] || return 0
+    _snapshot_server_identity "$f" || return 1
+    jq -e --arg l "$_RS_DEATH_LABEL" --argjson p "$_RS_DEATH_NEW_PID" --argjson s "$_RS_DEATH_NEW_START" \
+        'any(.[]; .label == $l and .pid == $p and .start_time == $s)' "$f" >/dev/null 2>&1
+}
+
+_restore_death_print() { # decision_file rows_file
+    local dec="$1" rows="$2" n=0 line
+    jq -r '"Tmux server " + .label + " (pid \(.dead.pid)) is gone and was replaced by pid \(.new.pid). Nothing is pre-selected; nothing starts until you name it.",
+           "Source: \(.source.kind) snapshot \(.source.generated_at), \(.gap_minutes) minute(s) before the new server started."' "$dec"
+    if [[ "$(jq -r '.gap_warn' "$dec")" == true ]]; then
+        echo "WARNING: the snapshot is more than 15 minutes older than the new server (captures may have been failing). Launching needs --accept-gap $(jq -r '.gap_minutes' "$dec") or more."
+    fi
+    if [[ "$(jq -r '.crash_loop.refused' "$dec")" == true ]]; then
+        echo "WARNING: two other restores started within 6 hours; a launch is refused."
+    elif [[ "$(jq -r '.crash_loop.again_required' "$dec")" == true ]]; then
+        echo "WARNING: another restore started within 6 hours; a launch needs --again (cap 10, one session per wave)."
+    fi
+    echo "If you stopped the server on purpose, stop here."
+    while IFS= read -r line; do
+        n=$(( n + 1 ))
+        printf '  %s. %s\n' "$n" "$line"
+    done < <(jq -r --arg gap "$(jq -r '.gap_minutes' "$dec")" '.rows[] |
+        (.tmux_session // .provider_task_id // "unnamed") + "  [" + (if .status == "launchable" then "launchable" elif .status == "live" then "live now" else "refused: " + .reason end) + "]"
+        + "  last active " + (.last_active // "unknown")
+        + (if .status == "launchable" then "  " + (if .anchored then "anchored" else "record not anchored" end) + "  (cctrl cannot tell whether this was closed by hand in the last " + $gap + " minutes)" else "" end)' "$rows")
+    (( n > 0 )) || echo "  (no row of this server was live in the snapshot)"
+    if [[ "$(jq '.gone_before_snapshot | length' "$dec")" -gt 0 ]]; then
+        echo "Gone before the last snapshot (closed, or already dying; not launchable here; use --only-exact by hand):"
+        jq -r '.gone_before_snapshot[] | "  " + .tmux_session' "$dec"
+    fi
+    echo "Restore chosen names with: cctrl session restore --after-server-death --only-exact NAME [--only-exact NAME ...] --plan $(jq -r '.digest' "$rows") --background"
+}
+
+_restore_death() {
+    # Front door: argument parsing, the one-run lock for a launch, scratch.
+    local json=false background=false server="" death_sel="" plan_digest="" accept_gap="" again=false a
+    local -a picks=()
+    local -a orig_args=("$@")
+    for a in "$@"; do [[ "$a" == --json ]] && json=true; done
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --after-server-death) shift ;;
+            --server) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--server needs a label"; return 64; }; server="$2"; shift 2 ;;
+            --death) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--death needs a key"; return 64; }; death_sel="$2"; shift 2 ;;
+            --only-exact) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--only-exact needs a session name"; return 64; }; picks+=("$2"); shift 2 ;;
+            --plan) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--plan needs a digest"; return 64; }; plan_digest="$2"; shift 2 ;;
+            --accept-gap) [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { _restore_death_refuse "$json" 64 "--accept-gap needs a number of minutes"; return 64; }; accept_gap="$2"; shift 2 ;;
+            --again) again=true; shift ;;
+            --background) background=true; shift ;;
+            --json) shift ;;
+            -h|--help|help) _restore_death_help; return 0 ;;
+            --only|--yes|-y|--rerun|--boot|--from|--stale-ok|--force-host|--limit|--dry-run|--quiet|-q)
+                _restore_death_refuse "$json" 64 "$1 is not allowed with --after-server-death (a person names exact sessions; there is no bulk option)"; return 64 ;;
+            *) _restore_death_refuse "$json" 64 "unknown flag: $1"; return 64 ;;
+        esac
+    done
+    local launching=false
+    (( ${#picks[@]} == 0 )) || launching=true
+    local run_id="${CCTRL_RESTORE_RUN_ID:-}"
+    [[ "$run_id" =~ ^[A-Za-z0-9._-]{4,64}$ ]] || run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    if $launching && ! $background && { [[ -n "${CCTRL_SESSION_NAME:-}" ]] || [[ -n "${TMUX:-}" ]]; }; then
+        _restore_death_refuse "$json" 64 "from inside a session a launch needs --background (a tool timeout would kill it half way, and the runner must not die with the server it restores into)"
+        return 64
+    fi
+    if $background && $launching; then
+        _restore_background "$json" "$run_id" "${orig_args[@]}"
+        return $?
+    fi
+    local label="$server"
+    if [[ -z "$label" ]] && _tmux_routing_active; then
+        label="$(_tmux_server_label "$_CCTRL_TMUX_PRIMARY" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
+    fi
+    [[ -n "$label" ]] || { _restore_death_refuse "$json" 64 "--server LABEL is needed: no primary tmux server is configured"; return 64; }
+    local host_id
+    host_id="$(_cctrl_host_id_read 2>&1)" || { _restore_host_id_refusal "${host_id:-data/host-id is missing}" "$json"; return 69; }
+    _RS_RUN_ID="$run_id"; _RS_HAVE_LOCK=false; _RS_FINISHED=false; _RS_BOOT=false; _RS_DEATH=false; _RS_LOG_ON=false
+    _RS_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local rc=0 lock_rc=0
+    if $launching; then
+        _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
+        _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 )); (( _RS_TIMEOUT > 0 )) || _RS_LOCK_MAX_AGE=31536000
+        _RS_LOCK_STOLEN=""
+        _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" || lock_rc=$?
+        if (( lock_rc == 1 )); then _restore_lock_refusal "$json"; return 75; fi
+        if (( lock_rc != 0 )); then _restore_death_refuse "$json" 1 "the restore directory cannot be created, so the run cannot be locked; nothing launched"; return 1; fi
+        _RS_HAVE_LOCK=true
+    fi
+    _restore_death_core "$json" "$label" "$host_id" "$death_sel" "$plan_digest" "$accept_gap" "$again" "$run_id" "${picks[@]+"${picks[@]}"}" || rc=$?
+    if [[ "$_RS_HAVE_LOCK" == true ]]; then _restore_lock_release; fi
+    _RS_DEATH=false
+    return "$rc"
+}
+
+_restore_death_core() {
+    local json="$1" label="$2" host_id="$3" death_sel="$4" plan_digest="$5" accept_gap="$6" again="$7" run_id="$8"
+    shift 8
+    local -a picks=("$@")
+    local launching=false
+    (( ${#picks[@]} == 0 )) || launching=true
+    local scratch dec rowsf planf now rdir snaps rc=0
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/cctrl-restore-death.XXXXXX")" || return 1
+    dec="$scratch/decision.json"; rowsf="$scratch/rows.json"; planf="$scratch/plan.json"
+    now="${CCTRL_RESTORE_NOW:-$(date +%s)}"
+    rdir="$(_restore_dir)"; snaps="${CCTRL_DATA_DIR:-$_CCTRL_P_STORE_DATA_DIR}/snapshots"
+    _restore_boot_id_resolve
+    local boot_id="$_RR_BOOT_ID"
+    _snapshot_server_identity "$scratch/servers-now.json" || rm -f "$scratch/servers-now.json"
+    _snapshot_process_source "$scratch/process.json" || true
+    python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death select --snapshots-dir "$snaps" --servers-now "$scratch/servers-now.json" \
+        --process "$scratch/process.json" --boot-id "$boot_id" --host-id "$host_id" --label "$label" --restore-dir "$rdir" \
+        --death-key "$death_sel" --now "$now" > "$dec" 2>"$scratch/py.err" || rc=$?
+    if (( rc != 0 )) || ! jq -e 'type == "object"' "$dec" >/dev/null 2>&1; then
+        echo "cctrl: restore --after-server-death: the selection helper failed: $(head -c 300 "$scratch/py.err" 2>/dev/null)" >&2
+        _scratch_rm "$scratch"; return 1
+    fi
+    if [[ "$(jq -r '.ok' "$dec")" != true ]]; then
+        local why code
+        why="$(jq -r '.reason' "$dec")"; code="$(jq -r '.exit_code' "$dec")"
+        $json && _restore_refusal_json "$code" "$why" "$(jq -c '{considered:(.considered // []), code:(.code // null)}' "$dec")"
+        echo "Refusing to restore: $why" >&2
+        if [[ "$(jq -r '.hint // false' "$dec")" == true ]]; then
+            if _tmux_routing_active && [[ "$label" == "$(_tmux_server_label "$_CCTRL_TMUX_PRIMARY")" ]]; then _tmux_primary_down_error; else echo "Start that server yourself; cctrl never starts it." >&2; fi
+        fi
+        if [[ "$(jq '(.considered // []) | length' "$dec")" -gt 0 ]]; then jq -r '.considered[] | "  considered " + .' "$dec" >&2; fi
+        _scratch_rm "$scratch"; return "$code"
+    fi
+    local key source_path source_sha state_file
+    key="$(jq -r '.key' "$dec")"; source_path="$(jq -r '.source.path' "$dec")"; source_sha="$(jq -r '.source.sha256' "$dec")"
+    state_file="$rdir/${key}.json"
+    # Current evidence, joined with the chosen snapshot exactly as a boot restore does.
+    local catalogue_file="$scratch/catalogue.json" process_file="$scratch/process.json" codex_file="$scratch/codex.json"
+    local catalogue_rc=0 codex_rc=0 plan_rc=0 real_hostname local_hostname snap_hostname
+    real_hostname="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+    local_hostname="${CCTRL_HOST_PREFIX:-$real_hostname}"
+    snap_hostname="$(jq -r '.hostname // empty' "$source_path")"
+    if [[ -n "$snap_hostname" && ( "$snap_hostname" == "$real_hostname" || "$snap_hostname" == "$local_hostname" ) ]]; then local_hostname="$snap_hostname"; else local_hostname="$real_hostname"; fi
+    if [[ -n "${CCTRL_RESTORE_CATALOGUE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CATALOGUE_FILE" "$catalogue_file" || catalogue_rc=$?; else _task_list_json > "$catalogue_file" || catalogue_rc=$?; fi
+    if jq -e 'any((.tasks // .sessions // [])[]?; (.provider == "codex") or (.agent == "codex"))' "$source_path" >/dev/null 2>&1; then
+        if [[ -n "${CCTRL_RESTORE_CODEX_EVIDENCE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CODEX_EVIDENCE_FILE" "$codex_file" || codex_rc=$?; else _session_reconcile_codex --dry-run --json > "$codex_file" 2>/dev/null || codex_rc=$?; fi
+    else
+        printf '{"schema_version":1,"kind":"codex_reconcile_result_v1","records":[],"errors":[]}\n' > "$codex_file"
+    fi
+    if (( catalogue_rc != 0 || codex_rc != 0 )); then
+        _restore_death_refuse "$json" 69 "mandatory restore evidence unavailable (catalogue or Codex ownership); nothing launched"
+        _scratch_rm "$scratch"; return 69
+    fi
+    _restore_plan_json "$source_path" "$catalogue_file" "$process_file" "$codex_file" "$host_id" "$local_hostname" > "$planf" 2>/dev/null || plan_rc=$?
+    if (( plan_rc != 0 )) || ! jq -e 'type == "object" and (.rows | type == "array")' "$planf" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 69 "the restore planner could not read the evidence; nothing launched"
+        _scratch_rm "$scratch"; return 69
+    fi
+    python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
+        --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" 2>"$scratch/py.err" || rc=$?
+    if (( rc != 0 )) || ! jq -e '.rows | type == "array"' "$rowsf" >/dev/null 2>&1; then
+        echo "cctrl: restore --after-server-death: the row helper failed: $(head -c 300 "$scratch/py.err" 2>/dev/null)" >&2
+        _scratch_rm "$scratch"; return 1
+    fi
+    if $json && ! $launching; then
+        jq -n --slurpfile d "$dec" --slurpfile r "$rowsf" '{ok:true, outcome:"listed", exit_code:0, decision:$d[0], rows:$r[0].rows, digest:$r[0].digest}'
+    elif ! $json && { ! $launching || [[ -z "$plan_digest" ]]; }; then
+        _restore_death_print "$dec" "$rowsf"
+    fi
+    # Interactive pick on a terminal: numbers select, empty input launches nothing.
+    if ! $launching && ! $json && [[ -t 0 && -t 1 ]]; then
+        local answer num name
+        printf 'Numbers to restore (space separated; empty = launch nothing): '
+        IFS= read -r answer || answer=""
+        for num in $answer; do
+            [[ "$num" =~ ^[0-9]+$ ]] || { echo "not a number: $num" >&2; _scratch_rm "$scratch"; return 64; }
+            name="$(jq -r --argjson n "$num" '.rows[$n - 1] | select(. != null) | .tmux_session // empty' "$rowsf")"
+            [[ -n "$name" ]] || { echo "no row numbered $num" >&2; _scratch_rm "$scratch"; return 64; }
+            picks+=("$name")
+        done
+        (( ${#picks[@]} > 0 )) || { _scratch_rm "$scratch"; return 0; }
+        if [[ -n "${CCTRL_SESSION_NAME:-}" || -n "${TMUX:-}" ]]; then
+            echo "From inside a session re-run with the names and --background: cctrl session restore --after-server-death $(printf -- '--only-exact %s ' "${picks[@]}")--plan $(jq -r '.digest' "$rowsf") --background" >&2
+            _scratch_rm "$scratch"; return 64
+        fi
+        launching=true; plan_digest="$(jq -r '.digest' "$rowsf")"
+        python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" || true
+        if [[ "$_RS_HAVE_LOCK" != true ]]; then
+            _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
+            _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 ))
+            _RS_LOCK_STOLEN=""; lock_rc=0
+            _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" || lock_rc=$?
+            if (( lock_rc == 1 )); then _restore_lock_refusal "$json"; _scratch_rm "$scratch"; return 75; fi
+            (( lock_rc == 0 )) && _RS_HAVE_LOCK=true
+        fi
+    fi
+    $launching || { _scratch_rm "$scratch"; return 0; }
+
+    # ---- launch: every check refuses the WHOLE run before anything starts ----
+    local gap need_gap
+    gap="$(jq -r '.gap_minutes' "$dec")"
+    if [[ "$(jq -r '.gap_warn' "$dec")" == true ]] && { [[ -z "$accept_gap" ]] || (( accept_gap < gap )); }; then
+        _restore_death_refuse "$json" 64 "the snapshot is $gap minutes older than the new server; add --accept-gap $gap (or more) to accept that" "$(jq -n --argjson g "$gap" '{gap_minutes:$g}')"
+        _scratch_rm "$scratch"; return 64
+    fi
+    if [[ "$(jq -r '.crash_loop.refused' "$dec")" == true ]]; then
+        _restore_death_refuse "$json" 64 "two other restores started within 6 hours (a crash loop); refused with no override"
+        _scratch_rm "$scratch"; return 64
+    fi
+    if [[ "$(jq -r '.crash_loop.again_required' "$dec")" == true && "$again" != true ]]; then
+        _restore_death_refuse "$json" 64 "another restore started within 6 hours; add --again to allow this one (cap 10, one session per wave)"
+        _scratch_rm "$scratch"; return 64
+    fi
+    if [[ -z "$plan_digest" ]]; then
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            { echo "cctrl: needs-user-decision: restore-confirmation"
+              echo "restore after a server death needs the --plan DIGEST of a list run (or a terminal to confirm); nothing was launched."
+              echo "Run the list, show it to the user, and re-run with their exact names and --plan."; } >&2
+            $json && _restore_refusal_json 78 "confirmation needed"
+            _scratch_rm "$scratch"; return 78
+        fi
+        printf 'Restore %s from the dead tmux server? [y/N] ' "${picks[*]}"
+        local answer; IFS= read -r answer || answer=""
+        answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
+        [[ "$answer" == y || "$answer" == yes ]] || { _scratch_rm "$scratch"; return 0; }
+    elif [[ "$(jq -r '.digest_ok' "$rowsf")" != true ]]; then
+        _restore_death_refuse "$json" 64 "$(jq -r '.digest_reason // "the --plan digest does not match"' "$rowsf")"
+        _scratch_rm "$scratch"; return 64
+    fi
+    # Resolve every name against ALL listed rows; one bad name refuses everything.
+    local pn sess hits hit_n picked_ids="" picked_json bad=""
+    local -a listed=() chosen=()
+    while IFS= read -r sess; do listed+=("$sess"); done < <(jq -r '.rows[] | .tmux_session // empty' "$rowsf")
+    for pn in "${picks[@]}"; do
+        hits=(); hit_n=0
+        for sess in ${listed[@]+"${listed[@]}"}; do
+            if _restore_exact_match "$pn" "$sess"; then hits+=("$sess"); hit_n=$(( hit_n + 1 )); fi
+        done
+        if (( hit_n == 0 )); then bad="$pn matches no listed row"; break; fi
+        if (( hit_n > 1 )); then bad="$pn matches more than one row (${hits[*]}); name one exactly"; break; fi
+        if [[ "$(jq -r --arg s "${hits[0]}" '[.rows[] | select(.tmux_session == $s)][0].status' "$rowsf")" != launchable ]]; then
+            bad="${hits[0]} cannot be restored here: $(jq -r --arg s "${hits[0]}" '[.rows[] | select(.tmux_session == $s)][0] | if .status == "live" then "already running now" else .reason end' "$rowsf")"
+            break
+        fi
+        chosen+=("${hits[0]}")
+    done
+    if [[ -n "$bad" ]]; then
+        _restore_death_refuse "$json" 64 "$bad; nothing launched"
+        _scratch_rm "$scratch"; return 64
+    fi
+    picked_json="$(printf '%s\n' "${chosen[@]}" | jq -R . | jq -s 'unique')"
+    # The state file pins the source: a source that changed since the first launch refuses.
+    if [[ -s "$state_file" ]]; then
+        local pinned
+        pinned="$(jq -r '.source.sha256 // empty' "$state_file" 2>/dev/null)"
+        if [[ -n "$pinned" && "$pinned" != "$source_sha" ]]; then
+            _restore_death_refuse "$json" 64 "the snapshot this death was pinned to has changed (sha256 mismatch); nothing launched"
+            _scratch_rm "$scratch"; return 64
+        fi
+    fi
+    _restore_dir_init 2>/dev/null && _RS_LOG_ON=true
+    _RS_STATE="$state_file"
+    _restore_state_apply "$state_file" '.key = $key | .source = $source | .dead = $dead | .started_at = (.started_at // $at) | .launched_at_epoch = (.launched_at_epoch // ($now|tonumber)) | del(.final)' \
+        --arg key "$key" --argjson source "$(jq -c '.source' "$dec")" --argjson dead "$(jq -c '{label:.label} + .dead' "$dec")" \
+        --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg now "$now" || {
+        _restore_death_refuse "$json" 1 "cannot write the restore state; nothing launched"; _scratch_rm "$scratch"; return 1; }
+    ls -1t "$rdir"/death-*.json 2>/dev/null | tail -n +11 | while IFS= read -r old; do rm -f "$old"; done
+
+    # ---- the engine, with the boot restore's gates and stricter limits ----
+    _RS_BOOT=false; _RS_DEATH=true; _RS_BOOT_ID="$boot_id"; _RS_QUIET=false; _RS_NOTES=(); _RS_EXTRA_ATTENTION=0
+    _RS_RESTORED=0; _RS_FAILED=0; _RS_DEFERRED=0; _RS_FM_PROBLEM=false; _RS_STOP=""; _RS_STOP_RC=0; _RS_STOP_OUTCOME=""
+    _RS_WAITED=0; _RS_START="$(date +%s)"; _RS_GATE_LAST=""; _RS_GATE_N=0; _RS_LAUNCH_N=0; _RS_QUEUE=(); _RS_QH=0; _RS_PINNED=false
+    _RS_GATE_HOLD_MAX="${CCTRL_RESTORE_DEATH_HOLD_MAX:-600}"; [[ "$_RS_GATE_HOLD_MAX" =~ ^[0-9]+$ ]] || _RS_GATE_HOLD_MAX=600
+    _RS_MAX_ATTEMPTS=1
+    _RS_FM_TIMEOUT="${CCTRL_RESTORE_FM_BOOT_TIMEOUT:-180}"; [[ "$_RS_FM_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_FM_TIMEOUT=180
+    _RS_WAVE_SIZE="${CCTRL_RESTORE_WAVE_SIZE:-2}"; [[ "$_RS_WAVE_SIZE" =~ ^[0-9]+$ ]] || _RS_WAVE_SIZE=2
+    local cap="${CCTRL_RESTORE_MAX_ACTIVE:-20}" at_death
+    [[ "$cap" =~ ^[0-9]+$ ]] && cap=$((10#$cap)) || cap=20
+    (( cap <= 20 )) || cap=20
+    at_death="$(jq -r '.live_at_death' "$dec")"
+    if [[ "$at_death" =~ ^[0-9]+$ ]] && (( at_death < cap )); then cap="$at_death"; fi
+    if [[ "$again" == true && "$(jq -r '.crash_loop.again_required' "$dec")" == true ]]; then
+        (( cap <= 10 )) || cap=10
+        _RS_WAVE_SIZE=1
+    fi
+    _RS_MAX_ACTIVE="$cap"
+    _RS_HOST_ID="$host_id"; _RS_LOCAL_HOSTNAME="$local_hostname"
+    _RS_SCRATCH="$scratch"; _RS_CATALOGUE="$catalogue_file"; _RS_PROCESS="$process_file"; _RS_CODEX="$codex_file"
+    _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$(jq -r '.new.pid' "$dec")"; _RS_DEATH_NEW_START="$(jq -r '.new.start_time' "$dec")"
+    : > "$scratch/attempts.jsonl"
+    jq -c '{path:.source.path, generated_at:.source.generated_at, content_digest:null, live_count:.live_at_death, selection:"after-server-death", why:("newest complete snapshot of the dead server: " + .key)}' "$dec" > "$scratch/source.json"
+    jq --argjson ids "$picked_json" '
+        .rows |= map(if (.disposition == "restore" and ((.tmux_session // "") as $t | ($ids | index($t)) == null))
+                     then (del(.attention)) + {disposition:"insufficient-evidence", reason:"not picked", action_capabilities:{restore:{supported:false,reason:"not picked"}}}
+                     elif ((.tmux_session // "") as $t | ($ids | index($t)) == null) then del(.attention)
+                     else . end)' "$planf" > "$scratch/plan2.json" && mv "$scratch/plan2.json" "$planf"
+    jq -c '[.rows[] | (.provider_task_id, ((.shadowed_task_ids // [])[])) | select(. != null)] | unique' "$planf" > "$scratch/known-ids.json" || echo '[]' > "$scratch/known-ids.json"
+    _restore_log run-start boot false source "$source_path" selection after-server-death why "$key" boot_id "$boot_id"
+    # Order: the fleet manager of the picks first and alone, then orchestrators, then workers.
+    local row item fm_row="" rrole
+    local -a orch_q=() work_q=()
+    while IFS= read -r row; do
+        _restore_row_role "$row"; rrole="$_RR_ROLE/$_RR_KIND"
+        if [[ "$rrole" == orchestrator/fleet && -z "$fm_row" ]]; then fm_row="$row"
+        elif [[ "$_RR_ROLE" == orchestrator ]]; then orch_q+=("0 $row")
+        else work_q+=("0 $row"); fi
+    done < <(jq -c '.rows[] | select(.disposition == "restore" and .action_capabilities.restore.supported == true and .action_capabilities.restore.reason == "tmux-resume")' "$planf")
+    for item in ${orch_q[@]+"${orch_q[@]}"} ${work_q[@]+"${work_q[@]}"}; do _RS_QUEUE+=("$item"); done
+    if [[ -n "$fm_row" ]]; then _RS_FM_ATTEMPTS=0; _restore_fm_phase "$fm_row"; fi
+    _restore_run_queue
+    local final_rc=0 final_outcome=complete final_note=""
+    if (( _RS_STOP_RC != 0 )); then final_rc="$_RS_STOP_RC"; final_outcome="${_RS_STOP_OUTCOME:-failed}"; final_note="$_RS_STOP"
+    elif (( _RS_FAILED > 0 )); then final_rc=1; final_outcome=failed
+    elif (( _RS_EXTRA_ATTENTION > 0 || _RS_DEFERRED > 0 )) || [[ "$_RS_FM_PROBLEM" == true ]]; then final_rc=75; final_outcome=partial
+    fi
+    $json || echo "Restore summary: restored=$_RS_RESTORED failed=$_RS_FAILED skipped-for-attention=$_RS_EXTRA_ATTENTION deferred=$_RS_DEFERRED"
+    $json || _restore_print_deferred "$planf" "$scratch/attempts.jsonl"
+    local fin_rc=0
+    _restore_finish "$scratch" "$json" false "$final_outcome" "$final_rc" "$final_note" || fin_rc=$?
+    _restore_state_apply "$state_file" '.final = {outcome:$outcome, exit_code:($rc|tonumber), run_id:$run, at:$at}' \
+        --arg outcome "$final_outcome" --arg rc "$final_rc" --arg run "$run_id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+    return "$fin_rc"
+}
+
 _session_restore() {
     # Front door: status, the detached re-run, and the one-run-at-a-time lock
     # around the real work in _session_restore_core. A dry run and --help
     # never take the lock.
     local a boot=false background=false dry=false json=false helpf=false skip=false yes=false
     if [[ "${1:-}" == status ]]; then shift; _restore_status "$@"; return $?; fi
+    for a in "$@"; do
+        [[ "$a" == --after-server-death ]] && { _restore_death "$@"; return $?; }
+    done
     for a in "$@"; do
         if $skip; then skip=false; continue; fi
         case "$a" in

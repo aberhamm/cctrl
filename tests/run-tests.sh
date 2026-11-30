@@ -20030,6 +20030,71 @@ _restore_run() {
 
 _restore_spawn_count() { wc -l < "$1/launch.log" | tr -d ' '; }
 
+# ── restore after a tmux server death (the machine did not reboot) ────
+_death_fixture() {
+    # dir: a restore fixture whose latest.json is a same-boot snapshot taken by
+    # tmux server "main" (pid 1000), now replaced by a new server (pid 2000).
+    # Four tasks were live in "main"; the catalogue says none is live now.
+    local dir="$1" now gen new_start old_start
+    _restore_fixture "$dir"
+    now="$(date +%s)"
+    gen="$(date -u -r $(( now - 300 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( now - 300 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    new_start=$(( now - 120 )); old_start=$(( now - 86400 ))
+    printf '%s\n' "$new_start" > "$dir/new-start"
+    jq --arg gen "$gen" --argjson os "$old_start" '
+      .generated_at = $gen | .boot_id = "boot-aaaa"
+      | .servers = [{label:"main", socket:"/x/main", pid:1000, start_time:$os, process_started:"Mon Nov 30 08:00:00 2026", instance_id:null, sessions:4}]
+      | .server_identity = "ok"
+      | .tasks |= map(if .provider_task_id != null then .live = true | .tmux_server = "main" else . end)' \
+        "$dir/snapshots/latest.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/snapshots/latest.json"
+    jq -n --argjson ns "$new_start" '[{label:"main", socket:"/x/main", pid:2000, start_time:$ns, instance_id:null, sessions:0}]' > "$dir/servers-now.json"
+    mkdir -p "$dir/data" && mv "$dir/snapshots" "$dir/data/snapshots"
+}
+
+_death_run() {
+    # args: dir [flags]. No --from: the mode picks its own snapshot.
+    local dir="$1"
+    shift
+    PATH="${SR_PATH:-$dir/bin:$PATH}" CCTRL_HOST_ID_FILE="$dir/host-id" \
+        CCTRL_SESSION_METADATA_DIR="$dir/session-metadata" \
+        CCTRL_RESTORE_CATALOGUE_FILE="${SR_CATALOGUE-$dir/catalogue.json}" \
+        CCTRL_RESTORE_PROCESS_FILE="$dir/process.json" \
+        CCTRL_FAKE_SERVER_IDENTITY_FILE="${SR_SERVERS:-$dir/servers-now.json}" CCTRL_FAKE_BOOT_UUID="${SR_BOOT:-boot-aaaa}" \
+        CCTRL_CLAUDE_SESSIONS_DIR="$dir/claude-sessions" CCTRL_CLAUDE_PROJECTS_DIR="$dir/claude-projects" \
+        CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" \
+        CCTRL_RESTORE_LAUNCH_LOG="$dir/launch.log" \
+        CCTRL_FAKE_MEM_FREE_PCT="${CCTRL_FAKE_MEM_FREE_PCT-80}" CCTRL_FAKE_SWAP_MB="${CCTRL_FAKE_SWAP_MB:-0}" \
+        CCTRL_FAKE_LOAD1="${CCTRL_FAKE_LOAD1-1}" CCTRL_FAKE_COMPRESSED_PCT="${CCTRL_FAKE_COMPRESSED_PCT-1}" CCTRL_FAKE_SWAPINS="${CCTRL_FAKE_SWAPINS-0}" \
+        CCTRL_RESTORE_GATE_SAMPLE="${CCTRL_RESTORE_GATE_SAMPLE:-0}" CCTRL_DATA_DIR="$dir/data" \
+        CCTRL_RESTORE_WAVE_PAUSE="${CCTRL_RESTORE_WAVE_PAUSE:-0}" CCTRL_RESTORE_NOW="${SR_NOW:-}" \
+        ${SR_WRAP:+$SR_WRAP} "$ROOT/cctrl" session restore --after-server-death --server "${SR_LABEL:-main}" "$@"
+}
+
+test_death_list_launches_nothing_and_prints_a_digest() {
+    local dir="$TMPDIR/death-list" out rc=0
+    _death_fixture "$dir"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
+    (( rc == 0 )) || fail "list must exit 0, got $rc: $out"
+    assert_contains "$out" "TMUX--cctrl"
+    assert_contains "$out" "--plan "
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a list must launch nothing"
+}
+
+_death_digest() { # dir: the digest a list prints
+    _death_run "$1" --json </dev/null 2>/dev/null | jq -r '.digest'
+}
+
+test_death_launch_one_named_row_with_the_digest() {
+    local dir="$TMPDIR/death-one" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    [[ -n "$dg" && "$dg" != null ]] || fail "no digest from the list"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    (( rc == 0 )) || fail "launch must exit 0, got $rc: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "exactly one launch expected: $(cat "$dir/launch.log")"
+    grep -q "conv-bbb-222" "$dir/launch.log" || fail "wrong row launched: $(cat "$dir/launch.log")"
+}
+
 test_restore_host_prefix_does_not_break_host_check() {
     # A host with CCTRL_HOST_PREFIX set has `hostname -s` != prefix. The check
     # compares the durable host id, so a same-host snapshot restores.
