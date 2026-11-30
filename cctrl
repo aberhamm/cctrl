@@ -21453,6 +21453,24 @@ _restore_fm_phase() { # row_json: bring the fleet manager up first, retry once, 
         jq -n --arg name "$name" '{tmux_session:$name, result:"deferred", health_status:null, waited_s:0}' > "$_RS_SCRATCH/fm.json"
         return 0
     fi
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        # The live ceiling applies to the fleet manager too: it is part of the run.
+        local fm_stop=""
+        if ! _restore_live_room; then
+            fm_stop="the live session count could not be read (stopped, fail closed)"; _RS_STOP_RC=1
+        elif (( _RS_ROOM <= 0 )); then
+            fm_stop="live ceiling $_RS_MAX_ACTIVE reached ($_RS_LIVE_NOW live): stopped, the rest are not started"; _RS_STOP_RC=75; _RS_STOP_OUTCOME="partial"
+        fi
+        if [[ -n "$fm_stop" ]]; then
+            _RS_STOP="$fm_stop"
+            _restore_log stop reason "$_RS_STOP"
+            echo "restore: $_RS_STOP" >&2
+            _restore_defer_row "$row" "$_RS_STOP"
+            _RS_FM_PROBLEM=true
+            jq -n --arg name "$name" '{tmux_session:$name, result:"deferred", health_status:null, waited_s:0}' > "$_RS_SCRATCH/fm.json" || true
+            return 0
+        fi
+    fi
     local a0="${_RS_FM_ATTEMPTS:-0}" failed0="$_RS_FAILED"
     if ! _restore_settle_row "$row" fm $(( a0 + 1 )); then
         local poll="${CCTRL_RESTORE_GATE_POLL:-30}"

@@ -20632,6 +20632,20 @@ test_death_a_row_used_between_two_waves_is_not_launched() {
     assert_contains "$out" "touched since the server died"
 }
 
+test_death_the_fleet_manager_obeys_the_cap_too() {
+    # The cap holds for the fleet manager that goes first: at the ceiling it is not launched either.
+    local dir="$(_death_tmp fmcap)" out rc=0 dg
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222") | .launch_flags) += {role:"orchestrator",orch_kind:"fleet"}'
+    _death_live_elsewhere "$dir" 4
+    dg="$(_death_digest "$dir")"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --only-exact TMUX--cctrl --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect fm-cap 75 "$out" "$rc"
+    assert_contains "$out" "live ceiling"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "the fleet manager launched over the cap: $(cat "$dir/launch.log")"
+    assert_contains "$out" "Deferred (2)"
+}
+
 test_death_the_fleet_manager_launches_first() {
     local dir="$(_death_tmp fmfirst)" out rc=0 dg
     _death_fixture "$dir"
