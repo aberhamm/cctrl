@@ -9613,6 +9613,81 @@ test_lock_pid_reuse_is_stale() {
     echo "ok: pid reuse (process newer than the lock) is stale; a live holder is not"
 }
 
+# An unreadable lock (released, stolen or chmod-ed since the stat) is "gone": not
+# stale, silent. The old bash read printed the failed redirect and then judged
+# the empty pid "corrupt" (stale), so a guard could be taken from a live holder.
+test_lock_judge_unreadable_is_gone_and_silent() {
+    _a1_sandbox judgegone
+    local target="$A1_SB/data/box.jsonl" lock live out errf="$A1_SB/err" rc py
+    lock="$target.lock"
+    live="$(_a1_sleeper)"
+    # 1. The lock vanishes between the stat and the read (stat shim removes it).
+    printf '%10d\n' "$live" > "$lock"
+    out="$(_a1_eval '
+        eval "$(declare -f _cctrl_lock_stat | sed "1s/_cctrl_lock_stat/_orig_lock_stat/")"
+        _cctrl_lock_stat() { _orig_lock_stat "$@" && rm -f "$1"; }
+        rc=0; _cctrl_lock_judge "'"$lock"'" || rc=$?; echo "rc=$rc why=$_LK_WHY"' 2>"$errf")" || true
+    [[ "$out" == "rc=1 why=gone" ]] || { kill "$live" 2>/dev/null; fail "vanished lock: expected rc=1 why=gone, got: $out"; }
+    [[ ! -s "$errf" ]] || { kill "$live" 2>/dev/null; fail "vanished lock: judge printed to stderr: $(cat "$errf")"; }
+    # 2. Release of a lock that is gone: rc 1, silent.
+    rc=0
+    _a1_eval "_cctrl_lock_release_path '$lock'" 2>"$errf" || rc=$?
+    [[ "$rc" == 1 ]] || fail "release of a missing lock: rc $rc, expected 1"
+    [[ ! -s "$errf" ]] || fail "release of a missing lock printed: $(cat "$errf")"
+    # 3. A live holder's unreadable steal guard is never taken.
+    printf '%10d\n' "$live" > "$lock.steal"
+    chmod 000 "$lock.steal"
+    rc=0
+    _a1_eval "_cctrl_lock_simple_acquire '$lock.steal'" >/dev/null 2>"$errf" || rc=$?
+    [[ -e "$lock.steal" ]] || { kill "$live" 2>/dev/null; fail "guard of a live holder was removed"; }
+    chmod 600 "$lock.steal"
+    [[ "$rc" == 1 ]] || { kill "$live" 2>/dev/null; fail "guard of a live holder was taken (rc $rc)"; }
+    [[ ! -s "$errf" ]] || { kill "$live" 2>/dev/null; fail "unreadable guard printed: $(cat "$errf")"; }
+    rm -f "$lock.steal" "$lock".*.tmp
+    # 4. Empty, junk and dead content stay stale; live stays live; bash == python.
+    local name want_bash want_py
+    for name in empty junk dead firstline live; do
+        case "$name" in
+            empty) : > "$lock"; want_bash="rc=0 why=corrupt"; want_py="True corrupt" ;;
+            junk) echo "not-a-pid" > "$lock"; want_bash="rc=0 why=corrupt"; want_py="True corrupt" ;;
+            dead) printf '%10d\n' 999983 > "$lock"; want_bash="rc=0 why=dead"; want_py="True dead" ;;
+            firstline) printf '%10d\njunk\n' 999983 > "$lock"; want_bash="rc=0 why=dead"; want_py="" ;;
+            live) printf '%10d\n' "$live" > "$lock"; want_bash="rc=1 why="; want_py="False live" ;;
+        esac
+        out="$(_a1_eval "rc=0; _cctrl_lock_judge '$lock' || rc=\$?; echo \"rc=\$rc why=\$_LK_WHY\"")" || true
+        [[ "$out" == "$want_bash" ]] || { kill "$live" 2>/dev/null; fail "$name: bash judge said '$out', expected '$want_bash'"; }
+        if [[ -n "$want_py" ]]; then
+            py="$(_a1_py "import locks; s = locks.judge_stale('$lock'); print(s[0], s[1])")"
+            [[ "$py" == "$want_py" ]] || { kill "$live" 2>/dev/null; fail "$name: python judge said '$py', expected '$want_py'"; }
+        fi
+    done
+    rm -f "$lock"
+    py="$(_a1_py "import locks; s = locks.judge_stale('$lock'); print(s[0], s[1])")"
+    [[ "$py" == "False gone" ]] || { kill "$live" 2>/dev/null; fail "python judge of a missing lock: $py"; }
+    # 5. End to end: a recv whose lock vanishes after the stat returns the mail,
+    #    rc 0, nothing on stderr (the lock path is held by a live pid at first).
+    _a1_register_peers
+    "${A1_ENV[@]}" "$A1_CCTRL" peer send comet --from orchestrator --json -- "judge race" >/dev/null || fail "send failed"
+    mkdir -p "$A1_SB/shim"
+    cat > "$A1_SB/shim/stat" <<SHIM
+#!/bin/bash
+/usr/bin/stat "\$@"; rc=\$?
+last="\${!#}"
+if [[ "\$last" == */messages.jsonl.lock && ! -e "$A1_SB/shim/fired" ]]; then : > "$A1_SB/shim/fired"; rm -f "\$last"; fi
+exit \$rc
+SHIM
+    chmod +x "$A1_SB/shim/stat"
+    printf '%10d\n' "$live" > "$A1_DATA/messages.jsonl.lock"
+    rc=0
+    out="$("${A1_ENV[@]}" PATH="$A1_SB/shim:$PATH" "$A1_CCTRL" peer recv --all --as comet --json 2>"$errf")" || rc=$?
+    kill "$live" 2>/dev/null || true
+    [[ -e "$A1_SB/shim/fired" ]] || fail "the stat shim never ran (race not injected)"
+    [[ "$rc" == 0 ]] || fail "recv under the lock race: rc $rc: $(cat "$errf")"
+    [[ ! -s "$errf" ]] || fail "recv under the lock race printed to stderr: $(cat "$errf")"
+    jq -e '(.messages // .) | length == 1' <<<"$out" >/dev/null || fail "recv under the lock race lost the mail: $out"
+    echo "ok: an unreadable lock is gone (not stale, silent) in bash as in python; empty, junk and dead content stay stale; recv under the race is silent"
+}
+
 test_lock_three_party_steal() {
     _a1_sandbox threeparty
     local target="$A1_SB/data/box.jsonl" lock hook live impl

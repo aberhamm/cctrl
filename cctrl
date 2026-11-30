@@ -9417,7 +9417,11 @@ _cctrl_lock_judge() {
     fi
     [[ -f "$lock" ]] || { _LK_WHY="gone"; return 1; }
     _cctrl_lock_stat "$lock" || { _LK_WHY="gone"; return 1; }
-    IFS= read -r pid < "$lock" 2>/dev/null || true
+    # An unreadable lock (released or stolen since the stat) is gone, not corrupt:
+    # lib/locks.py judges it the same way. The group silences the failed
+    # redirect, which bash would otherwise print before `2>/dev/null` applies.
+    if ! { pid="$(<"$lock")"; } 2>/dev/null; then _LK_WHY="gone"; _LK_PID=""; return 1; fi
+    pid="${pid%%$'\n'*}"
     pid="${pid//[[:space:]]/}"
     _LK_PID="$pid"
     if [[ ! "$pid" =~ ^[0-9]+$ ]]; then _LK_WHY="corrupt"; return 0; fi
@@ -9464,7 +9468,7 @@ _cctrl_lock_simple_acquire() { # LOCKPATH
 
 _cctrl_lock_release_path() { # LOCKPATH: unlink only if it still holds our pid
     local lock="$1" p=""
-    IFS= read -r p < "$lock" 2>/dev/null || true
+    { IFS= read -r p < "$lock"; } 2>/dev/null || true
     p="${p//[[:space:]]/}"
     [[ "$p" == "$$" ]] || return 1
     rm -f "$lock"
