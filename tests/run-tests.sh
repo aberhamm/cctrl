@@ -19932,6 +19932,9 @@ case "${1:-}" in
         done
         target="${target#=}"; target="${target%:}"
         for s in ${TMUX_FAKE_SESSIONS:-}; do [[ "$s" == "$target" ]] && exit 0; done
+        if [[ "${TMUX_FAKE_HAS_SESSION_ERROR:-}" == hang ]]; then exec sleep 30; fi
+        if [[ -n "${TMUX_FAKE_HAS_SESSION_ERROR:-}" ]]; then echo "${TMUX_FAKE_HAS_SESSION_ERROR}" >&2; exit 1; fi
+        echo "can't find session: $target" >&2
         exit 1 ;;
     *) exit 0 ;;
 esac
@@ -20692,6 +20695,65 @@ test_death_a_failing_jq_launches_nothing() {
         [[ "$rc" != 0 ]] || fail "a jq that fails on '$pat' must not end in success: $out"
         [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a jq that fails on '$pat' still launched: $(cat "$dir/launch.log")"
     done
+}
+
+_death_jq_counting() { # dir fail_at: a jq that counts its calls (one line per call in "calls", args in "args") and dies on call number FAIL_AT (0 = never)
+    local dir="$1" at="$2" real
+    real="$(command -v jq)"
+    : > "$dir/calls"; : > "$dir/args"
+    cat > "$dir/bin/jq" <<SH
+#!/bin/bash
+# the counter is taken under a lock: the two jq of a pipeline start at the same moment
+until mkdir "$dir/lock" 2>/dev/null; do :; done
+if [[ -s "$dir/launch.log" ]]; then echo post >> "$dir/calls"; else echo pre >> "$dir/calls"; fi
+n=\$(wc -l < "$dir/calls" | tr -d ' ')
+printf '%s: %s\\n' "\$n" "\$(printf '%s ' "\$@" | head -c 300 | tr '\\n' ' ')" >> "$dir/args"
+rmdir "$dir/lock"
+if [[ "$at" != 0 && "\$n" == "$at" ]]; then exit 137; fi
+exec "$real" "\$@"
+SH
+    chmod +x "$dir/bin/jq"
+}
+
+test_death_a_jq_that_dies_at_any_point_before_the_launch_launches_nothing() {
+    # A jq killed under memory pressure can hit ANY read of the launch path. Whichever
+    # call dies, the named row is not launched (a refusal, a stop or a failure instead).
+    local dir dg n total out rc launched=""
+    dir="$(_death_tmp "jqn-base")"
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    _death_jq_counting "$dir" 0
+    _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null >/dev/null 2>&1 || fail "the untouched run must launch"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the baseline run must launch exactly one row: $(cat "$dir/launch.log")"
+    total="$(grep -c '^pre' "$dir/calls")"
+    (( total > 20 )) || fail "too few jq calls counted before the launch: $total"
+    for (( n = 1; n <= total; n++ )); do
+        dir="$(_death_tmp "jqn-$n")"
+        _death_fixture "$dir"
+        dg="$(_death_digest "$dir")"
+        _death_jq_counting "$dir" "$n"
+        rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        if [[ "$(_restore_spawn_count "$dir")" != 0 ]]; then launched+=" $n"; [[ -z "${DEATH_JQ_DIAG:-}" ]] || grep "^$n: " "$dir/args" >> "$DEATH_JQ_DIAG"; fi
+    done
+    [[ -z "$launched" ]] || fail "a jq that died at call(s)$launched still launched the row"
+}
+
+test_death_a_name_check_that_cannot_answer_does_not_mean_the_name_is_free() {
+    # A has-session that times out or fails in an unknown way is "unknown", and unknown holds the name.
+    local how dir dg out rc
+    for how in hang "protocol version mismatch"; do
+        dir="$(_death_tmp "namechk")"
+        _death_fixture "$dir"
+        dg="$(_death_digest "$dir")"
+        rc=0; out="$(TMUX_FAKE_HAS_SESSION_ERROR="$how" CCTRL_TMUX_TIMEOUT_SECONDS=1 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a name check that said '$how' still launched: $out"
+        [[ "$out" == *"could not tell whether the recorded tmux name is held"* ]] || fail "the reason for '$how' is missing: $out"
+    done
+    dir="$(_death_tmp "namechk-free")"
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null >/dev/null 2>&1 || fail "a name tmux says does not exist must still launch"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the free name was not launched"
 }
 
 test_death_an_unreadable_state_file_is_never_read_as_nothing() {

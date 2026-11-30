@@ -20726,7 +20726,7 @@ _restore_log() { # event [key value]...  one JSONL line; best effort, never fail
     ( umask 077
       jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "${_RS_RUN_ID:-}" --arg ev "$ev" \
           '{ts:$ts, run_id:$run, event:$ev} + ($ARGS.positional as $p | [range(0; $p | length; 2) as $i | {($p[$i]): $p[$i + 1]}] | add // {})' \
-          --args "$@" >> "$file" ) 2>/dev/null || true
+          --args "$@" >> "$file" ) 2>/dev/null || _RS_LOG_FAILED=true
     chmod 600 "$file" 2>/dev/null || true
     return 0
 }
@@ -20919,7 +20919,7 @@ _restore_gate_probe() {
             --arg verdict "$( (( hold == 0 )) && echo hold || echo pass )" --arg reason "$_RS_GATE_REASON" \
             '{at:$at, load1:($load|tonumber? // null), compressed_pct:($comp|tonumber? // null), swapins_per_s:($rate|tonumber? // null),
               mem_free_pct:($mem|tonumber? // null), verdict:$verdict, reason:(if $reason == "" then null else $reason end)}' \
-            >> "$_RS_SCRATCH/gates.jsonl" 2>/dev/null || true
+            >> "$_RS_SCRATCH/gates.jsonl" 2>/dev/null || { [[ "${_RS_DEATH:-false}" != true ]] || _restore_death_fail "a gate sample could not be recorded; nothing more is started"; }
     fi
     return "$hold"
 }
@@ -20935,6 +20935,7 @@ _restore_wait_gate() {
     while true; do
         if _restore_expired; then return 1; fi
         if [[ "${_RS_DEATH:-false}" == true ]]; then
+            [[ -z "${_RS_STOP:-}" ]] || return 1
             if ! _restore_death_server_same; then
                 _RS_STOP="server-died-again: the tmux server changed during this restore"
                 _RS_STOP_RC=1; _RS_STOP_OUTCOME="server-died-again"
@@ -20951,7 +20952,12 @@ _restore_wait_gate() {
             [[ "${_RS_QUIET:-false}" == true ]] || echo "restore: holding: $_RS_GATE_REASON" >&2
             _restore_wait "$poll"
         else
+            _RS_LOG_FAILED=false
             _restore_log gate-pass
+            if [[ "${_RS_DEATH:-false}" == true ]]; then
+                [[ "$_RS_LOG_FAILED" != true ]] || _restore_death_fail "the gate result could not be logged; nothing more is started"
+                [[ -z "${_RS_STOP:-}" ]] || return 1
+            fi
             return 0
         fi
     done
@@ -20984,14 +20990,16 @@ _restore_live_room() {
 # ── boot restore: one row ──────────────────────────────────────────────
 
 _restore_row_role() { # row_json: sets _RR_ROLE and _RR_KIND (current record, then launch flags, then name inference)
-    local row="$1" rec_file="" rec_role="" rec_kind="" rec_id flag_role="" flag_kind=""
-    flag_role="$(jq -r '.launch_flags.role // empty' <<< "$row")"
-    flag_kind="$(jq -r '.launch_flags.orch_kind // empty' <<< "$row")"
-    rec_id="$(jq -r '.provider_task_id // .resume_identity // empty' <<< "$row")"
-    [[ -n "$rec_id" ]] && rec_file="$(_task_record_file "$(jq -r '.provider // empty' <<< "$row")" "$_RS_HOST_ID" "$rec_id" 2>/dev/null || true)"
+    local row="$1" rec_file="" rec_role="" rec_kind="" rec_id flag_role="" flag_kind="" rec_prov="" tname=""
+    _RR_ROLE_OK=true   # false when a read failed: a caller that must not guess (after a death) refuses the row
+    flag_role="$(jq -r '.launch_flags.role // empty' <<< "$row")" || _RR_ROLE_OK=false
+    flag_kind="$(jq -r '.launch_flags.orch_kind // empty' <<< "$row")" || _RR_ROLE_OK=false
+    rec_id="$(jq -r '.provider_task_id // .resume_identity // empty' <<< "$row")" || _RR_ROLE_OK=false
+    rec_prov="$(jq -r '.provider // empty' <<< "$row")" || _RR_ROLE_OK=false
+    [[ -n "$rec_id" ]] && rec_file="$(_task_record_file "$rec_prov" "$_RS_HOST_ID" "$rec_id" 2>/dev/null || true)"
     if [[ -n "$rec_file" && -f "$rec_file" ]]; then
-        rec_role="$(jq -r '.role // empty' "$rec_file" 2>/dev/null || true)"
-        rec_kind="$(jq -r '.orch_kind // empty' "$rec_file" 2>/dev/null || true)"
+        rec_role="$(jq -r '.role // empty' "$rec_file" 2>/dev/null)" || { rec_role=""; _RR_ROLE_OK=false; }
+        rec_kind="$(jq -r '.orch_kind // empty' "$rec_file" 2>/dev/null)" || { rec_kind=""; _RR_ROLE_OK=false; }
     fi
     # A record that has a role wins over the snapshot row (a snapshot older
     # than `set-role` must not erase a newer tag); replay never overwrites a
@@ -21001,7 +21009,8 @@ _restore_row_role() { # row_json: sets _RR_ROLE and _RR_KIND (current record, th
         flag_role="$rec_role"
         if [[ "$rec_role" == orchestrator && -n "$rec_kind" ]]; then flag_kind="$rec_kind"; fi
     elif [[ -z "$flag_role" ]]; then
-        flag_role="$(_role_infer_from_name "$(jq -r '.tmux_session // empty' <<< "$row")")"
+        tname="$(jq -r '.tmux_session // empty' <<< "$row")" || _RR_ROLE_OK=false
+        flag_role="$(_role_infer_from_name "$tname")"
     fi
     _RR_ROLE="$flag_role"; _RR_KIND="$flag_kind"
     return 0
@@ -21028,10 +21037,18 @@ _restore_record_attempt() {
     return 0
 }
 
-_restore_name_live() { # tmux session name: is a session of exactly this name live?
-    local name="$1"
+_restore_name_live() { # tmux session name: is a session of exactly this name live? Unknown (a timeout, any other error) counts as live.
+    local name="$1" rc=0
     [[ -n "$name" ]] || return 1
-    _tmux_run_with_timeout has-session -t "=$name" 2>/dev/null
+    _RR_NAME_UNKNOWN=false
+    _tmux_run_with_timeout has-session -t "=$name" 2>/dev/null || rc=$?
+    (( rc != 0 )) || return 0
+    # Only tmux's own "no such session / no server" answer means free.
+    if (( rc == 1 )) && [[ "${TMUX_RUN_ERROR:-}" == *"can't find session"* || "${TMUX_RUN_ERROR:-}" == *"no server running"* || "${TMUX_RUN_ERROR:-}" == *"No such file or directory"* ]]; then
+        return 1
+    fi
+    _RR_NAME_UNKNOWN=true
+    return 0
 }
 
 _restore_health_mark() {
@@ -21080,7 +21097,12 @@ _restore_recheck_row() {
     _RR_CHECK=ok; _RR_CHECK_REASON=""; _RR_CHECK_ATTENTION=""; _RR_RETRY=true
     if [[ -n "${CCTRL_RESTORE_CATALOGUE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CATALOGUE_FILE" "$_RS_CATALOGUE" || rc=$?; else _task_list_json > "$_RS_CATALOGUE" || rc=$?; fi
     _snapshot_process_source "$_RS_PROCESS" || rc=$?
-    if [[ "$(jq -r '.provider // empty' <<< "$row")" == codex ]]; then
+    local prov
+    if ! prov="$(jq -r '.provider // empty' <<< "$row")"; then
+        _RR_CHECK=failed; _RR_CHECK_REASON="fresh exact-task ownership evidence could not be read"
+        return 0
+    fi
+    if [[ "$prov" == codex ]]; then
         if [[ -n "${CCTRL_RESTORE_CODEX_EVIDENCE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CODEX_EVIDENCE_FILE" "$_RS_CODEX" || rc=$?; else _session_reconcile_codex --dry-run --json > "$_RS_CODEX" 2>/dev/null || rc=$?; fi
     fi
     if (( rc == 0 )); then
@@ -21122,10 +21144,25 @@ _restore_do_row() {
     local receipt launch_err flag_role flag_kind
     started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     _RR_RESULT=failed; _RR_HEALTH=""; _RR_NAME=""; _RR_RETRY=true; _RR_LAUNCHED=false
-    cwd="$(jq -r '.cwd' <<< "$row")"; resume="$(jq -r '.resume_identity' <<< "$row")"
-    purpose="$(jq -r '.purpose // "restored task"' <<< "$row")"; label="$(jq -r '.display_label // empty' <<< "$row")"
-    agent="$(jq -r '.agent // .provider // empty' <<< "$row")"
-    recorded="$(jq -r '.tmux_session // empty' <<< "$row")"
+    local flags_tsv="" row_id=""
+    if [[ "${_RS_DEATH:-false}" == true ]]; then
+        # After a death every value of the row comes from one checked read: a failed
+        # read refuses the row and stops the run, it never launches with a blank.
+        if ! _restore_death_row_read "$row"; then
+            _restore_death_fail "a row could not be read; nothing more is started"
+            _RR_RESULT=failed; _RR_RETRY=false
+            return 0
+        fi
+        cwd="$_DR_cwd"; resume="$_DR_resume"; purpose="$_DR_purpose"; label="$_DR_label"; agent="$_DR_agent"; recorded="$_DR_recorded"
+        flags_tsv="$_DR_flags"; row_id="$_DR_id"
+    else
+        cwd="$(jq -r '.cwd' <<< "$row")"; resume="$(jq -r '.resume_identity' <<< "$row")"
+        purpose="$(jq -r '.purpose // "restored task"' <<< "$row")"; label="$(jq -r '.display_label // empty' <<< "$row")"
+        agent="$(jq -r '.agent // .provider // empty' <<< "$row")"
+        recorded="$(jq -r '.tmux_session // empty' <<< "$row")"
+        flags_tsv="$(jq -r '.launch_flags // {} | to_entries[] | [.key,(.value|tostring)] | @tsv' <<< "$row")" || flags_tsv=""
+        row_id="$(jq -r '.provider_task_id // ""' <<< "$row")"
+    fi
     local -a launch_argv=(-d "$cwd" -r "$resume" --purpose "$purpose")
     if [[ -n "$label" ]]; then launch_argv+=(--name "$label"); fi
     case "$agent" in
@@ -21145,9 +21182,14 @@ _restore_do_row() {
             no_bridge) if [[ "$value" == true ]]; then launch_argv+=(--no-bridge); fi ;;
             mcp_mode) case "$value" in none|minimal) launch_argv+=(--mcp "$value") ;; esac ;;
         esac
-    done < <(jq -r '.launch_flags // {} | to_entries[] | [.key,(.value|tostring)] | @tsv' <<< "$row")
+    done <<< "$flags_tsv"
     _restore_row_role "$row"
     flag_role="$_RR_ROLE"; flag_kind="$_RR_KIND"
+    if [[ "${_RS_DEATH:-false}" == true && "${_RR_ROLE_OK:-false}" != true ]]; then
+        _restore_death_fail "a row's role could not be read; nothing more is started"
+        _RR_RESULT=failed; _RR_RETRY=false
+        return 0
+    fi
     if [[ -n "$flag_role" ]]; then
         launch_argv+=(--role "$flag_role")
         if [[ "$flag_role" == orchestrator && -n "$flag_kind" ]]; then launch_argv+=(--orch-kind "$flag_kind"); fi
@@ -21176,8 +21218,10 @@ _restore_do_row() {
     # interactive restore keeps the next-free-index behaviour of start.
     if [[ "$_RS_BOOT" == true || "${_RS_DEATH:-false}" == true ]] && _restore_name_live "$recorded"; then
         _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
-        echo "Skipping restore of $recorded: the recorded tmux name is held by another live session" >&2
-        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "recorded tmux name is held by another live session" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
+        local held_why="recorded tmux name is held by another live session"
+        [[ "${_RR_NAME_UNKNOWN:-false}" != true ]] || held_why="could not tell whether the recorded tmux name is held (the tmux check failed or timed out)"
+        echo "Skipping restore of $recorded: $held_why" >&2
+        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "$held_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
         return 0
     fi
 
@@ -21207,7 +21251,7 @@ _restore_do_row() {
         # A mark that cannot be written stops this row: it would be launched with no record.
         # shellcheck disable=SC2016
         if ! _restore_state_apply "$_RS_STATE" '.rows[$id] = {result:"launching", attempts:($attempts|tonumber), launched_name:null, at:$at}' \
-                --arg id "$(jq -r '.provider_task_id // ""' <<< "$row")" --arg attempts "$attempt" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null; then
+                --arg id "$row_id" --arg attempts "$attempt" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null; then
             _RR_RESULT=failed; _RR_RETRY=false
             echo "Not restoring ${recorded:-$resume}: cannot record that the launch started (nothing was started)" >&2
             _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "cannot record that the launch started; nothing was started" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
@@ -21237,7 +21281,14 @@ _restore_do_row() {
     fi
     _RR_HEALTH_MARKED=true
     [[ -n "${CCTRL_RESTORE_LAUNCH_LOG:-}" ]] || _restore_health_mark "$recorded" "$resume"
+    _RS_LOG_FAILED=false
     _restore_log launch task "$resume" name "$recorded" phase "$phase" attempt "$attempt"
+    if [[ "${_RS_DEATH:-false}" == true && "$_RS_LOG_FAILED" == true ]]; then
+        # The audit line of a launch must exist before it starts.
+        _restore_death_fail "the launch could not be logged; nothing more is started"
+        _RR_RESULT=failed; _RR_RETRY=false
+        return 0
+    fi
     _RR_LAUNCHED=true
     # Every launch runs in a subshell with the caller's session identity
     # removed, so a restore started from inside a session (or a re-exec of
@@ -21292,7 +21343,12 @@ _restore_do_row() {
 
 _restore_settle_row() { # row_json phase attempt: launch, note it in the boot state, queue a retry when due. 0 = finished with the row
     local row="$1" phase="$2" attempt="$3" id
-    id="$(jq -r '.provider_task_id // ""' <<< "$row")"
+    id="$(jq -r '.provider_task_id // ""' <<< "$row")" || id=""
+    if [[ "${_RS_DEATH:-false}" == true && -z "$id" ]]; then
+        _restore_death_fail "a row's id could not be read; nothing more is started"
+        _RS_FAILED=$(( _RS_FAILED + 1 ))
+        return 0
+    fi
     _restore_do_row "$row" "$phase" "$attempt"
     case "$_RR_RESULT" in
         failed)
@@ -21776,6 +21832,107 @@ _restore_death() {
     return "$rc"
 }
 
+_restore_death_fail() { # reason: an unreadable value after the launch path started stops the whole run (nothing more starts)
+    [[ -n "${_RS_STOP:-}" ]] || { _RS_STOP="$1"; _RS_STOP_RC=1; _RS_STOP_OUTCOME="unreadable-evidence"; }
+    _restore_log stop reason "$1"
+    echo "restore: $1" >&2
+    return 0
+}
+
+_restore_death_read_decision() { # decision_file: sets _DD_* from ONE jq read; any failure or missing or mistyped field is rc 1
+    local blob rest i
+    local -a parts=()
+    blob="$(jq -j '
+      def isint: type == "number" and . == floor and . >= 0;
+      if ((.key | type == "string" and length > 0) and (.label | type == "string")
+          and (.source.path | type == "string" and length > 0) and (.source.sha256 | type == "string" and length > 0)
+          and (.gap_minutes | isint) and (.gap_warn | type == "boolean") and (.live_at_death | isint)
+          and (.crash_loop.refused | type == "boolean") and (.crash_loop.again_required | type == "boolean")
+          and (.new.pid | isint) and (.new.start_time | isint) and (.since | isint))
+      then [.key, .label, .source.path, .source.sha256, (.gap_minutes | tostring), (.gap_warn | tostring), (.live_at_death | tostring),
+            (.crash_loop.refused | tostring), (.crash_loop.again_required | tostring), (.new.pid | tostring), (.new.start_time | tostring), (.since | tostring), "end"]
+           | map(gsub("[\u001f]"; "")) | join("\u001f")
+      else error("incomplete") end' "$1")" || return 1
+    rest="$blob"
+    for (( i = 0; i < 13; i++ )); do
+        if (( i < 12 )); then
+            [[ "$rest" == *$'\x1f'* ]] || return 1
+            parts+=("${rest%%$'\x1f'*}"); rest="${rest#*$'\x1f'}"
+        else
+            parts+=("$rest")
+        fi
+    done
+    [[ "${parts[12]}" == end ]] || return 1
+    _DD_key="${parts[0]}"; _DD_label="${parts[1]}"; _DD_source_path="${parts[2]}"; _DD_source_sha="${parts[3]}"
+    _DD_gap="${parts[4]}"; _DD_gap_warn="${parts[5]}"; _DD_live_at_death="${parts[6]}"
+    _DD_loop_refused="${parts[7]}"; _DD_again_required="${parts[8]}"; _DD_new_pid="${parts[9]}"; _DD_new_start="${parts[10]}"; _DD_since="${parts[11]}"
+    [[ "$_DD_key" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    [[ "$_DD_gap_warn" == true || "$_DD_gap_warn" == false ]] || return 1
+    [[ "$_DD_loop_refused" == true || "$_DD_loop_refused" == false ]] || return 1
+    [[ "$_DD_again_required" == true || "$_DD_again_required" == false ]] || return 1
+    for i in "$_DD_gap" "$_DD_live_at_death" "$_DD_new_pid" "$_DD_new_start" "$_DD_since"; do
+        [[ "$i" =~ ^[0-9]{1,15}$ ]] || return 1
+    done
+    return 0
+}
+
+_restore_death_read_rows() { # rows_file: sets _DR_DIGEST, _DR_DIGEST_OK (true|false|null), _DR_DIGEST_REASON and the parallel arrays _DR_NAMES/_DR_STATUS/_DR_WHY from ONE jq read; any failure is rc 1
+    local blob rec name st why
+    _DR_DIGEST=""; _DR_DIGEST_OK=""; _DR_DIGEST_REASON=""; _DR_NAMES=(); _DR_STATUS=(); _DR_WHY=()
+    blob="$(jq -j '
+      if ((.digest | type == "string") and (.rows | type == "array") and (all(.rows[]; type == "object"))
+          and (.digest_ok == null or (.digest_ok | type == "boolean")) and ((.digest_reason // "") | type == "string"))
+      then ([(.digest), ((.digest_ok | tostring)), ((.digest_reason // "") | gsub("[\u001e\u001f\n]"; " ")), "end"] | join("\u001f")) + "\u001e"
+           + ([.rows[] | select((.tmux_session // "") != "" and (.tmux_session | type == "string"))
+               | [(.tmux_session | gsub("[\u001e\u001f\n]"; " ")), ((.status // "") | tostring),
+                  (if .status == "live" then "already running now" else ((.reason // "") | tostring | gsub("[\u001e\u001f\n]"; " ")) end), "end"]
+               | join("\u001f")] | map(. + "\u001e") | join(""))
+      else error("incomplete") end' "$1")" || return 1
+    rec="${blob%%$'\x1e'*}"; blob="${blob#*$'\x1e'}"
+    _DR_DIGEST="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+    _DR_DIGEST_OK="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+    _DR_DIGEST_REASON="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+    [[ "$rec" == end ]] || return 1
+    [[ -n "$_DR_DIGEST" && ( "$_DR_DIGEST_OK" == true || "$_DR_DIGEST_OK" == false || "$_DR_DIGEST_OK" == null ) ]] || return 1
+    while [[ -n "$blob" ]]; do
+        rec="${blob%%$'\x1e'*}"; blob="${blob#*$'\x1e'}"
+        name="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+        st="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+        why="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+        [[ "$rec" == end && -n "$name" ]] || return 1
+        _DR_NAMES+=("$name"); _DR_STATUS+=("$st"); _DR_WHY+=("$why")
+    done
+    return 0
+}
+
+_restore_death_row_read() { # row_json: sets _DR_* for one row from checked jq reads; any failure or missing field is rc 1
+    local row="$1" blob rest i flags_json
+    local -a parts=()
+    blob="$(jq -j '
+      if ((.cwd | type == "string" and length > 0) and (.resume_identity | type == "string" and length > 0)
+          and (.provider_task_id | type == "string" and length > 0) and ((.purpose // "restored task") | type == "string")
+          and ((.display_label // "") | type == "string") and ((.agent // .provider // "") | type == "string")
+          and ((.tmux_session // "") | type == "string") and ((.provider // "") | type == "string")
+          and ((.launch_flags // {}) | type == "object"))
+      then [.cwd, .resume_identity, .provider_task_id, (.purpose // "restored task"), (.display_label // ""), (.agent // .provider // ""),
+            (.tmux_session // ""), (.provider // ""), ((.launch_flags // {}) | tojson), "end"] | map(gsub("[\u001f]"; " ")) | join("\u001f")
+      else error("incomplete") end' <<< "$row")" || return 1
+    rest="$blob"
+    for (( i = 0; i < 10; i++ )); do
+        if (( i < 9 )); then
+            [[ "$rest" == *$'\x1f'* ]] || return 1
+            parts+=("${rest%%$'\x1f'*}"); rest="${rest#*$'\x1f'}"
+        else
+            parts+=("$rest")
+        fi
+    done
+    [[ "${parts[9]}" == end ]] || return 1
+    _DR_cwd="${parts[0]}"; _DR_resume="${parts[1]}"; _DR_id="${parts[2]}"; _DR_purpose="${parts[3]}"; _DR_label="${parts[4]}"
+    _DR_agent="${parts[5]}"; _DR_recorded="${parts[6]}"; _DR_provider="${parts[7]}"; flags_json="${parts[8]}"
+    _DR_flags="$(jq -r 'to_entries[] | [.key, (.value | tostring)] | @tsv' <<< "$flags_json")" || return 1
+    return 0
+}
+
 _restore_death_core() {
     local json="$1" label="$2" host_id="$3" death_sel="$4" plan_digest="$5" accept_gap="$6" again="$7" run_id="$8"
     shift 8
@@ -21809,25 +21966,24 @@ _restore_death_core() {
         if [[ "$(jq '(.considered // []) | length' "$dec")" -gt 0 ]]; then jq -r '.considered[] | "  considered " + .' "$dec" >&2; fi
         _scratch_rm "$scratch"; return "$code"
     fi
-    # Every field a refusal below reads must be present and of the right type: a
-    # jq that fails or a field that is missing must never read as "no problem".
-    # shellcheck disable=SC2016
-    if ! jq -e '(.key | type == "string" and length > 0) and (.label | type == "string") and (.source.path | type == "string") and (.source.sha256 | type == "string")
-            and (.gap_minutes | type == "number") and (.gap_warn | type == "boolean") and (.live_at_death | type == "number")
-            and (.crash_loop.refused | type == "boolean") and (.crash_loop.again_required | type == "boolean")
-            and (.new.pid | type == "number") and (.new.start_time | type == "number") and (.since | type == "number")' "$dec" >/dev/null 2>&1; then
+    # Every value a refusal below reads comes from ONE checked read: a jq that fails
+    # or a field that is missing or mistyped is a refusal, never "no problem".
+    local key source_path source_sha state_file
+    if ! _restore_death_read_decision "$dec"; then
         _restore_death_refuse "$json" 1 "the selection result is unreadable or incomplete; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
-    local key source_path source_sha state_file
-    key="$(jq -r '.key' "$dec")"; source_path="$(jq -r '.source.path' "$dec")"; source_sha="$(jq -r '.source.sha256' "$dec")"
+    key="$_DD_key"; source_path="$_DD_source_path"; source_sha="$_DD_source_sha"
     state_file="$rdir/${key}.json"
     # Current evidence, joined with the chosen snapshot exactly as a boot restore does.
     local catalogue_file="$scratch/catalogue.json" process_file="$scratch/process.json" codex_file="$scratch/codex.json"
     local catalogue_rc=0 codex_rc=0 plan_rc=0 real_hostname local_hostname snap_hostname
     real_hostname="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
     local_hostname="${CCTRL_HOST_PREFIX:-$real_hostname}"
-    snap_hostname="$(jq -r '.hostname // empty' "$source_path")"
+    if ! snap_hostname="$(jq -r '.hostname // empty' "$source_path")"; then
+        _restore_death_refuse "$json" 1 "the chosen snapshot cannot be read; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     if [[ -n "$snap_hostname" && ( "$snap_hostname" == "$real_hostname" || "$snap_hostname" == "$local_hostname" ) ]]; then local_hostname="$snap_hostname"; else local_hostname="$real_hostname"; fi
     if [[ -n "${CCTRL_RESTORE_CATALOGUE_FILE:-}" ]]; then cp "$CCTRL_RESTORE_CATALOGUE_FILE" "$catalogue_file" || catalogue_rc=$?; else _task_list_json > "$catalogue_file" || catalogue_rc=$?; fi
     if jq -e 'any((.tasks // .sessions // [])[]?; (.provider == "codex") or (.agent == "codex"))' "$source_path" >/dev/null 2>&1; then
@@ -21850,7 +22006,7 @@ _restore_death_core() {
         echo "cctrl: restore --after-server-death: the row helper failed: $(head -c 300 "$scratch/py.err" 2>/dev/null)" >&2
         _scratch_rm "$scratch"; return 1
     fi
-    if ! jq -e '(.digest | type == "string") and (.rows | type == "array") and (.digest_ok == null or (.digest_ok | type == "boolean"))' "$rowsf" >/dev/null 2>&1; then
+    if ! _restore_death_read_rows "$rowsf"; then
         _restore_death_refuse "$json" 1 "the row result is unreadable or incomplete; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
@@ -21884,9 +22040,13 @@ _restore_death_core() {
             echo "From inside a session re-run with the names and --background: cctrl session restore --after-server-death $(printf -- '--only-exact %s ' "${picks[@]}")--plan $(jq -r '.digest' "$rowsf") --background" >&2
             _scratch_rm "$scratch"; return 64
         fi
-        launching=true; plan_digest="$(jq -r '.digest' "$rowsf")"
-        python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
-            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" || true
+        launching=true; plan_digest="$_DR_DIGEST"
+        if ! python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" 2>/dev/null \
+            || ! _restore_death_read_rows "$rowsf" || [[ -z "$plan_digest" ]]; then
+            _restore_death_refuse "$json" 1 "the row result is unreadable or incomplete; nothing launched"
+            _scratch_rm "$scratch"; return 1
+        fi
         if [[ "$_RS_HAVE_LOCK" != true ]]; then
             _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
             _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 ))
@@ -21900,17 +22060,16 @@ _restore_death_core() {
     $launching || { _scratch_rm "$scratch"; return 0; }
 
     # ---- launch: every check refuses the WHOLE run before anything starts ----
-    local gap
-    gap="$(jq -r '.gap_minutes' "$dec")"
-    if [[ "$(jq -r '.gap_warn' "$dec")" == true ]] && { [[ -z "$accept_gap" ]] || (( accept_gap < gap )); }; then
+    local gap="$_DD_gap"
+    if [[ "$_DD_gap_warn" == true ]] && { [[ -z "$accept_gap" ]] || (( accept_gap < gap )); }; then
         _restore_death_refuse "$json" 64 "the snapshot is $gap minutes older than the new server; add --accept-gap $gap (or more) to accept that" "$(jq -n --argjson g "$gap" '{gap_minutes:$g}')"
         _scratch_rm "$scratch"; return 64
     fi
-    if [[ "$(jq -r '.crash_loop.refused' "$dec")" == true ]]; then
+    if [[ "$_DD_loop_refused" == true ]]; then
         _restore_death_refuse "$json" 64 "two other restores started within 6 hours (a crash loop); refused with no override"
         _scratch_rm "$scratch"; return 64
     fi
-    if [[ "$(jq -r '.crash_loop.again_required' "$dec")" == true && "$again" != true ]]; then
+    if [[ "$_DD_again_required" == true && "$again" != true ]]; then
         _restore_death_refuse "$json" 64 "another restore started within 6 hours; add --again to allow this one (cap 10, one session per wave)"
         _scratch_rm "$scratch"; return 64
     fi
@@ -21926,23 +22085,23 @@ _restore_death_core() {
         local answer; IFS= read -r answer || answer=""
         answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
         [[ "$answer" == y || "$answer" == yes ]] || { _scratch_rm "$scratch"; return 0; }
-    elif [[ "$(jq -r '.digest_ok' "$rowsf")" != true ]]; then
-        _restore_death_refuse "$json" 64 "$(jq -r '.digest_reason // "the --plan digest does not match"' "$rowsf")"
+    elif [[ "$_DR_DIGEST_OK" != true ]]; then
+        _restore_death_refuse "$json" 64 "${_DR_DIGEST_REASON:-the --plan digest does not match}"
         _scratch_rm "$scratch"; return 64
     fi
     # Resolve every name against ALL listed rows; one bad name refuses everything.
-    local pn sess hits hit_n picked_json bad=""
+    local pn sess hits hit_n picked_json bad="" li
     local -a listed=() death_chosen=()
-    while IFS= read -r sess; do listed+=("$sess"); done < <(jq -r '.rows[] | .tmux_session // empty' "$rowsf")
+    listed=(${_DR_NAMES[@]+"${_DR_NAMES[@]}"})
     for pn in "${picks[@]}"; do
-        hits=(); hit_n=0
-        for sess in ${listed[@]+"${listed[@]}"}; do
-            if _restore_exact_match "$pn" "$sess"; then hits+=("$sess"); hit_n=$(( hit_n + 1 )); fi
+        hits=(); hit_n=0; li=-1
+        for (( i = 0; i < ${#_DR_NAMES[@]}; i++ )); do
+            if _restore_exact_match "$pn" "${_DR_NAMES[$i]}"; then hits+=("${_DR_NAMES[$i]}"); hit_n=$(( hit_n + 1 )); li="$i"; fi
         done
         if (( hit_n == 0 )); then bad="$pn matches no listed row"; break; fi
         if (( hit_n > 1 )); then bad="$pn matches more than one row (${hits[*]}); name one exactly"; break; fi
-        if [[ "$(jq -r --arg s "${hits[0]}" '[.rows[] | select(.tmux_session == $s)][0].status' "$rowsf")" != launchable ]]; then
-            bad="${hits[0]} cannot be restored here: $(jq -r --arg s "${hits[0]}" '[.rows[] | select(.tmux_session == $s)][0] | if .status == "live" then "already running now" else .reason end' "$rowsf")"
+        if [[ "${_DR_STATUS[$li]}" != launchable ]]; then
+            bad="${hits[0]} cannot be restored here: ${_DR_WHY[$li]}"
             break
         fi
         death_chosen+=("${hits[0]}")
@@ -21993,18 +22152,22 @@ _restore_death_core() {
     local cap="${CCTRL_RESTORE_MAX_ACTIVE:-20}" at_death
     [[ "$cap" =~ ^[0-9]+$ ]] && cap=$((10#$cap)) || cap=20
     (( cap <= 20 )) || cap=20
-    at_death="$(jq -r '.live_at_death' "$dec")"
+    at_death="$_DD_live_at_death"
     if [[ "$at_death" =~ ^[0-9]+$ ]] && (( at_death < cap )); then cap="$at_death"; fi
-    if [[ "$again" == true && "$(jq -r '.crash_loop.again_required' "$dec")" == true ]]; then
+    if [[ "$again" == true && "$_DD_again_required" == true ]]; then
         (( cap <= 10 )) || cap=10
         _RS_WAVE_SIZE=1
     fi
     _RS_MAX_ACTIVE="$cap"
     _RS_HOST_ID="$host_id"; _RS_LOCAL_HOSTNAME="$local_hostname"
     _RS_SCRATCH="$scratch"; _RS_CATALOGUE="$catalogue_file"; _RS_PROCESS="$process_file"; _RS_CODEX="$codex_file"
-    _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$(jq -r '.new.pid' "$dec")"; _RS_DEATH_NEW_START="$(jq -r '.new.start_time' "$dec")"; _RS_DEATH_SINCE="$(jq -r '.since' "$dec")"
+    _RS_DEATH_LABEL="$label"; _RS_DEATH_NEW_PID="$_DD_new_pid"; _RS_DEATH_NEW_START="$_DD_new_start"; _RS_DEATH_SINCE="$_DD_since"
     : > "$scratch/attempts.jsonl"
-    jq -c '{path:.source.path, generated_at:.source.generated_at, content_digest:null, live_count:.live_at_death, selection:"after-server-death", why:("newest complete snapshot of the dead server: " + .key)}' "$dec" > "$scratch/source.json"
+    if ! jq -c '{path:.source.path, generated_at:.source.generated_at, content_digest:null, live_count:.live_at_death, selection:"after-server-death", why:("newest complete snapshot of the dead server: " + .key)}' "$dec" > "$scratch/source.json" \
+        || ! jq -e 'type == "object"' "$scratch/source.json" >/dev/null 2>&1; then
+        _restore_death_refuse "$json" 1 "could not record the snapshot this run uses; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     # A filter or file step that fails stops the run: the unfiltered plan would launch every row.
     if ! jq --argjson ids "$picked_json" '
         .rows |= map(if (.disposition == "restore" and ((.tmux_session // "") as $t | ($ids | index($t)) == null))
@@ -22021,17 +22184,30 @@ _restore_death_core() {
         _restore_death_refuse "$json" 1 "could not read the known session ids; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
+    _RS_LOG_FAILED=false
     _restore_log run-start boot false source "$source_path" selection after-server-death why "$key" boot_id "$boot_id" \
         cap "$_RS_MAX_ACTIVE" wave_size "$_RS_WAVE_SIZE" max_attempts "$_RS_MAX_ATTEMPTS" live_at_death "$at_death"
+    if [[ "$_RS_LOG_FAILED" == true ]]; then
+        _restore_death_refuse "$json" 1 "the restore log cannot be written; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     # Order: the fleet manager of the picks first and alone, then orchestrators, then workers.
     local row item fm_row="" rrole
     local -a orch_q=() work_q=()
+    if ! jq -c '.rows[] | select(.disposition == "restore" and .action_capabilities.restore.supported == true and .action_capabilities.restore.reason == "tmux-resume")' "$planf" > "$scratch/queue.jsonl"; then
+        _restore_death_refuse "$json" 1 "could not read the rows to launch; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
     while IFS= read -r row; do
         _restore_row_role "$row"; rrole="$_RR_ROLE/$_RR_KIND"
+        if [[ "$_RR_ROLE_OK" != true ]]; then
+            _restore_death_refuse "$json" 1 "a row's role could not be read; nothing launched"
+            _scratch_rm "$scratch"; return 1
+        fi
         if [[ "$rrole" == orchestrator/fleet && -z "$fm_row" ]]; then fm_row="$row"
         elif [[ "$_RR_ROLE" == orchestrator ]]; then orch_q+=("0 $row")
         else work_q+=("0 $row"); fi
-    done < <(jq -c '.rows[] | select(.disposition == "restore" and .action_capabilities.restore.supported == true and .action_capabilities.restore.reason == "tmux-resume")' "$planf")
+    done < "$scratch/queue.jsonl"
     for item in ${orch_q[@]+"${orch_q[@]}"} ${work_q[@]+"${work_q[@]}"}; do _RS_QUEUE+=("$item"); done
     if [[ -n "$fm_row" ]]; then _RS_FM_ATTEMPTS=0; _restore_fm_phase "$fm_row"; fi
     _restore_run_queue
