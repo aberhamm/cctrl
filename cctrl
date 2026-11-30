@@ -21661,7 +21661,8 @@ _restore_death_help() {
     echo "  --again           allow a second restore within 6 hours of an earlier one (cap 10, one session per wave); a third is refused"
     echo "  --background      run detached (required inside a session)"
     echo "Not allowed here: --only --yes --rerun --boot --from --stale-ok --force-host --limit --dry-run."
-    echo "cctrl refuses any session it recorded as closed, and any session touched after the server died. It cannot tell whether a session was closed by hand in the last minutes before the snapshot: a person decides, per name."
+    echo "cctrl refuses any session it recorded as closed, and any session touched after the server died. It cannot tell whether a session was closed by hand after the last snapshot, before the server died: a person decides, per name."
+    echo "A host with tmux routing off is not supported: nothing is launchable there."
     echo "Exit: 0 listed or restored; 1 a launch failed; 64 refused (input, reboot, server never died, stale digest); 69 evidence unavailable or the old server may still be running; 75 partial or locked; 78 needs a decision and no terminal."
 }
 
