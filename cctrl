@@ -21209,7 +21209,7 @@ _restore_recheck_row() {
     if (( rc == 0 )); then
         local death_arg=""
         if [[ "${_RS_DEATH:-false}" == true ]]; then death_arg=death; fi
-        _restore_plan_json "$current_snapshot" "$_RS_CATALOGUE" "$_RS_PROCESS" "$_RS_CODEX" "$_RS_HOST_ID" "$_RS_LOCAL_HOSTNAME" $death_arg > "$current_plan" || rc=$?
+        _restore_plan_json "$current_snapshot" "$_RS_CATALOGUE" "$_RS_PROCESS" "$_RS_CODEX" "$_RS_HOST_ID" "$_RS_LOCAL_HOSTNAME" "$death_arg" > "$current_plan" || rc=$?
     fi
     if (( rc != 0 )) || ! jq -e '(.rows | length) == 1' "$current_plan" >/dev/null 2>&1; then
         _RR_CHECK=failed; _RR_CHECK_REASON="fresh exact-task ownership evidence could not be read"
