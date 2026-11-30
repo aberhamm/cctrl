@@ -21966,7 +21966,10 @@ _restore_death_core() {
         fi
     fi
     if [[ "${_RS_PRECHECK:-false}" == true ]]; then _scratch_rm "$scratch"; return 0; fi
-    _restore_dir_init 2>/dev/null && _RS_LOG_ON=true
+    if ! _restore_dir_init 2>/dev/null; then
+        _restore_death_refuse "$json" 1 "the restore directory cannot be prepared; nothing launched"; _scratch_rm "$scratch"; return 1
+    fi
+    _RS_LOG_ON=true
     _RS_STATE="$state_file"
     # shellcheck disable=SC2016
     _restore_state_apply "$state_file" '.key = $key | .source = $source | .dead = $dead | .started_at = (.started_at // $at) | .launched_at_epoch = (.launched_at_epoch // ($now|tonumber)) | del(.final)' \

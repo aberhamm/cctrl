@@ -20171,6 +20171,7 @@ test_death_clock_backwards_is_69() {
     jq -n '[{label:"main",socket:"/x/main",pid:2000,start_time:5,instance_id:null,sessions:0}]' > "$dir/servers-now.json"
     out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
     _death_expect clock 69 "$out" "$rc"
+    assert_contains "$out" "not later than the old one"
 }
 
 test_death_unreadable_process_table_or_identity_is_69() {
@@ -20610,6 +20611,7 @@ test_death_a_new_server_that_started_before_the_old_one_is_refused() {
     jq -n --argjson s $(( os - 5 )) '[{label:"main", socket:"/x/main", pid:2000, start_time:$s, instance_id:null, sessions:0}]' > "$dir/servers-now.json"
     out="$(_death_run "$dir" </dev/null 2>&1)" || rc=$?
     _death_expect clock 69 "$out" "$rc"
+    assert_contains "$out" "not later than the old one"
     ! grep -q "TMUX--homelab" <<< "$out" || fail "rows were listed for a server that cannot be later than the old one: $out"
 }
 
