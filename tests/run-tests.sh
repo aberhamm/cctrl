@@ -20478,6 +20478,22 @@ test_death_a_session_used_on_a_middle_server_is_touched() {
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a session used on a middle server launched"
 }
 
+test_death_a_background_launch_with_a_bad_request_refuses_in_front() {
+    local dir="$TMPDIR/death-bgbad" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    : > "$dir/bg.log"
+    out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--nosuch --plan "$dg" --background </dev/null 2>&1)" || rc=$?
+    _death_expect bg-bad-name 64 "$out" "$rc"
+    [[ ! -s "$dir/bg.log" ]] || fail "a bad name was detached anyway: $(cat "$dir/bg.log")"
+    rc=0; out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--homelab --plan 1700000000-0123456789abcdef --background </dev/null 2>&1)" || rc=$?
+    _death_expect bg-bad-digest 64 "$out" "$rc"
+    [[ ! -s "$dir/bg.log" ]] || fail "a bad digest was detached anyway"
+    rc=0; out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" --background </dev/null 2>&1)" || rc=$?
+    _death_expect bg-good 0 "$out" "$rc"
+    [[ -s "$dir/bg.log" ]] || fail "a good request was not detached"
+}
+
 test_death_a_codex_session_used_after_the_death_is_touched() {
     # A Codex thread keeps no Claude transcript: its rollout file is the evidence.
     local dir="$TMPDIR/death-codex" out rc=0 ns before after

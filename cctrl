@@ -21740,10 +21740,6 @@ _restore_death() {
         _restore_death_refuse "$json" 64 "from inside a session a launch needs --background (a tool timeout would kill it half way, and the runner must not die with the server it restores into)"
         return 64
     fi
-    if $background && $launching; then
-        _restore_background "$json" "$run_id" "${orig_args[@]}"
-        return $?
-    fi
     local label="$server"
     if [[ -z "$label" ]] && _tmux_routing_active; then
         label="$(_tmux_server_label "$_CCTRL_TMUX_PRIMARY" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
@@ -21754,6 +21750,16 @@ _restore_death() {
     _RS_RUN_ID="$run_id"; _RS_HAVE_LOCK=false; _RS_FINISHED=false; _RS_BOOT=false; _RS_DEATH=false; _RS_LOG_ON=false
     _RS_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     local rc=0 lock_rc=0
+    if $background && $launching; then
+        # Every refusal happens here, in the front process, so a bad name, digest or
+        # flag answers now (exit 64) instead of vanishing into the detached log.
+        _RS_PRECHECK=true
+        _restore_death_core "$json" "$label" "$host_id" "$death_sel" "$plan_digest" "$accept_gap" "$again" "$run_id" "${picks[@]+"${picks[@]}"}" || rc=$?
+        _RS_PRECHECK=false; _RS_DEATH=false
+        (( rc == 0 )) || return "$rc"
+        _restore_background "$json" "$run_id" "${orig_args[@]}"
+        return $?
+    fi
     if $launching; then
         _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
         _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 )); (( _RS_TIMEOUT > 0 )) || _RS_LOCK_MAX_AGE=31536000
@@ -21958,6 +21964,7 @@ _restore_death_core() {
             _scratch_rm "$scratch"; return 64
         fi
     fi
+    if [[ "${_RS_PRECHECK:-false}" == true ]]; then _scratch_rm "$scratch"; return 0; fi
     _restore_dir_init 2>/dev/null && _RS_LOG_ON=true
     _RS_STATE="$state_file"
     # shellcheck disable=SC2016
