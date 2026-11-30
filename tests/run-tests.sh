@@ -20056,6 +20056,22 @@ _death_fixture() {
         "$dir/snapshots/latest.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/snapshots/latest.json"
     jq -n --argjson ns "$new_start" '[{label:"main", socket:"/x/main", pid:2000, start_time:$ns, instance_id:null, sessions:0}]' > "$dir/servers-now.json"
     mkdir -p "$dir/data" && mv "$dir/snapshots" "$dir/data/snapshots"
+    # Every listed row has what a real one has: a launch record, and a transcript (Claude) or a
+    # rollout (Codex), all older than the death. A row without them cannot be proven untouched.
+    local prov id name
+    while IFS=$'\t' read -r prov id name; do
+        jq -n --arg n "$name" --arg id "$id" '{tmux_session:$n, name:$n, provider_task_id:$id}' > "$dir/session-metadata/rec-$name.json"
+        _death_touch_at "$dir/session-metadata/rec-$name.json" $(( now - 7200 ))
+        if [[ "$prov" == codex ]]; then
+            mkdir -p "$dir/codex-home/sessions/2026/08/05"
+            : > "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-$id.jsonl"
+            _death_touch_at "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-$id.jsonl" $(( now - 7200 ))
+        else
+            mkdir -p "$dir/claude-projects/p"
+            : > "$dir/claude-projects/p/$id.jsonl"
+            _death_touch_at "$dir/claude-projects/p/$id.jsonl" $(( now - 7200 ))
+        fi
+    done < <(jq -r '.tasks[] | select(.provider_task_id != null and .tmux_session != null) | [.provider, .provider_task_id, .tmux_session] | @tsv' "$dir/data/snapshots/latest.json")
 }
 
 _death_run() {
@@ -20835,6 +20851,72 @@ test_death_not_live_in_the_snapshot_is_not_listed() {
     out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
     _death_expect notlive 64 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a not-live row launched"
+}
+
+_death_touch_case() { # dir case: break the evidence of the touch check in one way (TMUX--homelab is Claude, TMUX--codexproj is Codex)
+    local dir="$1" how="$2"
+    case "$how" in
+        transcript-missing) rm -f "$dir/claude-projects/p/conv-bbb-222.jsonl" ;;
+        transcript-renamed) mv "$dir/claude-projects/p/conv-bbb-222.jsonl" "$dir/claude-projects/p/renamed.jsonl" ;;
+        project-dir-unreadable) chmod 000 "$dir/claude-projects/p" ;;
+        projects-root-unreadable) chmod 000 "$dir/claude-projects" ;;
+        transcript-loop) rm -f "$dir/claude-projects/p/conv-bbb-222.jsonl"; ln -s conv-bbb-222.jsonl "$dir/claude-projects/p/conv-bbb-222.jsonl" ;;
+        record-missing) rm -f "$dir/session-metadata/rec-TMUX--homelab.json" ;;
+        record-invalid) printf 'not json{' > "$dir/session-metadata/rec-other.json" ;;
+        record-dir-unreadable) chmod 000 "$dir/session-metadata" ;;
+        rollout-missing) rm -f "$dir"/codex-home/sessions/2026/08/05/rollout-*-conv-ccc-333.jsonl ;;
+        rollout-compressed) mv "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl" "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl.zst" ;;
+        codex-dir-unreadable) chmod 000 "$dir/codex-home/sessions/2026/08/05" ;;
+        *) fail "unknown case $how" ;;
+    esac
+}
+
+test_death_a_touch_check_that_cannot_read_its_evidence_refuses_the_row() {
+    # Unknown is not untouched: a missing or unreadable record, transcript or rollout refuses the
+    # row with a plain reason, and a normal untouched row still launches.
+    local how dir out rc name
+    for how in transcript-missing transcript-renamed project-dir-unreadable projects-root-unreadable transcript-loop record-missing record-invalid record-dir-unreadable \
+               rollout-missing rollout-compressed codex-dir-unreadable; do
+        dir="$(_death_tmp "touchcase")"
+        _death_fixture "$dir"
+        name=TMUX--homelab; case "$how" in rollout-*|codex-*) name=TMUX--codexproj ;; esac
+        _death_touch_case "$dir" "$how"
+        rc=0; out="$(_death_pick "$dir" "$name")" || rc=$?
+        chmod -R u+rwX "$dir" 2>/dev/null || true
+        [[ "$rc" == 64 ]] || fail "$how: want exit 64, got $rc: $out"
+        [[ "$out" == *"cannot tell whether it was used by hand"* ]] || fail "$how: the reason is not plain: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: the row launched anyway"
+    done
+    for name in TMUX--homelab TMUX--codexproj; do
+        dir="$(_death_tmp "touchok")"
+        _death_fixture "$dir"
+        rc=0; out="$(_death_pick "$dir" "$name")" || rc=$?
+        [[ "$rc" == 0 ]] || fail "an untouched $name must launch, got $rc: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "an untouched $name did not launch"
+    done
+}
+
+test_death_a_transcript_under_the_records_own_config_dir_is_read() {
+    # The transcript lives under the config dir the launch record names: untouched launches,
+    # touched is refused (it used to be invisible).
+    local dir out rc how
+    for how in untouched touched; do
+        dir="$(_death_tmp "cfgdir")"
+        _death_fixture "$dir"
+        mkdir -p "$dir/cfg/projects/q"
+        mv "$dir/claude-projects/p/conv-bbb-222.jsonl" "$dir/cfg/projects/q/conv-bbb-222.jsonl"
+        jq --arg c "$dir/cfg" '. + {claude_config_dir:$c}' "$dir/session-metadata/rec-TMUX--homelab.json" > "$dir/x.json" \
+            && cat "$dir/x.json" > "$dir/session-metadata/rec-TMUX--homelab.json" && rm -f "$dir/x.json"
+        _death_touch_at "$dir/session-metadata/rec-TMUX--homelab.json" $(( $(date +%s) - 7200 ))
+        [[ "$how" == untouched ]] || touch "$dir/cfg/projects/q/conv-bbb-222.jsonl"
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+        if [[ "$how" == untouched ]]; then
+            [[ "$rc" == 0 && "$(_restore_spawn_count "$dir")" == 1 ]] || fail "an untouched row with a config-dir transcript must launch: rc $rc $out"
+        else
+            [[ "$rc" == 64 && "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a touched config-dir transcript must refuse: rc $rc $out"
+            [[ "$out" == *"transcript changed"* ]] || fail "the reason must name the transcript: $out"
+        fi
+    done
 }
 
 test_death_touched_since_death_is_refused() {

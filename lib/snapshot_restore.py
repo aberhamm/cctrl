@@ -1321,63 +1321,146 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _record_files(metadata_dir: str | None, name: str | None) -> list[Path]:
-    if not metadata_dir or not name:
-        return []
-    out: list[Path] = []
-    root = Path(metadata_dir)
-    if not root.is_dir():
-        return out
-    for path in sorted(root.glob("*.json")):
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(value, dict) and name in {value.get("tmux_session"), value.get("name")}:
-            out.append(path)
-    return out
-
-
 def clean_label(value: Any) -> Any:
     """A server label as servers[] holds it (the capture turns other characters into _)."""
     return re.sub(r"[^A-Za-z0-9._-]", "_", value) if isinstance(value, str) else value
 
 
-def codex_rollout_mtime(thread_id: str | None, codex_dir: str | None) -> float | None:
-    """Newest mtime of a Codex rollout file for the thread, or None."""
-    if not thread_id or not codex_dir or "/" in thread_id or thread_id in (".", ".."):
+class _Unknown(Exception):
+    """Something the touch check needs could not be read: the row counts as touched."""
+
+
+def _record_files(metadata_dir: str | None, name: str | None) -> list[tuple[Path, dict[str, Any]]]:
+    """The launch records of one tmux name. A directory or a record that cannot be read is
+    _Unknown: the unreadable one may be this row's own."""
+    if not metadata_dir or not name:
+        raise _Unknown("no launch record directory to read")
+    root = Path(metadata_dir)
+    out: list[tuple[Path, dict[str, Any]]] = []
+    try:
+        entries = sorted(root.glob("*.json"))
+        if not root.is_dir():
+            raise _Unknown("the launch record directory is missing")
+    except OSError as exc:
+        raise _Unknown(f"the launch record directory cannot be read ({exc.strerror})") from exc
+    for path in entries:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _Unknown(f"a launch record cannot be read ({path.name})") from exc
+        if isinstance(value, dict) and name in {value.get("tmux_session"), value.get("name")}:
+            out.append((path, value))
+    return out
+
+
+def _stat_or_none(path: Path) -> os.stat_result | None:
+    """stat, where only 'not there' is None; any other error is _Unknown."""
+    try:
+        return path.stat()
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        raise _Unknown(f"{path.name} cannot be read ({exc.strerror})") from exc
+
+
+def _scan_dirs(root: Path) -> list[Path]:
+    """The entries of a directory; a missing one is empty, an unreadable one is _Unknown."""
+    try:
+        return sorted(root.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise _Unknown(f"{root.name} cannot be listed ({exc.strerror})") from exc
+
+
+def _claude_transcript_mtime(task_id: str, projects: list[str]) -> float | None:
+    """Newest mtime of <projects>/*/<id>.jsonl over every projects dir, or None when no dir has it."""
+    if "/" in task_id or task_id in (".", ".."):
+        raise _Unknown("the conversation id is not a plain id")
+    best: float | None = None
+    for directory in projects:
+        for sub in _scan_dirs(Path(directory)):
+            info = _stat_or_none(sub / (task_id + ".jsonl"))
+            if info is not None and (best is None or info.st_mtime > best):
+                best = info.st_mtime
+    return best
+
+
+def _codex_rollout_mtime(thread_id: str, codex_dir: str | None) -> float | None:
+    """Newest mtime of a Codex rollout of the thread, or None when there is none. A compressed rollout is _Unknown."""
+    if not codex_dir:
+        raise _Unknown("no Codex directory to read")
+    if "/" in thread_id or thread_id in (".", ".."):
+        raise _Unknown("the thread id is not a plain id")
     root = Path(codex_dir)
     best: float | None = None
-    for pattern in ("sessions/*/*/*/rollout-*-" + thread_id + ".jsonl", "archived_sessions/rollout-*-" + thread_id + ".jsonl"):
-        try:
-            for path in root.glob(pattern):
-                try:
-                    m = path.stat().st_mtime
-                except OSError:
-                    continue
-                if best is None or m > best:
-                    best = m
-        except OSError:
+    files: list[Path] = []
+    for year in _scan_dirs(root / "sessions"):
+        for month in _scan_dirs(year):
+            for day in _scan_dirs(month):
+                files.extend(p for p in _scan_dirs(day))
+    files.extend(_scan_dirs(root / "archived_sessions"))
+    suffix = "-" + thread_id
+    for path in files:
+        name = path.name
+        if not name.startswith("rollout-"):
             continue
+        if name.endswith(suffix + ".jsonl.zst") or name.endswith(suffix + ".jsonl.gz"):
+            raise _Unknown("its Codex rollout is compressed and cannot be read")
+        if name.endswith(suffix + ".jsonl"):
+            info = _stat_or_none(path)
+            if info is not None and (best is None or info.st_mtime > best):
+                best = info.st_mtime
     return best
 
 
 def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, projects: list[str], codex_dir: str | None = None) -> str | None:
-    """Why a session counts as touched after the server died, or None."""
-    for path in _record_files(metadata_dir, task.get("tmux_session")):
-        try:
-            if path.stat().st_mtime > since:
+    """Why a session counts as touched after the server died, or None. Fails closed: anything
+    that cannot be read, or no record, transcript or rollout at all, comes back as an
+    'unknown: ...' reason (the row is then refused, never launched)."""
+    try:
+        name = task.get("tmux_session")
+        records = _record_files(metadata_dir, name)
+        if not records:
+            raise _Unknown("no launch record for this session")
+        extra: list[str] = []
+        for path, value in records:
+            info = _stat_or_none(path)
+            if info is None:
+                raise _Unknown(f"a launch record vanished ({path.name})")
+            if info.st_mtime > since:
                 return "its launch record changed after the server died"
-        except OSError:
-            continue
-    stat = transcript_stat(task.get("provider_task_id"), projects)
-    if stat is not None and stat[0] > since:
-        return "its transcript changed after the server died"
-    if task.get("provider") == "codex":
-        m = codex_rollout_mtime(task.get("provider_task_id"), codex_dir)
-        if m is not None and m > since:
-            return "its Codex rollout changed after the server died"
+            config = value.get("claude_config_dir")
+            if isinstance(config, str) and config:
+                if not os.path.isabs(config):
+                    raise _Unknown("its Claude config directory is not an absolute path")
+                extra.append(os.path.join(config, "projects"))
+        task_id = task.get("provider_task_id")
+        if not isinstance(task_id, str) or not task_id:
+            raise _Unknown("the row has no conversation id")
+        provider = task.get("provider")
+        if provider == "claude":
+            dirs = [d for d in projects if d]
+            for d in extra:
+                if d not in dirs:
+                    dirs.append(d)
+            m = _claude_transcript_mtime(task_id, dirs)
+            if m is None:
+                raise _Unknown("no transcript found for the conversation")
+            if m > since:
+                return "its transcript changed after the server died"
+        elif provider == "codex":
+            m = _codex_rollout_mtime(task_id, codex_dir)
+            if m is None:
+                raise _Unknown("no Codex rollout found for the thread")
+            if m > since:
+                return "its Codex rollout changed after the server died"
+        else:
+            raise _Unknown("the provider has no touch check")
+    except _Unknown as why:
+        return f"unknown: cannot tell whether it was used by hand ({why})"
+    except Exception as exc:  # any other failure is unknown too
+        return f"unknown: cannot tell whether it was used by hand ({type(exc).__name__})"
     return None
 
 
@@ -1442,8 +1525,8 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 touched = death_touched(task, since, args.metadata_dir, list(args.claude_projects_dir or []), getattr(args, "codex_dir", None))
                 if touched:
-                    row["reason"] = f"touched since the server died: {touched}"
-                    row["state"] += ":touched"
+                    row["reason"] = touched if touched.startswith("unknown:") else f"touched since the server died: {touched}"
+                    row["state"] += ":unknown" if touched.startswith("unknown:") else ":touched"
                 else:
                     row["status"], row["reason"] = "launchable", ""
         rows.append(row)

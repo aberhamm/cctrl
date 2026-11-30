@@ -21239,11 +21239,12 @@ _restore_do_row() {
             return 0
         fi
         touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_SINCE" \
-            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" 2>/dev/null || echo "touched check failed")"
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" 2>/dev/null || echo "unknown: the touch check failed")"
         if [[ -n "$touched_why" ]]; then
             _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
-            echo "Skipping restore of ${recorded:-$resume}: touched since the server died ($touched_why)" >&2
-            _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "touched since the server died: $touched_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
+            [[ "$touched_why" == unknown:* ]] || touched_why="touched since the server died: $touched_why"
+            echo "Skipping restore of ${recorded:-$resume}: $touched_why" >&2
+            _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" skipped "$touched_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt" "" "" conflict
             return 0
         fi
         # Written before the launch: a run killed in the middle leaves this row
