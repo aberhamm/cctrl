@@ -14844,6 +14844,44 @@ test_peer_ack_guard_uses_the_provider_id() {
     echo "ok: the ack guard compares the provider id: other or no id refused, the holder acks"
 }
 
+test_peer_ack_all_blocked_exits_64() {
+    # An ack whose every requested id was blocked by the addressee guard acked
+    # nothing and exits 64 with the `blocked` list (ids and token batches); a
+    # mixed batch keeps exit 0.
+    local data="$TMPDIR/ack-allblocked" out rc=0 old1 old2 new1 tok
+    mkdir -p "$data"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register carol >/dev/null
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-01-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject o1 --no-deliver -- old1 >/dev/null 2>&1
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-01-01T00:00:01Z "$ROOT/cctrl" peer send bob --from carol --subject o2 --no-deliver -- old2 >/dev/null 2>&1
+    tok="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json | jq -r '.ack_token')"
+    jq '.bob.created_at = "2026-06-01T00:00:00Z"' "$data/peers.json" > "$data/p" && mv "$data/p" "$data/peers.json"
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-07-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject n1 --no-deliver -- new1 >/dev/null 2>&1
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    old1="$(jq -r 'select(.subject == "o1") | .id' "$data/messages.jsonl")"
+    old2="$(jq -r 'select(.subject == "o2") | .id' "$data/messages.jsonl")"
+    new1="$(jq -r 'select(.subject == "n1") | .id' "$data/messages.jsonl")"
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" "$old2" --as bob --json)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "an ack of only blocked ids must exit 64, got $rc: $out"
+    jq -e --arg a "$old1" --arg b "$old2" '.acked == [] and .errors == [] and ([.blocked[].id] == [$a,$b])' <<< "$out" >/dev/null \
+        || fail "all-blocked ack must still print the blocked list: $out"
+    rc=0
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" "$old2" --as bob 2>&1)" || rc=$?
+    [[ "$rc" -eq 64 && "$out" == *"Blocked: 2"* ]] || fail "human all-blocked ack must exit 64 and say Blocked: 2 (rc $rc): $out"
+    rc=0
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok" --as bob --json)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "a token batch whose rows are all blocked must exit 64, got $rc: $out"
+    jq -e '.acked == [] and (.blocked | length) == 2' <<< "$out" >/dev/null || fail "token batch blocked list: $out"
+    rc=0
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$old1" "$new1" --as bob --json)" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "a mixed batch must keep exit 0, got $rc: $out"
+    jq -e --arg n "$new1" '.acked == [$n] and (.blocked | length) == 1' <<< "$out" >/dev/null || fail "mixed batch report: $out"
+    for st in "$old1" "$old2"; do
+        [[ "$(jq -r --arg i "$st" 'select(.id == $i) | .status' "$data/messages.jsonl")" == "delivered" ]] || fail "blocked $st was acked"
+    done
+    echo "ok: an ack where every requested id was blocked exits 64 with the blocked list; a mixed batch exits 0"
+}
+
 test_peer_ack_applies_addressee_guard() {
     # A name recycled to a newer occupant must not ack mail delivered to a
     # predecessor: by id (rc 64, reason named), in a batch (rc 0 plus a

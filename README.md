@@ -1915,7 +1915,7 @@ exits 64 and lists id, sender, subject and delivered time of what waits, with a
 `cctrl peer show ID` hint, because "delivered" only means a recv marked the mail,
 not that anyone read it. `ack` also refuses mail addressed to an earlier session
 of a recycled name: by id it exits 64; in a batch it acks the valid ids and lists
-the rest under `blocked`, exit 0 (they stay delivered). Do not chain an ack
+the rest under `blocked`, exit 0 (they stay delivered); when every id was blocked nothing was acked and it exits 64 with the `blocked` list. Do not chain an ack
 behind a recv whose output you did not read.
 
 ### Peer doorbell (Stop hook, plan 108)

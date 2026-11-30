@@ -11059,7 +11059,8 @@ _peer_cmd_ack() {
     # {message,status} contract (and its rc 64 on any refusal); a batch reports
     # per-id outcomes {acked,noop,blocked,errors} and acks every valid id even
     # when another one is refused (partial success, rc 64; rows blocked by the
-    # addressee guard are listed and left delivered, rc 0). TOKEN is the
+    # addressee guard are listed and left delivered, rc 0 unless every requested
+    # row was blocked: then rc 64). TOKEN is the
     # ack_token a recv printed: it names exactly the mail that call delivered.
     # A bare `--all` acks nothing: it lists what waits and exits 64, because
     # "delivered" only means a recv marked it, not that anyone read it.
@@ -11209,6 +11210,11 @@ _peer_cmd_ack() {
         jq -r '"Acked: \(.acked | length)  Already acked: \(.noop | length)  Errors: \(.errors | length)" + (if (.blocked | length) > 0 then "  Blocked: \(.blocked | length)" else "" end), (.errors[] | "  \(.id): \(.reason)"), (.blocked[] | "  \(.id): blocked, \(.reason); left delivered")' <<< "$report"
     fi
     [[ "$errors" -eq 0 ]] || return 64
+    # Every requested message blocked by the addressee guard: nothing was acked,
+    # so an exit-status-only caller must not read this as success. A batch with
+    # at least one acked or already-acked id stays 0.
+    jq -e '(.blocked | length) > 0 and .acked == [] and .noop == []' <<< "$report" >/dev/null && return 64
+    return 0
 }
 
 _peer_cmd_check() {

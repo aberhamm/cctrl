@@ -246,7 +246,7 @@ TOOLS = NATIVE_TOOLS + [
             "`recv_message` call returned: it acks exactly the mail that call delivered, never "
             "mail delivered after it). A batch (2+ ids or a token) returns `{acked, noop, blocked, errors}` "
             "per id and still acks the valid ones; `blocked` rows were addressed to an earlier "
-            "session of this name and stay delivered. `all: true` acks nothing: it is refused "
+            "session of this name and stay delivered (when every requested id is blocked the report still returns, with nothing acked). `all: true` acks nothing: it is refused "
             "and the error lists what waits. Acknowledge only after you have "
             "read and acted on the mail and sent any reply. A message must be received "
             "(`recv_message`) before it can be acked."
