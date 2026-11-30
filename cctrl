@@ -20384,7 +20384,8 @@ _snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last go
         # The state file pins the snapshot a restore chose, which may be this very
         # latest.json: only a copy whose bytes ARE the pin is protected, and the
         # pinned bytes are kept before latest.json is replaced.
-        local state="$(_restore_dir)/death-$name" pin="" have_sha="" old_sha=""
+        local state pin="" have_sha="" old_sha=""
+        state="$(_restore_dir)/death-$name"
         if [[ -s "$state" ]]; then
             pin="$(jq -r '.source.sha256 // empty' "$state" 2>/dev/null)" || pin=""
             if [[ -z "$pin" ]]; then rc=1; continue; fi
@@ -22134,8 +22135,7 @@ _restore_death_core() {
     fi
     # Resolve every name against ALL listed rows; one bad name refuses everything.
     local pn sess hits hit_n picked_json bad="" li
-    local -a listed=() death_chosen=()
-    listed=(${_DR_NAMES[@]+"${_DR_NAMES[@]}"})
+    local -a death_chosen=()
     for pn in "${picks[@]}"; do
         hits=(); hit_n=0; li=-1
         for (( i = 0; i < ${#_DR_NAMES[@]}; i++ )); do
