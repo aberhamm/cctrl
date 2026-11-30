@@ -13874,85 +13874,23 @@ _peer_cmd_gc() {
                   | select(($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older))
                 ]
             ' <<< "$messages")"
-            if [[ -z "$eligible" ]] || ! count="$(jq -r 'length' <<< "$eligible")" || [[ ! "$count" =~ ^[0-9]+$ ]]; then
-                error="could not select the messages to archive (jq failed); nothing was changed"
-                rc=1
-            elif [[ "$dry_run" != "true" && "$count" -gt 0 ]]; then
-                # Any doubt leaves the store as it was. The archive only ever
-                # gains rows: once a row is in the archive it stays there, even
-                # when the store rewrite fails (a copy in both files is harmless,
-                # a row in neither is not). A later gc skips ids the archive
-                # already holds, so repeats do not grow it.
-                local arch_lines arch_bytes arch_before=0 arch_after total remaining_len skip new_rows new_count moved_ids appended=false
+            count="$(jq -r 'length' <<< "$eligible")"
+            if [[ "$dry_run" != "true" && "$count" -gt 0 ]]; then
                 _cctrl_data_mkdir "$(dirname "$archive_file")"
-                if [[ -s "$archive_file" && "$(tail -c 1 "$archive_file" | od -An -tx1 | tr -d ' \n')" != "0a" ]]; then
-                    error="the archive ends in a partial line (an interrupted write or a hand edit), so nothing was archived: $archive_file. Remove that last line, or end it with a newline, then run gc again."
-                    rc=1
-                elif ! skip="$(if [[ -e "$archive_file" ]]; then jq -Rn '[inputs | try (fromjson | .id | select(type == "string")) catch empty]' "$archive_file"; else echo '[]'; fi)" \
-                    || ! new_rows="$(jq -c --argjson skip "$skip" '[.[] | select((.id as $i | $skip | index($i)) == null)]' <<< "$eligible")" \
-                    || [[ -z "$new_rows" ]] \
-                    || ! new_count="$(jq -r 'length' <<< "$new_rows")" || [[ ! "$new_count" =~ ^[0-9]+$ ]] \
-                    || ! moved_ids="$(jq -c '[.[].id]' <<< "$eligible")" || [[ -z "$moved_ids" ]]; then
-                    error="could not compare the messages with the archive (jq failed); nothing was changed"
+                if ! { jq -c '.[]' <<< "$eligible" >> "$archive_file"; } 2>/dev/null; then
+                    error="failed to append archive: $archive_file"
                     rc=1
                 else
-                    if [[ "$new_count" -gt 0 ]]; then
-                        # Render the rows and parse them back: every row must be
-                        # whole and the set must equal what was selected.
-                        if ! arch_lines="$(jq -c '.[]' <<< "$new_rows")" || [[ -z "$arch_lines" ]] \
-                            || [[ "$(jq -c -s '.' <<< "$arch_lines" 2>/dev/null)" != "$new_rows" ]]; then
-                            error="could not render the messages for the archive (jq failed or cut a row); nothing was changed"
-                            rc=1
-                        elif arch_bytes="$(printf '%s\n' "$arch_lines" | wc -c | tr -d ' ')" \
-                            && [[ -e "$archive_file" ]] && ! arch_before="$(wc -c < "$archive_file" | tr -d ' ')"; then
-                            error="could not read the size of the archive; nothing was changed: $archive_file"
-                            rc=1
-                        elif ! { printf '%s\n' "$arch_lines" >> "$archive_file"; } 2>/dev/null; then
-                            error="failed to append archive: $archive_file"
-                            rc=1
-                            appended=true
-                        else
-                            arch_after="$(wc -c < "$archive_file" 2>/dev/null | tr -d ' ')"
-                            if [[ "$arch_after" != "$((arch_before + arch_bytes))" ]] \
-                                || [[ "$(tail -c "$arch_bytes" "$archive_file")" != "$arch_lines" ]]; then
-                                error="the archive does not hold the messages after the append; the mailbox was not changed: $archive_file"
-                                rc=1
-                                appended=true
-                            fi
-                        fi
-                        if [[ $rc -ne 0 && "$appended" == "true" && -e "$archive_file" && "$arch_before" =~ ^[0-9]+$ ]]; then
-                            # The store has not been rewritten yet. Cut the archive
-                            # back only after re-reading the store and finding every
-                            # moved row still in it.
-                            if jq -e -s --argjson ids "$moved_ids" '[.[].id] as $s | all($ids[]; . as $i | ($s | index($i)) != null)' "$MESSAGES_FILE" >/dev/null 2>&1 \
-                                && python3 -c 'import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))' "$archive_file" "$arch_before" 2>/dev/null; then
-                                :
-                            else
-                                error="$error (the archive may hold a partial copy of the messages; the mailbox still has them)"
-                            fi
-                        fi
-                    fi
-                    if [[ $rc -eq 0 ]]; then
-                        total="$(jq -r 'length' <<< "$messages")" || total=""
-                        remaining="$(jq -c --argjson statuses "$statuses" --argjson now "$now_epoch" --argjson older "$older_seconds" '
-                            [ .[]
-                              | .status as $status
-                              | ((.acked_at // .delivered_at // .updated_at // .created_at // "") | try fromdateiso8601 catch null) as $seen
-                              | select((($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older)) | not)
-                            ]
-                        ' <<< "$messages")" || remaining=""
-                        remaining_len=""
-                        [[ -z "$remaining" ]] || remaining_len="$(jq -r 'length' <<< "$remaining")" || remaining_len=""
-                        if [[ ! "$total" =~ ^[0-9]+$ || ! "$remaining_len" =~ ^[0-9]+$ ]] || (( remaining_len + count != total )); then
-                            error="could not compute the remaining mailbox (jq failed); nothing was changed"
-                            rc=1
-                        elif ! _mailbox_rewrite_json_locked "$remaining"; then
-                            # No rollback: the rows stay in the archive, and the
-                            # next gc drops them from the store without copying
-                            # them again.
-                            error="failed to rewrite mailbox: $MESSAGES_FILE (the messages are in the archive; run gc again)"
-                            rc=1
-                        fi
+                    remaining="$(jq -c --argjson statuses "$statuses" --argjson now "$now_epoch" --argjson older "$older_seconds" '
+                        [ .[]
+                          | .status as $status
+                          | ((.acked_at // .delivered_at // .updated_at // .created_at // "") | try fromdateiso8601 catch null) as $seen
+                          | select((($statuses | index($status)) and $seen != null and (($now - ($seen | floor)) >= $older)) | not)
+                        ]
+                    ' <<< "$messages")"
+                    if ! _mailbox_rewrite_json_locked "$remaining"; then
+                        error="failed to rewrite mailbox: $MESSAGES_FILE"
+                        rc=1
                     fi
                 fi
             fi
