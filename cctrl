@@ -21022,6 +21022,8 @@ _restore_settle_row() { # row_json phase attempt: launch, note it in the boot st
     return 0
 }
 
+unset _RESTORE_EXACT_HOST_TAG  # private cache for _restore_exact_match; never taken from the environment
+
 _restore_exact_match() { # NAME SESSION: does NAME name SESSION as a whole? (case-sensitive)
     # True for the full tmux name, the name without TMUX--, or the name without
     # TMUX--<tag>--, where <tag> is this host's device tag or a tag cctrl knows
@@ -21034,6 +21036,7 @@ _restore_exact_match() { # NAME SESSION: does NAME name SESSION as a whole? (cas
     if [[ "$sess" == TMUX--*"--$name" ]]; then
         tag="${sess#TMUX--}"; tag="${tag%"--$name"}"
         [[ -n "${_RESTORE_EXACT_HOST_TAG+x}" ]] || _RESTORE_EXACT_HOST_TAG="$(_device_tag 2>/dev/null || true)"
+        [[ -n "$tag" ]] || return 1  # an empty tag (TMUX----NAME) is no tag
         if [[ "$tag" == "$_RESTORE_EXACT_HOST_TAG" ]] || _launch_known_device_tag "$tag"; then return 0; fi
     fi
     return 1
@@ -21498,7 +21501,7 @@ _session_restore_core() {
                 echo "Plan or execute ownership-aware tmux resumes. Provider-managed tasks are never relaunched."
                 echo "A conflict or ambiguous row is skipped on its own; the other rows still restore. Every row is attempted before the exit code is chosen."
                 echo "--only PATTERN matches a substring of the name, label, purpose or cwd. --only-exact NAME matches a whole session name: the full tmux name, or that name without its TMUX-- or TMUX--<tag>-- prefix (<tag> known on this host)"
-                echo "  (case-sensitive; a --N suffix is part of the name, so 'web' does not match 'web--2'; a bare name matches the row of every host tag). Both flags together are a union."
+                echo "  (case-sensitive; a --N suffix is part of the name, so 'web' does not match 'web--2'; a bare name matches the row of every known host tag). Both flags together are a union."
                 echo "  An --only-exact NAME that matches no row refuses the run (exit 64, nothing launched). A summary lists the rows left deferred (live ceiling, --limit, timeout)."
                 echo "--from pre-boot reads the newest complete snapshot with live sessions captured before this boot (max age CCTRL_RESTORE_BOOT_MAX_AGE, default 7 days)."
                 echo "  --boot        boot-time restore: implies --yes and --from pre-boot; only sessions live before the boot; fleet manager first; waits on load/memory gates; 45 min cap; exit 0 complete, 75 partial or locked (read outcome)"

@@ -20263,11 +20263,19 @@ test_restore_only_exact_matches_whole_names() {
 test_restore_only_exact_unknown_tag_is_not_stripped() {
     local dir="$TMPDIR/restore-only-exact-tags" out rc=0
     _restore_fixture "$dir"
-    _restore_add_named_rows "$dir" TMUX--ms--portal TMUX--web--portal TMUX--portal TMUX--portal--2 TMUX--a--b--c
+    _restore_add_named_rows "$dir" TMUX--ms--portal TMUX--web--portal TMUX--portal TMUX--portal--2 TMUX--a--b--c TMUX--ms--portal--2 TMUX----portal
     # The first segment is stripped only when it is a known tag (ms, mbp, hosts.json, this host's tag).
     out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "portal failed: $out"
     [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal"]' ]] \
         || fail "portal must not match a row under an unknown tag: $(_restore_planned_names "$out")"
+    # An empty tag is no tag: with no host tag, portal must not reach TMUX----portal.
+    out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG='' _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "no host tag failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal"]' ]] \
+        || fail "an empty tag must not match (no host tag): $(_restore_planned_names "$out")"
+    # An inherited variable of the cache's name must not stand in for the host tag.
+    out="$(_RESTORE_EXACT_HOST_TAG=web CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact portal --dry-run --json)" || fail "inherited var failed: $out"
+    [[ "$(_restore_planned_names "$out")" == '["TMUX--ms--portal","TMUX--portal"]' ]] \
+        || fail "an inherited _RESTORE_EXACT_HOST_TAG must be ignored: $(_restore_planned_names "$out")"
     # A sequence suffix alone is not a name, and a name is not the tail of a longer one.
     rc=0; out="$(CCTRL_HOST_PREFIX='' CCTRL_DEVICE_TAG=ms _restore_run "$dir" --only-exact 2 --dry-run --json 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 64 ]] || fail "NAME 2 must match nothing (rc=$rc): $(_restore_planned_names "$out")"
@@ -20318,6 +20326,7 @@ test_restore_only_exact_every_flag_path_knows_it() {
     _restore_fixture "$dir"
     help="$("$ROOT/cctrl" session restore --help)"
     assert_contains "$help" "--only-exact NAME"
+    assert_not_contains "$help" "every host tag"
     assert_contains "$("$ROOT/cctrl" session --help 2>&1; "$ROOT/cctrl" --help 2>&1)" "--only-exact NAME"
     assert_contains "$(cat "$ROOT/completions/_cctrl")" "--only-exact["
     # --background forwards it to the detached run, value and all.
@@ -20355,7 +20364,7 @@ test_restore_summary_names_deferred_rows() {
     [[ "$rc" -eq 75 ]] || fail "25 rows with --limit 3 must be partial (75), got $rc"
     [[ "$(_restore_spawn_count "$dir")" -eq 3 ]] || fail "expected 3 spawns, got $(_restore_spawn_count "$dir")"
     assert_contains "$out" "deferred=22"
-    line="$(grep '^Deferred' <<< "$out")"
+    line="$(grep '^Deferred' <<< "$out" || true)"
     [[ -n "$line" ]] || fail "no Deferred line in the summary: $out"
     listed="$(sed -e 's/^[^:]*: //' <<< "$line" | tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' | sort)"
     local expected
@@ -20371,8 +20380,15 @@ $expected"
     # Nothing launched at all (--limit 0) still names every deferred row.
     : > "$dir/launch.log"; rc=0
     out="$(_restore_run "$dir" --limit 0 --yes 2>/dev/null)" || rc=$?
-    line="$(grep '^Deferred' <<< "$out")"
-    [[ -n "$line" && "$(sed -e 's/^[^:]*: //' <<< "$line" | tr ',' '\n' | wc -l | tr -d ' ')" -eq 25 ]] || fail "--limit 0 must name all 25 rows: $out"
+    line="$(grep '^Deferred' <<< "$out" || true)"
+    [[ -n "$line" ]] || fail "--limit 0 printed no Deferred line: $out"
+    listed="$(sed -e 's/^[^:]*: //' <<< "$line" | tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' | sort)"
+    expected="$(jq -r '.tasks[] | select(.provider_task_id != null and .tmux_session != "TMUX--nullconv") | .tmux_session' "$dir/snapshots/latest.json" | sort)"
+    [[ "$(wc -l <<< "$expected" | tr -d ' ')" -eq 25 && "$listed" == "$expected" ]] || fail "--limit 0 must name all 25 rows.
+listed:
+$listed
+expected:
+$expected"
     # --json keeps stdout a single document; --quiet prints nothing of this.
     rc=0; : > "$dir/launch.log"
     out="$(_restore_run "$dir" --limit 3 --yes --json 2>/dev/null)" || rc=$?
@@ -20386,7 +20402,7 @@ $expected"
     _restore_sleep_stub "$bdir" 'exit 0'
     rc=0; out="$(CCTRL_FAKE_LOAD1=90 CCTRL_RESTORE_TIMEOUT=60 CCTRL_RESTORE_GATE_POLL=30 _restore_boot_run "$bdir" 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 75 ]] || fail "boot timeout must be 75, got $rc"
-    line="$(grep '^Deferred' <<< "$out")"
+    line="$(grep '^Deferred' <<< "$out" || true)"
     [[ -n "$line" ]] || fail "run-time deferrals are not named: $out"
     for n in TMUX--cctrl TMUX--homelab TMUX--codexproj TMUX--bigone; do assert_contains "$line" "$n"; done
     echo "ok: the restore summary names every deferred row and how to restore it"
