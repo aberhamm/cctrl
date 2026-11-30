@@ -1338,7 +1338,27 @@ def _record_files(metadata_dir: str | None, name: str | None) -> list[Path]:
     return out
 
 
-def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, projects: list[str]) -> str | None:
+def codex_rollout_mtime(thread_id: str | None, codex_dir: str | None) -> float | None:
+    """Newest mtime of a Codex rollout file for the thread, or None."""
+    if not thread_id or not codex_dir or "/" in thread_id or thread_id in (".", ".."):
+        return None
+    root = Path(codex_dir)
+    best: float | None = None
+    for pattern in ("sessions/*/*/*/rollout-*-" + thread_id + ".jsonl", "archived_sessions/rollout-*-" + thread_id + ".jsonl"):
+        try:
+            for path in root.glob(pattern):
+                try:
+                    m = path.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or m > best:
+                    best = m
+        except OSError:
+            continue
+    return best
+
+
+def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, projects: list[str], codex_dir: str | None = None) -> str | None:
     """Why a session counts as touched after the server died, or None."""
     for path in _record_files(metadata_dir, task.get("tmux_session")):
         try:
@@ -1349,6 +1369,10 @@ def death_touched(task: dict[str, Any], since: int, metadata_dir: str | None, pr
     stat = transcript_stat(task.get("provider_task_id"), projects)
     if stat is not None and stat[0] > since:
         return "its transcript changed after the server died"
+    if task.get("provider") == "codex":
+        m = codex_rollout_mtime(task.get("provider_task_id"), codex_dir)
+        if m is not None and m > since:
+            return "its Codex rollout changed after the server died"
     return None
 
 
@@ -1411,7 +1435,7 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
             elif not ok:
                 row["reason"] = str(pr.get("reason") or "not restorable")
             else:
-                touched = death_touched(task, since, args.metadata_dir, list(args.claude_projects_dir or []))
+                touched = death_touched(task, since, args.metadata_dir, list(args.claude_projects_dir or []), getattr(args, "codex_dir", None))
                 if touched:
                     row["reason"] = f"touched since the server died: {touched}"
                     row["state"] += ":touched"
@@ -1444,7 +1468,7 @@ def death_cmd(args: argparse.Namespace) -> int:
 
 def death_touched_cmd(args: argparse.Namespace) -> int:
     row = json.loads(args.row)
-    reason = death_touched(row, int(args.since), args.metadata_dir, list(args.claude_projects_dir or []))
+    reason = death_touched(row, int(args.since), args.metadata_dir, list(args.claude_projects_dir or []), args.codex_dir)
     print(reason or "")
     return 0
 
@@ -1505,6 +1529,7 @@ def main() -> int:
     rws.add_argument("--state", default="")
     rws.add_argument("--metadata-dir", default="")
     rws.add_argument("--claude-projects-dir", action="append", default=[])
+    rws.add_argument("--codex-dir")
     rws.add_argument("--plan-digest", default="")
     rws.add_argument("--now", required=True)
     death_parser.set_defaults(func=death_cmd)
@@ -1513,6 +1538,7 @@ def main() -> int:
     touched_parser.add_argument("--since", required=True)
     touched_parser.add_argument("--metadata-dir", default="")
     touched_parser.add_argument("--claude-projects-dir", action="append", default=[])
+    touched_parser.add_argument("--codex-dir")
     touched_parser.set_defaults(func=death_touched_cmd)
     args = parser.parse_args()
     try:

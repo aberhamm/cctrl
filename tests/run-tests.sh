@@ -20018,7 +20018,7 @@ _restore_run() {
         CCTRL_RESTORE_CATALOGUE_FILE="${SR_CATALOGUE-$dir/catalogue.json}" \
         CCTRL_RESTORE_PROCESS_FILE="$dir/process.json" \
         CCTRL_CLAUDE_SESSIONS_DIR="$dir/claude-sessions" \
-        CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" \
+        CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" CODEX_HOME="$dir/codex-home" \
         CCTRL_RESTORE_LAUNCH_LOG="$dir/launch.log" \
         CCTRL_FAKE_MEM_FREE_PCT="${CCTRL_FAKE_MEM_FREE_PCT-80}" CCTRL_FAKE_SWAP_MB="${CCTRL_FAKE_SWAP_MB:-0}" \
         CCTRL_FAKE_LOAD1="${CCTRL_FAKE_LOAD1-1}" CCTRL_FAKE_COMPRESSED_PCT="${CCTRL_FAKE_COMPRESSED_PCT-1}" CCTRL_FAKE_SWAPINS="${CCTRL_FAKE_SWAPINS-0}" \
@@ -20061,7 +20061,7 @@ _death_run() {
         CCTRL_RESTORE_PROCESS_FILE="$dir/process.json" \
         CCTRL_FAKE_SERVER_IDENTITY_FILE="${SR_SERVERS:-$dir/servers-now.json}" CCTRL_FAKE_BOOT_UUID="${SR_BOOT:-boot-aaaa}" \
         CCTRL_CLAUDE_SESSIONS_DIR="$dir/claude-sessions" CCTRL_CLAUDE_PROJECTS_DIR="$dir/claude-projects" \
-        CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" \
+        CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" CODEX_HOME="$dir/codex-home" \
         CCTRL_RESTORE_LAUNCH_LOG="$dir/launch.log" \
         CCTRL_FAKE_MEM_FREE_PCT="${CCTRL_FAKE_MEM_FREE_PCT-80}" CCTRL_FAKE_SWAP_MB="${CCTRL_FAKE_SWAP_MB:-0}" \
         CCTRL_FAKE_LOAD1="${CCTRL_FAKE_LOAD1-1}" CCTRL_FAKE_COMPRESSED_PCT="${CCTRL_FAKE_COMPRESSED_PCT-1}" CCTRL_FAKE_SWAPINS="${CCTRL_FAKE_SWAPINS-0}" \
@@ -20476,6 +20476,21 @@ test_death_a_session_used_on_a_middle_server_is_touched() {
     rc=0; out="$(_death_pick "$dir" TMUX--homelab --death "$key")" || rc=$?
     _death_expect middle-server 64 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a session used on a middle server launched"
+}
+
+test_death_a_codex_session_used_after_the_death_is_touched() {
+    # A Codex thread keeps no Claude transcript: its rollout file is the evidence.
+    local dir="$TMPDIR/death-codex" out rc=0 ns before after
+    _death_fixture "$dir"
+    out="$(_death_run "$dir" </dev/null 2>&1)" || true
+    grep -q "TMUX--codexproj" <<< "$out" || fail "fixture invalid: no codex row listed: $out"
+    grep "TMUX--codexproj" <<< "$out" | grep -q "touched" && fail "fixture invalid: codex row already touched: $out"
+    ns="$(cat "$dir/new-start")"
+    mkdir -p "$dir/codex-home/sessions/2026/08/05"
+    : > "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl"
+    _death_touch_at "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl" $(( ns + 30 ))
+    out="$(_death_run "$dir" </dev/null 2>&1)" || true
+    grep "TMUX--codexproj" <<< "$out" | grep -q "touched since the server died: its Codex rollout changed" || fail "a codex rollout newer than the death must make the row touched: $out"
 }
 
 test_death_a_list_is_void_when_another_server_takes_over() {

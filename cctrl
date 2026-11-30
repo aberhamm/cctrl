@@ -21195,7 +21195,7 @@ _restore_do_row() {
             return 0
         fi
         touched_why="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death-touched --row "$row" --since "$_RS_DEATH_SINCE" \
-            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" 2>/dev/null || echo "touched check failed")"
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" 2>/dev/null || echo "touched check failed")"
         if [[ -n "$touched_why" ]]; then
             _RR_RESULT=skipped; _RS_EXTRA_ATTENTION=$(( _RS_EXTRA_ATTENTION + 1 ))
             echo "Skipping restore of ${recorded:-$resume}: touched since the server died ($touched_why)" >&2
@@ -21838,7 +21838,7 @@ _restore_death_core() {
         _scratch_rm "$scratch"; return 69
     fi
     python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
-        --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" 2>"$scratch/py.err" || rc=$?
+        --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" 2>"$scratch/py.err" || rc=$?
     if (( rc != 0 )) || ! jq -e '.rows | type == "array"' "$rowsf" >/dev/null 2>&1; then
         echo "cctrl: restore --after-server-death: the row helper failed: $(head -c 300 "$scratch/py.err" 2>/dev/null)" >&2
         _scratch_rm "$scratch"; return 1
@@ -21879,7 +21879,7 @@ _restore_death_core() {
         fi
         launching=true; plan_digest="$(jq -r '.digest' "$rowsf")"
         python3 "$SCRIPT_DIR/lib/snapshot_restore.py" death rows --decision "$dec" --plan "$planf" --state "$state_file" \
-            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" || true
+            --metadata-dir "$SESSION_METADATA_DIR" --claude-projects-dir "$CLAUDE_PROJECTS_DIR" --codex-dir "$CODEX_DIR" --plan-digest "$plan_digest" --now "$now" > "$rowsf" || true
         if [[ "$_RS_HAVE_LOCK" != true ]]; then
             _RS_TIMEOUT="${CCTRL_RESTORE_TIMEOUT:-2700}"; [[ "$_RS_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_TIMEOUT=2700
             _RS_LOCK_MAX_AGE=$(( _RS_TIMEOUT + 600 ))
