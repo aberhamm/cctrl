@@ -1143,6 +1143,11 @@ class CliProcessTests(unittest.TestCase):
         mid = str(uuid.uuid4())
         first = json.loads(self.raw("send", "claude:" + sid, "--json", "--id", mid, "--", "once").stdout)
         again = json.loads(self.raw("send", "claude:" + sid, "--json", "--id", mid, "--", "once").stdout)
+        # A send with no bridge enabled starts this thread's own daemon. Hand its
+        # row to tearDown, which stops it before the temp dir is removed; left
+        # running, the daemon still wrote into ledger/ while cleanup() walked it
+        # (OSError: Directory not empty).
+        self.rows.append(bridge.Store(self.root / "ledger").endpoint(self.me()))
         self.assertEqual(first["mailbox_id"], again["mailbox_id"])
         self.assertEqual(1, len(self.mailbox_messages()))
 
