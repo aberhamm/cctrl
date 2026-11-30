@@ -14669,6 +14669,7 @@ h="\$(printf '%s' "\$sig" | cksum | cut -d' ' -f1)"
 [[ -z "\${JQ_SHIM_LOG:-}" ]] || printf '%s\\t%s\\n' "\$h" "\$(printf '%s' "\$sig" | tr '\\n' ' ')" >> "\$JQ_SHIM_LOG"
 if [[ -n "\${JQ_FAIL_HASH:-}" && "\$h" == "\$JQ_FAIL_HASH" ]]; then exit 5; fi
 if [[ -n "\${JQ_TRUNCATE:-}" && "\$sig" == \$'-c\\n.[]\\n' ]]; then "$real_jq" "\$@" | head -n 1; exit 0; fi
+if [[ -n "\${JQ_EMPTY:-}" && "\$sig" == \$'-c\\n.[]\\n' ]]; then exit 0; fi
 exec "$real_jq" "\$@"
 SH
     chmod +x "$bin/jq"
@@ -14787,6 +14788,132 @@ _jqfail_run() { # what mode data bin pybin log fail-hash -> runs one command und
         send)
             PATH="$path" JQ_SHIM_LOG="$log" JQ_FAIL_HASH="$hash" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s3 --no-deliver --json -- body3 ;;
     esac
+}
+
+_failing_rewrite_bin() { # bin-dir -> python3 (mailbox.py rewrite) and mv that fail, so every rewrite fails
+    local bin="$1" real_py
+    mkdir -p "$bin"
+    real_py="$(command -v python3)"
+    cat > "$bin/python3" <<SH
+#!/bin/bash
+if [[ "\${2:-}" == "rewrite" && "\$1" == */lib/mailbox.py ]]; then exit 1; fi
+exec "$real_py" "\$@"
+SH
+    printf '#!/bin/bash\nexit 1\n' > "$bin/mv"
+    chmod +x "$bin/python3" "$bin/mv"
+}
+
+test_peer_ack_reports_failures_instead_of_success() {
+    # A failed rewrite, or a jq that cannot say whether the ack changed anything,
+    # must not read as "Acked": rc 1, a line on stderr, the row stays delivered.
+    local data="$TMPDIR/ack-fail" bin="$TMPDIR/ack-fail-bin" jbin="$TMPDIR/ack-fail-jq" log="$TMPDIR/ack-fail.log"
+    local out rc id sig before
+    _failing_rewrite_bin "$bin"
+    _jqfail_shim "$jbin"
+    _drain_setup "$data" 1
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    id="$(jq -r '.id' "$data/messages.jsonl")"
+    before="$(cat "$data/messages.jsonl")"
+    rc=0
+    out="$(PATH="$bin:$PATH" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$id" --as bob --json 2>"$TMPDIR/ack-fail.err")" || rc=$?
+    [[ "$rc" -eq 1 ]] || fail "ack with a failing rewrite must exit 1, got $rc: $out"
+    [[ "$out" != *'"acked"'* && "$out" != *'"status": "acked"'* ]] || fail "ack with a failing rewrite printed success: $out"
+    grep -q "could not record the ack" "$TMPDIR/ack-fail.err" || fail "ack with a failing rewrite must say why on stderr"
+    [[ "$(cat "$data/messages.jsonl")" == "$before" ]] || fail "ack with a failing rewrite changed the store"
+    # The jq that reads .changed fails: not a success either.
+    : > "$log"
+    PATH="$jbin:$PATH" JQ_SHIM_LOG="$log" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$id" --as bob --json >/dev/null 2>&1 || true
+    sig="$(grep -F -e '-r .changed ' "$log" | head -1 | cut -f1 || true)"
+    printf '%s\n' "$before" > "$data/messages.jsonl"
+    [[ -n "$sig" ]] || fail "ack: no jq call reads .changed"
+    rc=0
+    out="$(PATH="$jbin:$PATH" JQ_FAIL_HASH="$sig" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$id" --as bob --json 2>"$TMPDIR/ack-fail.err")" || rc=$?
+    [[ "$rc" -eq 1 ]] || fail "ack with a failing .changed jq must exit 1, got $rc: $out"
+    grep -q "not changed" "$TMPDIR/ack-fail.err" || fail "ack with a failing .changed jq must say what state the row has: $(cat "$TMPDIR/ack-fail.err")"
+    [[ "$(jq -r '.status' "$data/messages.jsonl")" == "delivered" ]] || fail "ack with a failing .changed jq must leave the row delivered"
+    rm -rf -- "$data" "$bin" "$jbin"
+    rm -f -- "$log" "$TMPDIR/ack-fail.err"
+    echo "ok: ack with a failed rewrite or a failed .changed jq exits 1 and leaves the row delivered"
+}
+
+test_peer_identity_jq_failure_stops_the_command() {
+    # A jq that fails while reading the peer's binding must not read as "no
+    # binding" (that switches the sender check off): ack exits non-zero and
+    # leaves the mail delivered; recv exits non-zero and leaves it queued.
+    local data="$TMPDIR/bind-fail" jbin="$TMPDIR/bind-fail-jq" pybin="$TMPDIR/bind-fail-py" log="$TMPDIR/bind-fail.log"
+    local out rc sig what rows want
+    _jqfail_shim "$jbin"
+    mkdir -p "$pybin"
+    _drain_setup "$data" 1
+    for what in ack recv-single; do
+        rm -rf -- "$data"; _drain_setup "$data" 1
+        : > "$log"
+        _jqfail_run "$what" helper "$data" "$jbin" "$pybin" "$log" "" >/dev/null 2>&1 || true
+        sig="$(grep -F 'provider_task_id != null or .external_identity != null' "$log" | head -1 | cut -f1 || true)"
+        [[ -n "$sig" ]] || fail "$what: no jq call reads the peer binding"
+        rm -rf -- "$data"; _drain_setup "$data" 1
+        rows="$(wc -l < "$data/messages.jsonl" | tr -d ' ')"
+        rc=0
+        out="$(_jqfail_run "$what" helper "$data" "$jbin" "$pybin" "$TMPDIR/bind-fail.log2" "$sig" 2>/dev/null)" || rc=$?
+        [[ "$rc" -ne 0 ]] || fail "$what: a failing binding jq must stop the command: $out"
+        [[ "$(wc -l < "$data/messages.jsonl" | tr -d ' ')" == "$rows" ]] || fail "$what: a failing binding jq still stored a message"
+        want=queued; [[ "$what" == ack ]] && want=delivered
+        [[ "$(jq -rs --arg w "$want" '[.[] | select(.status != $w)] | length' "$data/messages.jsonl")" -eq 0 ]] || fail "$what: a failing binding jq still changed mail"
+    done
+    rm -rf -- "$data" "$jbin" "$pybin"
+    rm -f -- "$log" "$TMPDIR/bind-fail.log2"
+    echo "ok: a failing binding jq stops ack and recv instead of skipping the sender check"
+}
+
+test_peer_gc_keeps_mail_on_any_doubt() {
+    # gc moves acked mail to the archive and drops it from the store. On any
+    # doubt (torn archive line, a jq that prints nothing, a failed rewrite, a
+    # jq that cannot select) it exits non-zero and leaves BOTH files as they were.
+    local data="$TMPDIR/gc-doubt" bin="$TMPDIR/gc-doubt-bin" jbin="$TMPDIR/gc-doubt-jq" pybin="$TMPDIR/gc-doubt-py"
+    local arch="$data/messages-archive.jsonl" store_before arch_before ids id out rc case_name
+    _failing_rewrite_bin "$bin"
+    _jqfail_shim "$jbin"
+    mkdir -p "$pybin"
+    mkdir -p "$data"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register carol >/dev/null
+    for id in 1 2; do
+        CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --subject "g$id" --no-deliver -- "b$id" >/dev/null 2>&1 || fail "gc doubt setup: send $id"
+    done
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:01Z "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    ids="$(jq -r '.id' "$data/messages.jsonl")"
+    # shellcheck disable=SC2086
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-01T00:00:02Z "$ROOT/cctrl" peer ack $ids --as bob >/dev/null
+    store_before="$(cat "$data/messages.jsonl")"
+    [[ "$(jq -rs '[.[] | select(.status == "acked")] | length' "$data/messages.jsonl")" -eq 2 ]] || fail "gc doubt setup: two acked rows expected"
+    for case_name in torn-archive empty-jq failed-rewrite; do
+        case "$case_name" in
+            torn-archive) printf '{"id":"old-1"}\n{"id":"par' > "$arch" ;;
+            *) printf '{"id":"old-1"}\n' > "$arch" ;;
+        esac
+        arch_before="$(cat "$arch")"
+        rc=0
+        case "$case_name" in
+            torn-archive) out="$(CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1)" || rc=$? ;;
+            empty-jq) out="$(PATH="$jbin:$PATH" JQ_EMPTY=1 CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1)" || rc=$? ;;
+            failed-rewrite) out="$(PATH="$bin:$PATH" CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json 2>&1)" || rc=$? ;;
+        esac
+        [[ "$rc" -ne 0 ]] || fail "gc ($case_name) must exit non-zero: $out"
+        jq -e '.ok == false' <<< "$out" >/dev/null 2>&1 || fail "gc ($case_name) must report ok:false: $out"
+        [[ "$(cat "$data/messages.jsonl")" == "$store_before" ]] || fail "gc ($case_name) changed the store"
+        [[ "$(cat "$arch")" == "$arch_before" ]] || fail "gc ($case_name) changed the archive"
+        cmp -s <(printf '%s\n' "$arch_before") "$arch" || cmp -s <(printf '%s' "$arch_before") "$arch" || fail "gc ($case_name) changed the archive bytes"
+    done
+    # With nothing wrong, every moved row is in the archive and gone from the store.
+    printf '{"id":"old-1"}\n' > "$arch"
+    CCTRL_DATA_DIR="$data" CCTRL_NOW_UTC=2026-06-13T00:00:00Z "$ROOT/cctrl" peer gc --older-than 7d --status acked --json >/dev/null || fail "gc on a clean archive failed"
+    for id in $ids; do
+        grep -qF "\"id\":\"$id\"" "$arch" || fail "gc: $id is not in the archive"
+        grep -qF "$id" "$data/messages.jsonl" && fail "gc: $id is still in the store"
+    done
+    [[ "$(wc -l < "$arch" | tr -d ' ')" -eq 3 ]] || fail "gc: the archive must hold the old line plus the two moved rows"
+    rm -rf -- "$data" "$bin" "$jbin" "$pybin"
+    echo "ok: peer gc leaves store and archive untouched on a torn archive, a silent jq or a failed rewrite; a clean run archives before it drops"
 }
 
 test_peer_recv_single_stamps_and_prints_the_ack_command() {
