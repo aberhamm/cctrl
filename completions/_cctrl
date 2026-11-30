@@ -476,7 +476,7 @@ _cctrl() {
                     'doctor:Check peer messaging health'
                     'mcp:Run stdio MCP peer messaging server'
                     'show:Show a mailbox message'
-                    'ack:Acknowledge a delivered message'
+                    'ack:Acknowledge delivered messages by id or batch token'
                     'help:Show peer help'
                 )
                 _describe "peer commands" peer_cmds
@@ -605,10 +605,18 @@ _cctrl() {
                             '--json[Machine-readable output]' \
                             '--exit-on-empty[Exit 2 when no queued or delivered messages are available]'
                         ;;
+                    ack)
+                        _arguments \
+                            '--as[Peer identity]:peer:_cctrl_peers' \
+                            '--batch[Ack exactly the mail one recv delivered (its ack_token)]:token:' \
+                            '--json[Machine-readable output]'
+                        ;;
                     recv)
                         _arguments \
                             '--as[Peer identity]:peer:_cctrl_peers' \
                             '--status[Status filter]:status:(queued delivered)' \
+                            '--all[Receive every queued message]' \
+                            '--limit[Receive at most N messages]:count:' \
                             '--json[Machine-readable output]' \
                             '--exit-on-empty[Exit 2 when no message is available]'
                         ;;

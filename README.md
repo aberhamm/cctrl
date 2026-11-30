@@ -1740,8 +1740,9 @@ cctrl peer outbox --as orchestrator --json  # messages sent by orchestrator
 cctrl peer show msg_20260608_070000_abc123 --json
 cctrl peer show msg_20260608_070000_abc123 --as comet --json   # only if comet sent or received it
 cctrl peer ack msg_20260608_070000_abc123 --as comet --json
-cctrl peer ack --all --as comet --json      # ack every delivered message
-cctrl peer ack ID1 ID2 --as comet --json    # per-id {acked, noop, errors}
+cctrl peer ack ID1 ID2 --as comet --json    # per-id {acked, noop, blocked, errors}
+cctrl peer ack --batch TOKEN --as comet --json   # ack exactly the mail the recv that printed TOKEN delivered
+cctrl peer ack --all --as comet            # refused: acks nothing, exit 64, lists what waits
 ```
 
 Plain `recv` returns empty once nothing is queued: it never re-returns
@@ -1825,7 +1826,8 @@ export CCTRL_PEER=comet
 if cctrl peer check --json --exit-on-empty >/tmp/cctrl-check.json; then
   batch="$(cctrl peer recv --all --json)"     # every queued message, oldest first
   printf '%s\n' "$batch" | jq -r '.messages[].body'   # handle each body
-  cctrl peer ack --all --json >/dev/null       # ack everything delivered
+  tok="$(printf '%s\n' "$batch" | jq -r '.ack_token')"
+  cctrl peer ack --batch "$tok" --json >/dev/null   # ack exactly the mail that recv delivered, after handling it
 elif [ "$?" -eq 2 ]; then
   : # no queued or delivered-unacked messages
 fi
@@ -1902,8 +1904,19 @@ claims a mode.
 The nudge format is constant:
 
 ```text
-[cctrl] N new peer message(s) for comet. Read them all: cctrl peer recv --all --as comet --json ; then ack what you handled: cctrl peer ack --all --as comet  (or: cctrl peer ack <id> <id> ... --as comet)
+[cctrl] N new peer message(s) for comet. Read them all: cctrl peer recv --all --as comet --json ; then ack only what you read and handled: cctrl peer ack <id> <id> ... --as comet  (or: cctrl peer ack --batch <ack_token from that recv> --as comet)
 ```
+
+`recv` prints an `ack_token` (JSON field `ack_token`; the human output ends with the
+ready command) and stores it on every message that call delivered. `ack --batch
+TOKEN` acks exactly those messages, never mail delivered later; a token that is
+unknown or belongs to another peer exits 64. A bare `ack --all` acks nothing: it
+exits 64 and lists id, sender, subject and delivered time of what waits, with a
+`cctrl peer show ID` hint, because "delivered" only means a recv marked the mail,
+not that anyone read it. `ack` also refuses mail addressed to an earlier session
+of a recycled name: by id it exits 64; in a batch it acks the valid ids and lists
+the rest under `blocked`, exit 0 (they stay delivered). Do not chain an ack
+behind a recv whose output you did not read.
 
 ### Peer doorbell (Stop hook, plan 108)
 

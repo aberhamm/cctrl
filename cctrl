@@ -10994,12 +10994,47 @@ _peer_cmd_show() {
     fi
 }
 
+# Bare `ack --all`: acks nothing. Lists what waits (id, from, subject,
+# delivered_at) so the caller can read it (`peer show ID`) and ack by id or by the
+# recv batch token. Read-only; the caller returns 64.
+_peer_ack_refuse_all() { # IDENTITY JSON
+    local identity="$1" json="$2" waiting guard text
+    guard="$(_peer_guard_defs)"
+    waiting='[]'
+    if _mailbox_read_json_or_error "$json"; then
+        waiting="$(jq -c --arg who "$identity" --arg peer "${MAILBOX_RESOLVED_PEER_CREATED:-}" --arg provider "${MAILBOX_RESOLVED_PROVIDER_ID:-}" "$guard"'
+            [ .[] | select(.to == $who and .status == "delivered" and deliverable_provider($peer;$provider))
+              | {id, from: (.from // ""), subject: (.subject // ""), delivered_at: (.delivered_at // .updated_at // "")} ]
+        ' <<< "$MAILBOX_MESSAGES")" || waiting='[]'
+    fi
+    text="Bare 'ack --all' acks nothing: delivered only means a recv marked the mail, not that you read it. Ack by id (cctrl peer ack ID [ID...] --as $identity) or by the batch token your recv printed (cctrl peer ack --batch TOKEN --as $identity). Read one first: cctrl peer show ID --as $identity."
+    if $json; then
+        jq -n --arg m "$text" --argjson w "$waiting" '{ok:false,
+            error:{code:"validation",
+                   message:($m + (if ($w | length) == 0 then " Nothing is waiting."
+                     else " Waiting: " + ([$w[] | "\(.id) (from \(.from), \"\(.subject | gsub("[\\n\\r\\t]"; " ") | .[:60])\", delivered \(.delivered_at))"] | join("; ")) end))},
+            waiting:$w}'
+    else
+        echo -e "${RED}$text${RESET}" >&2
+        if [[ "$(jq -r 'length' <<< "$waiting")" -eq 0 ]]; then
+            echo "Nothing is waiting (no delivered, unacked mail for $identity)." >&2
+        else
+            echo "Waiting ($(jq -r 'length' <<< "$waiting")):" >&2
+            jq -r '.[] | "  \(.id)  from \(.from)  \(.subject | gsub("[\\n\\r\\t]"; " ") | .[:80])  delivered \(.delivered_at)  (cctrl peer show \(.id))"' <<< "$waiting" >&2
+        fi
+    fi
+}
+
 _peer_cmd_ack() {
-    # Plan 108 drain fix: `ack <id> [<id>...]` or `ack --all`. A single id keeps
-    # the original {message,status} contract (and its rc 64 on any refusal); a
-    # batch reports per-id outcomes {acked,noop,errors} and acks every valid id
-    # even when another one is refused (partial success, rc 64).
-    local as_identity="" json=false all=false identity messages now rc=0 batch_json="" updated
+    # `ack <id> [<id>...]` or `ack --batch TOKEN`. A single id keeps the original
+    # {message,status} contract (and its rc 64 on any refusal); a batch reports
+    # per-id outcomes {acked,noop,blocked,errors} and acks every valid id even
+    # when another one is refused (partial success, rc 64; rows blocked by the
+    # addressee guard are listed and left delivered, rc 0). TOKEN is the
+    # ack_token a recv printed: it names exactly the mail that call delivered.
+    # A bare `--all` acks nothing: it lists what waits and exits 64, because
+    # "delivered" only means a recv marked it, not that anyone read it.
+    local as_identity="" json=false all=false token="" identity messages now rc=0 batch_json="" updated
     local -a ids=()
     _arg_has_json "$@" && json=true
     while [[ $# -gt 0 ]]; do
@@ -11011,6 +11046,9 @@ _peer_cmd_ack() {
                 json=true; shift ;;
             --all)
                 all=true; shift ;;
+            --batch)
+                [[ $# -ge 2 && "$2" != -* ]] || { $json && _json_error "validation" "--batch needs the ack_token printed by recv" || echo -e "${RED}--batch needs the ack_token printed by recv${RESET}" >&2; return 64; }
+                token="$2"; shift 2 ;;
             --)
                 # Fix SF7: everything after -- is a message id, never a flag.
                 shift
@@ -11029,16 +11067,20 @@ _peer_cmd_ack() {
             return 64
         fi
     done
-    if ! $all && [[ ${#ids[@]} -eq 0 ]]; then
-        echo -e "${RED}Usage: cctrl peer ack <message-id> [<message-id>...] | --all [--as NAME] [--json]${RESET}" >&2
+    if ! $all && [[ -z "$token" && ${#ids[@]} -eq 0 ]]; then
+        echo -e "${RED}Usage: cctrl peer ack <message-id> [<message-id>...] | --batch TOKEN [--as NAME] [--json]${RESET}" >&2
         return 64
     fi
-    if $all && [[ ${#ids[@]} -gt 0 ]]; then
-        $json && _json_error "validation" "Use either --all or message ids, not both." || echo -e "${RED}Use either --all or message ids, not both.${RESET}" >&2
+    if { $all && [[ ${#ids[@]} -gt 0 || -n "$token" ]]; } || { [[ -n "$token" && ${#ids[@]} -gt 0 ]]; }; then
+        $json && _json_error "validation" "Use message ids or --batch TOKEN, not both." || echo -e "${RED}Use message ids or --batch TOKEN, not both.${RESET}" >&2
         return 64
     fi
     _mailbox_resolve_identity_for_mode "$as_identity" "$json" || return $?
     identity="$MAILBOX_RESOLVED_IDENTITY"
+    if $all; then
+        _peer_ack_refuse_all "$identity" "$json"
+        return 64
+    fi
     local ids_json guard peer_created="${MAILBOX_RESOLVED_PEER_CREATED:-}" provider_id="${MAILBOX_RESOLVED_PROVIDER_ID:-}"
     guard="$(_peer_guard_defs)"
     ids_json="$(printf '%s\n' ${ids[@]+"${ids[@]}"} | jq -R . | jq -sc 'map(select(. != "")) | reduce .[] as $i ([]; if any(.[]; . == $i) then . else . + [$i] end)')"
@@ -11051,9 +11093,9 @@ _peer_cmd_ack() {
             messages="$MAILBOX_MESSAGES"
             now="$(_peer_now_utc)"
             # One pass classifies every requested id and applies the acks.
-            batch_json="$(jq -c --argjson ids "$ids_json" --argjson all "$(_peer_json_bool "$all")" --arg who "$identity" --arg now "$now" --arg peer "$peer_created" --arg provider "$provider_id" "$guard"'
+            batch_json="$(jq -c --argjson ids "$ids_json" --arg token "$token" --arg who "$identity" --arg now "$now" --arg peer "$peer_created" --arg provider "$provider_id" "$guard"'
                 . as $msgs
-                | (if $all then [$msgs[] | select(.to == $who and .status == "delivered") | .id] else $ids end) as $want
+                | (if $token != "" then [$msgs[] | select(.to == $who and (.ack_batch // "") == $token) | .id] else $ids end) as $want
                 | [ $want[] as $id
                     | ([$msgs[] | select(.id == $id)][0]) as $m
                     | {id: $id, outcome:
@@ -11083,7 +11125,11 @@ _peer_cmd_ack() {
     [[ $rc -eq 0 ]] || return $rc
     updated="$(jq -c '.messages' <<< "$batch_json")"
 
-    if ! $all && [[ ${#ids[@]} -eq 1 ]]; then
+    if [[ -n "$token" && "$(jq -r '.res | length' <<< "$batch_json")" -eq 0 ]]; then
+        $json && _json_error "validation" "No message of yours belongs to batch '$token'." || echo -e "${RED}No message of yours belongs to batch '$token'.${RESET}" >&2
+        return 64
+    fi
+    if [[ -z "$token" && ${#ids[@]} -eq 1 ]]; then
         local id="${ids[0]}" result
         result="$(jq -r '.res[0].outcome' <<< "$batch_json")"
         case "$result" in
@@ -11231,6 +11277,11 @@ _peer_cmd_recv() {
     local peer_created="$MAILBOX_RESOLVED_PEER_CREATED" guard
     guard="$(_peer_guard_defs)"
     statuses="$(_mailbox_status_filter_json "$status_csv" "queued")"
+    # One token per recv call: stored on every message this call flips to
+    # delivered (outside the sealed fields) and printed with the result, so
+    # `ack --batch TOKEN` can ack exactly what this call returned.
+    local ack_token=""
+    ack_token="ab-$(openssl rand -hex 8 2>/dev/null || od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 
     _mailbox_lock_acquire || return $?
     if ! {
@@ -11250,9 +11301,9 @@ _peer_cmd_recv() {
             if [[ $rc -eq 0 ]]; then
                 local now
                 now="$(_peer_now_utc)"
-                updated="$(jq -c --argjson ids "$batch_ids" --arg who "$identity" --arg now "$now" '
+                updated="$(jq -c --argjson ids "$batch_ids" --arg who "$identity" --arg now "$now" --arg tok "$ack_token" '
                     map(if (.status == "queued" and (.id as $i | $ids | index($i)) != null) then
-                          .status = "delivered" | .updated_at = $now | .delivered_at = $now
+                          .status = "delivered" | .updated_at = $now | .delivered_at = $now | .ack_batch = $tok
                           | .history = ((.history // []) + [{at: $now, status: "delivered", by: $who}])
                         else . end)
                 ' <<< "$messages")" || rc=1
@@ -11281,12 +11332,13 @@ _peer_cmd_recv() {
                 current_status="$(jq -r --arg id "$selected_id" '[.[] | select(.id == $id)][0].status' <<< "$messages")"
                 if [[ "$current_status" == "queued" ]]; then
                     now="$(_peer_now_utc)"
-                    updated="$(jq --arg id "$selected_id" --arg who "$identity" --arg now "$now" '
+                    updated="$(jq --arg id "$selected_id" --arg who "$identity" --arg now "$now" --arg tok "$ack_token" '
                         map(
                           if .id == $id then
                             .status = "delivered"
                             | .updated_at = $now
                             | .delivered_at = $now
+                            | .ack_batch = $tok
                             | .history = ((.history // []) + [{at: $now, status: "delivered", by: $who}])
                           else . end
                         )
@@ -11314,8 +11366,10 @@ _peer_cmd_recv() {
     if [[ -n "$batch" ]]; then
         local count
         count="$(jq -r 'length' <<< "$selected")"
+        # The token is only meaningful if this call delivered something.
+        jq -e --arg t "$ack_token" 'any(.[]; .ack_batch == $t)' <<< "$selected" >/dev/null 2>&1 || ack_token=""
         if $json; then
-            jq --arg peer "$identity" '{peer:$peer, messages:., count:length, empty:(length == 0)}' <<< "$selected"
+            jq --arg peer "$identity" --arg tok "$ack_token" '{peer:$peer, messages:., count:length, empty:(length == 0), ack_token:(if $tok == "" then null else $tok end)}' <<< "$selected"
         elif [[ "$count" -eq 0 ]]; then
             echo "No messages."
         else
@@ -11323,7 +11377,11 @@ _peer_cmd_recv() {
                 jq '.' <<< "$one" | _peer_print_human
                 echo ""
             done
-            echo "Received $count message(s). Ack what you handled: cctrl peer ack --all --as $identity"
+            if [[ -n "$ack_token" ]]; then
+                echo "Received $count message(s). Read them, then ack what you handled: cctrl peer ack --batch $ack_token --as $identity   (or by id: cctrl peer ack ID [ID...] --as $identity)"
+            else
+                echo "Received $count message(s) (delivered by an earlier recv). Ack what you handled by id: cctrl peer ack ID [ID...] --as $identity"
+            fi
         fi
         [[ "$count" -eq 0 ]] && $exit_on_empty && return 2
         return 0
@@ -11338,8 +11396,9 @@ _peer_cmd_recv() {
         $exit_on_empty && return 2
         return 0
     fi
+    jq -e --arg t "$ack_token" '.ack_batch == $t' <<< "$selected" >/dev/null 2>&1 || ack_token=""
     if $json; then
-        jq -n --argjson message "$selected" '{message:$message,empty:false}'
+        jq -n --argjson message "$selected" --arg tok "$ack_token" '{message:$message,empty:false,ack_token:(if $tok == "" then null else $tok end)}'
     else
         jq '.' <<< "$selected" | _peer_print_human
     fi
@@ -11349,7 +11408,7 @@ _peer_nudge_line() {
     local peer="$1" count="$2"
     # Plan 108: one drain instruction for nudges and the Stop doorbell. Never
     # "recv until empty"; recv --all takes the whole queue in one call.
-    printf '[cctrl] %s new peer message(s) for %s. Read them all: cctrl peer recv --all --as %s --json ; then ack what you handled: cctrl peer ack --all --as %s  (or: cctrl peer ack <id> <id> ... --as %s)' "$count" "$peer" "$peer" "$peer" "$peer"
+    printf '[cctrl] %s new peer message(s) for %s. Read them all: cctrl peer recv --all --as %s --json ; then ack only what you read and handled: cctrl peer ack <id> <id> ... --as %s  (or: cctrl peer ack --batch <ack_token from that recv> --as %s)' "$count" "$peer" "$peer" "$peer" "$peer"
 }
 
 # Sender envelope prepended to inline peer delivery (plan 024). Renders a compact
@@ -15793,7 +15852,8 @@ cmd_peer() {
             echo "                                     Stop-hook bell for new mail; off unless \$CCTRL_DATA_DIR/doorbell.json is enabled"
             echo "  cctrl peer mcp [--as NAME]"
             echo "  cctrl peer show <message-id> [--as NAME] [--json]   (--as: only mail NAME sent or received)"
-            echo "  cctrl peer ack <message-id> [<message-id>...] | --all [--as NAME] [--json]"
+            echo "  cctrl peer ack <message-id> [<message-id>...] | --batch TOKEN [--as NAME] [--json]"
+            echo "                                     TOKEN is the ack_token a recv printed; bare --all acks nothing (exit 64, lists what waits)"
             echo "  --as NAME names you on every mailbox subcommand; --from is an alias on send and reply"
             echo "  (both with different values is a usage error)."
             ;;

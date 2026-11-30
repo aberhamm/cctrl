@@ -202,14 +202,15 @@ TOOLS = NATIVE_TOOLS + [
         "description": (
             "Receive queued messages addressed to this peer; each one returned is "
             "marked delivered. `all: true` returns EVERY queued message in one call "
-            "(`{messages, count, empty}`, oldest first); `limit: N` returns at most N. "
-            "With neither, it returns the next one (`{message, empty}`). Once the "
+            "(`{messages, count, empty, ack_token}`, oldest first); `limit: N` returns at most N. "
+            "With neither, it returns the next one (`{message, empty, ack_token}`). "
+            "`ack_token` names exactly the mail this call delivered (null if it delivered none). Once the "
             "queue is empty it returns empty: it never re-returns delivered mail "
             "unless you pass `status: \"delivered\"`, so do not loop on it. Each "
             "message carries an `id` and a `sender` object: reply with `reply_message` "
             "`{id, body}` (it binds the recipient to the original sender and acknowledges "
             "that original). Never reply with `send_message`. When handled without a reply, "
-            "ack them all at once with `ack_message` `{\"all\": true}` or `{\"ids\": [...]}`."
+            "ack what you read with `ack_message` `{\"ids\": [...]}` or `{\"batch\": ack_token}`."
         ),
         "inputSchema": {
             "type": "object",
@@ -241,10 +242,13 @@ TOOLS = NATIVE_TOOLS + [
         "name": "ack_message",
         "description": (
             "Acknowledge delivered messages, marking them handled so they leave "
-            "`check_messages`. Pass one `id`, several `ids`, or `all: true` (every "
-            "delivered message for this peer). A batch (2+ ids or all) returns `{acked, noop, errors}` "
-            "per id and still acks the valid ones. Acknowledge only after you have "
-            "acted on the mail and sent any reply. A message must be received "
+            "`check_messages`. Pass one `id`, several `ids`, or `batch` (the `ack_token` a "
+            "`recv_message` call returned: it acks exactly the mail that call delivered, never "
+            "mail delivered after it). A batch (2+ ids or a token) returns `{acked, noop, blocked, errors}` "
+            "per id and still acks the valid ones; `blocked` rows were addressed to an earlier "
+            "session of this name and stay delivered. `all: true` acks nothing: it is refused "
+            "and the error lists what waits. Acknowledge only after you have "
+            "read and acted on the mail and sent any reply. A message must be received "
             "(`recv_message`) before it can be acked."
         ),
         "inputSchema": {
@@ -252,7 +256,8 @@ TOOLS = NATIVE_TOOLS + [
             "properties": {
                 "id": {"type": "string"},
                 "ids": {"type": "array", "items": {"type": "string"}},
-                "all": {"type": "boolean"},
+                "batch": {"type": "string"},
+                "all": {"type": "boolean", "description": "Refused: acks nothing and lists what waits."},
             },
             "additionalProperties": False,
         },
@@ -483,17 +488,23 @@ class Bridge:
                 raise McpError("forbidden", f"Message {message_id} is not visible to {self.identity}")
             return ok(message)
         if name == "ack_message":
-            ensure_no_extra(args, {"id", "ids", "all"})
+            ensure_no_extra(args, {"id", "ids", "all", "batch"})
             take_all = require_bool(args, "all", False)
             ids = args.get("ids")
             single = args.get("id")
+            token = args.get("batch")
+            if token is not None and (not isinstance(token, str) or not token or token.startswith("-")):
+                raise McpError("validation", "batch must be the ack_token a recv returned")
             if ids is not None and (not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i and not i.startswith("-") for i in ids)):
                 raise McpError("validation", "ids must be a non-empty list of message ids")
-            given = sum(x is not None and x is not False for x in (single, ids, take_all or None))
+            given = sum(x is not None and x is not False for x in (single, ids, token, take_all or None))
             if given != 1:
-                raise McpError("validation", "Pass exactly one of id, ids, or all: true.")
+                raise McpError("validation", "Pass exactly one of id, ids or batch.")
             if take_all:
-                return ok(self.cli(["peer", "ack", "--all", "--as", self.identity, "--json"], batch_report=True))
+                # Always refused (exit 64): the error text lists what waits.
+                return ok(self.cli(["peer", "ack", "--all", "--as", self.identity, "--json"]))
+            if token is not None:
+                return ok(self.cli(["peer", "ack", "--as", self.identity, "--json", "--batch", token], batch_report=True))
             # Ids go after `--` so the CLI can never read one as a flag; an id
             # that looks like a flag ("--all") is refused outright.
             if ids is not None:

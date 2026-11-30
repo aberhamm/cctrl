@@ -63,7 +63,7 @@ handled; preserve unresolved/ambiguous message IDs in the handoff. Submitted or
 queued is not a handling receipt. After final authorized replies, run
 `cctrl bridge stop` before the final self-close so its advertised endpoint no
 longer claims this session is available. Existing mailbox work still requires
-its separate `cctrl peer recv` / `cctrl peer ack` lifecycle. Do not replay pending
+its separate `cctrl peer recv` / `cctrl peer ack` lifecycle (ack by id or by the `ack_token` recv printed, only for mail you read; a bare `ack --all` acks nothing). Do not replay pending
 native mail through the mailbox merely because this session is ending.
 
 ### 3. Harvest the session (soft dependency — skip silently if absent)

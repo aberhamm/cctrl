@@ -14655,19 +14655,82 @@ test_peer_ack_applies_addressee_guard() {
     echo "ok: ack refuses mail addressed to an earlier occupant of the name (id, batch, reply auto-ack); rows stay delivered"
 }
 
+test_peer_ack_batch_token_and_bare_all() {
+    # Bare `ack --all` acks nothing (rc 64, lists what waits); `ack --batch TOKEN`
+    # acks exactly the mail the recv that printed TOKEN delivered.
+    local data="$TMPDIR/ack-token" out rc=0 tok1 tok2 tok3 a1 a2 b1 st h
+    mkdir -p "$data"
+    _drain_setup "$data" 2
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json)"
+    tok1="$(jq -r '.ack_token' <<< "$out")"
+    [[ "$tok1" == ab-* ]] || fail "recv --all must print an ack_token: $out"
+    a1="$(jq -r 'select(.subject == "s1") | .id' "$data/messages.jsonl")"
+    a2="$(jq -r 'select(.subject == "s2") | .id' "$data/messages.jsonl")"
+    [[ "$(jq -r 'select(.subject == "s1" or .subject == "s2") | .ack_batch' "$data/messages.jsonl" | sort -u)" == "$tok1" ]] \
+        || fail "the printed token must be the one stored on both messages"
+    jq -e --arg t "$tok1" '[.messages[].ack_batch] | all(. == $t)' <<< "$out" >/dev/null || fail "printed messages must carry the same token"
+    # sealed fields untouched: the stored token must not break verification
+    h="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer show "$a1" --as bob --json)"
+    [[ "$(jq -r '.verification.reason // ""' <<< "$h")" != "seal-mismatch" ]] || fail "ack_batch must stay outside the sealed fields: $h"
+    # Bare --all: refused, lists, acks nothing. Chained `recv >/dev/null; ack --all` is the incident.
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --all --as bob --json)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "bare ack --all must exit 64, got $rc: $out"
+    jq -e --arg a "$a1" '.ok == false and (.waiting | length == 2) and (.waiting[0] | .id == $a and .from == "carol" and .subject == "s1" and (.delivered_at | length > 0))' <<< "$out" >/dev/null \
+        || fail "bare ack --all must list id, from, subject, delivered_at: $out"
+    rc=0
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --all --as bob 2>&1)" || rc=$?
+    [[ "$rc" -eq 64 && "$out" == *"$a1"* && "$out" == *"carol"* && "$out" == *"s1"* && "$out" == *"peer show $a1"* ]] \
+        || fail "human bare ack --all must list the mail with a peer show hint (rc $rc): $out"
+    [[ "$(jq -rs '[.[] | select(.status == "acked")] | length' "$data/messages.jsonl")" -eq 0 ]] || fail "bare ack --all acked something"
+    # human recv footer prints the token
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s3 -- body3 >/dev/null
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all)"
+    tok2="$(sed -n 's/.*peer ack --batch \(ab-[0-9a-f]*\) --as bob.*/\1/p' <<< "$out" | head -1)"
+    [[ -n "$tok2" && "$tok2" != "$tok1" ]] || fail "human recv footer must print a fresh batch token: $out"
+    [[ "$(jq -r 'select(.subject == "s3") | .ack_batch' "$data/messages.jsonl")" == "$tok2" ]] || fail "footer token is not the stored token"
+    # A token never acks mail delivered after it; wrong and foreign tokens are refused.
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s4 -- body4 >/dev/null
+    tok3="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json | jq -r '.ack_token')"
+    b1="$(jq -r 'select(.subject == "s4") | .id' "$data/messages.jsonl")"
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok1" --as bob --json)"
+    jq -e --arg a "$a1" --arg b "$a2" '.acked == [$a,$b] and .errors == []' <<< "$out" >/dev/null || fail "batch 1 token must ack exactly batch 1: $out"
+    for st in s3 s4; do
+        [[ "$(jq -r --arg s "$st" 'select(.subject == $s) | .status' "$data/messages.jsonl")" == "delivered" ]] || fail "token 1 acked later mail $st"
+    done
+    rc=0; CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch ab-0000 --as bob --json >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "wrong token must exit 64, got $rc"
+    rc=0; CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok3" --as carol --json >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "a token of another peer must exit 64, got $rc"
+    [[ "$(jq -r --arg i "$b1" 'select(.id == $i) | .status' "$data/messages.jsonl")" == "delivered" ]] || fail "foreign token acked bob's mail"
+    rc=0; CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok3" "$b1" --as bob --json >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "--batch together with ids must exit 64, got $rc"
+    rc=0; CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch --as bob >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "--batch without a token must exit 64, got $rc"
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok3" --as bob --json)"
+    jq -e --arg b "$b1" '.acked == [$b]' <<< "$out" >/dev/null || fail "token 3 must ack s4: $out"
+    # single recv: token printed and stored are the same one
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s5 -- body5 >/dev/null
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --json)"
+    [[ "$(jq -r '.ack_token' <<< "$out")" == "$(jq -r 'select(.subject == "s5") | .ack_batch' "$data/messages.jsonl")" ]] || fail "single recv token differs from the stored one: $out"
+    # a recv that delivers nothing prints no token
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --status queued --json)"
+    jq -e '.ack_token == null and .empty == true' <<< "$out" >/dev/null || fail "an empty recv must print a null ack_token: $out"
+    echo "ok: bare ack --all acks nothing and lists what waits; ack --batch acks exactly one recv's mail; the printed and stored token are the same"
+}
+
 test_peer_ack_multi_and_all() {
-    local data="$TMPDIR/ack-multi" out rc=0 id1 id2 id3 q
+    local data="$TMPDIR/ack-multi" out rc=0 id1 id2 id3 q tok
     mkdir -p "$data"
     _drain_setup "$data" 3
-    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json >/dev/null
+    tok="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json | jq -r '.ack_token')"
     id1="$(jq -r 'select(.subject == "s1") | .id' "$data/messages.jsonl")"
     id2="$(jq -r 'select(.subject == "s2") | .id' "$data/messages.jsonl")"
     id3="$(jq -r 'select(.subject == "s3") | .id' "$data/messages.jsonl")"
     out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$id1" "$id2" --as bob --json)"
     jq -e --arg a "$id1" --arg b "$id2" '.acked == [$a,$b] and .errors == []' <<< "$out" >/dev/null \
         || fail "ack id1 id2 must ack both: $out"
-    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --all --as bob --json)"
-    jq -e --arg c "$id3" '.acked == [$c]' <<< "$out" >/dev/null || fail "ack --all must ack the rest: $out"
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok" --as bob --json)"
+    jq -e --arg a "$id1" --arg b "$id2" --arg c "$id3" '.acked == [$c] and .noop == [$a,$b]' <<< "$out" >/dev/null || fail "ack --batch must ack the rest: $out"
     # A queued id in a batch is an error with the recv --all hint; the valid id is still acked.
     CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s4 -- body4 >/dev/null
     CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --subject s5 -- body5 >/dev/null
@@ -14815,7 +14878,9 @@ test_doorbell_derived_name_rings() {
     [[ "$BELL_RC" -eq 2 ]] || fail "new mail must ring with exit 2, got $BELL_RC (err=$BELL_ERR)"
     assert_contains "$BELL_ERR" "1 new peer message(s) for TMUX--t-a"
     assert_contains "$BELL_ERR" "cctrl peer recv --all --as TMUX--t-a --json"
-    assert_contains "$BELL_ERR" "cctrl peer ack --all --as TMUX--t-a"
+    assert_contains "$BELL_ERR" "cctrl peer ack <id> <id> ... --as TMUX--t-a"
+    assert_contains "$BELL_ERR" "cctrl peer ack --batch <ack_token from that recv> --as TMUX--t-a"
+    assert_not_contains "$BELL_ERR" "ack --all"
     [[ "$(jq -r 'select(.subject == "s1") | .status' "$BELL_DATA/messages.jsonl")" == "queued" ]] \
         || fail "ringing must not change mail status"
     echo "ok: derived session name rings without CCTRL_PEER"
@@ -17289,7 +17354,7 @@ test_doorbell_settings_untouched() {
 }
 
 test_peer_mcp_recv_all_ack_ids() {
-    local data="$TMPDIR/mcp-drain" out req id1 id2
+    local data="$TMPDIR/mcp-drain" out req id1 id2 mtok
     mkdir -p "$data"
     _drain_setup "$data" 3
     _mcp_call() { # name args-json
@@ -17301,6 +17366,8 @@ test_peer_mcp_recv_all_ack_ids() {
     out="$(_mcp_call recv_message '{"all":true}')"
     jq -e '.result.structuredContent.data.count == 2 and ([.result.structuredContent.data.messages[].subject] == ["s2","s3"])' <<< "$out" >/dev/null \
         || fail "MCP recv all: $out"
+    mtok="$(jq -r '.result.structuredContent.data.ack_token' <<< "$out")"
+    [[ "$mtok" == ab-* ]] || fail "MCP recv all must return an ack_token: $out"
     out="$(_mcp_call recv_message '{}')"
     jq -e '.result.structuredContent.data.empty == true' <<< "$out" >/dev/null || fail "MCP plain recv after drain must be empty: $out"
     id1="$(jq -r 'select(.subject == "s1") | .id' "$data/messages.jsonl")"
@@ -17308,7 +17375,12 @@ test_peer_mcp_recv_all_ack_ids() {
     out="$(_mcp_call ack_message "$(jq -cn --arg a "$id1" --arg b "$id2" '{ids:[$a,$b]}')")"
     jq -e --arg a "$id1" --arg b "$id2" '.result.structuredContent.data.acked == [$a,$b]' <<< "$out" >/dev/null || fail "MCP ack ids: $out"
     out="$(_mcp_call ack_message '{"all":true}')"
-    jq -e '(.result.structuredContent.data.acked | length) == 1' <<< "$out" >/dev/null || fail "MCP ack all: $out"
+    jq -e '.result.isError == true and (tostring | contains("acks nothing")) and (tostring | contains("Waiting:"))' <<< "$out" >/dev/null || fail "MCP ack all must be refused and list what waits: $out"
+    [[ "$(jq -r 'select(.subject == "s3") | .status' "$data/messages.jsonl")" == "delivered" ]] || fail "MCP ack all acked something"
+    out="$(_mcp_call ack_message '{"batch":"ab-nope"}')"
+    jq -e '.result.isError == true' <<< "$out" >/dev/null || fail "MCP ack with an unknown batch token must fail: $out"
+    out="$(_mcp_call ack_message "$(jq -cn --arg t "$mtok" '{batch:$t}')")"
+    jq -e '(.result.structuredContent.data.acked | length) == 1' <<< "$out" >/dev/null || fail "MCP ack batch: $out"
     out="$(_mcp_call ack_message '{"ids":["nope","nope2"]}')"
     jq -e '.result.isError != true and (.result.structuredContent.data.errors | map(.id)) == ["nope","nope2"]' <<< "$out" >/dev/null || fail "MCP batch ack partial report: $out"
     out="$(_mcp_call ack_message '{"id":"x","all":true}')"
@@ -17336,7 +17408,7 @@ test_peer_mcp_recv_all_ack_ids() {
     jq -e '.result.structuredContent.data.status == "acked"' <<< "$out" >/dev/null || fail "MCP single-id ack via --: $out"
     out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$s9" "$s9" --as bob --json)"
     jq -e --arg a "$s9" '(.noop == [$a]) and (.acked == [])' <<< "$out" >/dev/null || fail "repeated id must be reported once: $out"
-    echo "ok: MCP recv_message all/limit and ack_message ids/all; ids are never flags"
+    echo "ok: MCP recv_message all/limit and ack_message ids/batch; all is refused; ids are never flags"
 }
 
 test_peer_mcp_reply_message_acks_only_the_original() {

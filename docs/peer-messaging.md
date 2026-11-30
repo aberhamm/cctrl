@@ -662,8 +662,10 @@ cctrl peer overview --json
 cctrl peer send RECIPIENT --json -- "Status report"
 cctrl peer recv --all --json
 cctrl peer reply MESSAGE_ID --json -- "Handled"
-# Or, after handling without a reply:
+# Or, after handling without a reply (ids, or the ack_token recv printed):
 cctrl peer ack MESSAGE_ID --json
+cctrl peer ack --batch TOKEN --json
+# A bare `ack --all` acks nothing (exit 64, lists what waits). Never chain an ack behind an unread recv.
 ```
 
 Every mailbox outcome except `send-failed` means durably queued: never resend.
