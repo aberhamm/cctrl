@@ -20086,7 +20086,7 @@ _death_run() {
         CCTRL_CLAUDE_SESSIONS_DIR="$dir/claude-sessions" CCTRL_CLAUDE_PROJECTS_DIR="$dir/claude-projects" \
         CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$dir/codex.json" CODEX_HOME="$dir/codex-home" \
         CCTRL_RESTORE_LAUNCH_LOG="$dir/launch.log" \
-        CCTRL_FAKE_MEM_FREE_PCT="${CCTRL_FAKE_MEM_FREE_PCT-80}" CCTRL_FAKE_SWAP_MB="${CCTRL_FAKE_SWAP_MB:-0}" \
+        CCTRL_FAKE_MEM_FREE_PCT="${CCTRL_FAKE_MEM_FREE_PCT-80}" CCTRL_FAKE_SWAP_MB="${CCTRL_FAKE_SWAP_MB-0}" \
         CCTRL_FAKE_LOAD1="${CCTRL_FAKE_LOAD1-1}" CCTRL_FAKE_COMPRESSED_PCT="${CCTRL_FAKE_COMPRESSED_PCT-1}" CCTRL_FAKE_SWAPINS="${CCTRL_FAKE_SWAPINS-0}" \
         CCTRL_RESTORE_GATE_SAMPLE="${CCTRL_RESTORE_GATE_SAMPLE:-0}" CCTRL_DATA_DIR="$dir/data" \
         CCTRL_RESTORE_WAVE_PAUSE="${CCTRL_RESTORE_WAVE_PAUSE:-0}" CCTRL_RESTORE_NOW="${SR_NOW:-}" \
@@ -20941,7 +20941,10 @@ _death_touch_case() { # dir case: break the evidence of the touch check in one w
         projects-root-unreadable) chmod 000 "$dir/claude-projects" ;;
         transcript-loop) rm -f "$dir/claude-projects/p/conv-bbb-222.jsonl"; ln -s conv-bbb-222.jsonl "$dir/claude-projects/p/conv-bbb-222.jsonl" ;;
         record-missing) rm -f "$dir/session-metadata/rec-TMUX--homelab.json" ;;
-        record-invalid) printf 'not json{' > "$dir/session-metadata/rec-other.json" ;;
+        record-invalid) printf '{"tmux_session":"TMUX--homelab", ' > "$dir/session-metadata/rec-TMUX--homelab.json" ;;
+        record-copy-invalid) printf '{"provider_task_id":"conv-bbb-222", ' > "$dir/session-metadata/rec-copy.json" ;;
+        record-named-invalid) printf 'x{' > "$dir/session-metadata/TMUX--homelab.json" ;;
+        record-other-unreadable) printf '{}' > "$dir/session-metadata/rec-other.json"; chmod 000 "$dir/session-metadata/rec-other.json" ;;
         record-dir-unreadable) chmod 000 "$dir/session-metadata" ;;
         rollout-missing) rm -f "$dir"/codex-home/sessions/2026/08/05/rollout-*-conv-ccc-333.jsonl ;;
         rollout-compressed) mv "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl" "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl.zst" ;;
@@ -20954,7 +20957,7 @@ test_death_a_touch_check_that_cannot_read_its_evidence_refuses_the_row() {
     # Unknown is not untouched: a missing or unreadable record, transcript or rollout refuses the
     # row with a plain reason, and a normal untouched row still launches.
     local how dir out rc name
-    for how in transcript-missing transcript-renamed project-dir-unreadable projects-root-unreadable transcript-loop record-missing record-invalid record-dir-unreadable \
+    for how in transcript-missing transcript-renamed project-dir-unreadable projects-root-unreadable transcript-loop record-missing record-invalid record-copy-invalid record-named-invalid record-other-unreadable record-dir-unreadable \
                rollout-missing rollout-compressed codex-dir-unreadable; do
         dir="$(_death_tmp "touchcase")"
         _death_fixture "$dir"
@@ -21453,6 +21456,223 @@ test_death_a_stop_inside_a_wave_ends_the_wave_at_once() {
     [[ "$rc" == 1 && "$(_restore_spawn_count "$dir")" == 1 ]] || fail "want rc 1 and one launch, got rc $rc: $out"
     assert_contains "$out" "Deferred (1): TMUX--codexproj"
     [[ "$(cat "$dir/reads")" == 3 ]] || fail "the wave went on after the stop: $(cat "$dir/reads") server re-reads, want 3"
+}
+
+test_death_a_killed_read_of_the_pin_never_launches_from_a_changed_snapshot() {
+    # The state file pins another snapshot. Whichever jq call of the run is killed, the named row
+    # is not launched and the pin stays. (The sweep above has no state file, so no pin.)
+    local dir dg n total rc out launched="" key
+    _death_pinned_elsewhere() { # sets dir, key: a death with one launch whose pin is then another sha
+        dir="$(_death_tmp "pinsweep")"
+        _death_fixture "$dir"
+        _death_pick "$dir" TMUX--cctrl >/dev/null || fail "the first launch failed"
+        set -- "$dir"/data/restore/death-*.json; key="$1"
+        jq -r '.source.sha256' "$key" > "$dir/true-sha"
+        jq '.source.sha256 = "0000"' "$key" > "$dir/x.json" && mv "$dir/x.json" "$key"
+        dg="$(_death_digest "$dir")"
+        : > "$dir/launch.log"
+    }
+    _death_pinned_elsewhere
+    _death_jq_counting "$dir" 0
+    rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect pin-baseline 64 "$out" "$rc"
+    total="$(grep -c '^pre' "$dir/calls")"
+    (( total > 8 )) || fail "too few jq calls counted: $total"
+    for (( n = 1; n <= total; n++ )); do
+        _death_pinned_elsewhere
+        _death_jq_counting "$dir" "$n"
+        rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || launched+=" $n"
+        rm -f "$dir/bin/jq"
+        [[ "$(jq -r '.source.sha256' "$key")" == 0000 ]] || fail "call $n killed: the pin was replaced"
+    done
+    [[ -z "$launched" ]] || fail "a jq killed at call(s)$launched launched from a changed pinned snapshot"
+    # the write checks the pin once more: a first read that came back wrong still changes nothing
+    _death_pinned_elsewhere
+    _death_shim "$dir" jq "'source.sha256 | select'" "cat '$dir/true-sha'; exit 0"
+    rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    rm -f "$dir/bin/jq"
+    _death_expect pin-second-check 1 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 && "$(jq -r '.source.sha256' "$key")" == 0000 ]] || fail "the write did not check the pin: $out"
+}
+
+test_death_a_check_that_could_not_answer_is_not_final() {
+    # A name check that hangs, a touch check that crashes, evidence that is unclear at the launch: the
+    # row is refused this time and stays pickable. A definite answer (the name is held) is final.
+    local how dir dg out rc
+    for how in name touch evidence; do
+        dir="$(_death_tmp "notfinal-$how")"
+        _death_fixture "$dir"
+        jq '.processes = [{pid:4242, ppid:1, started:"Mon Nov 30 08:00:00 2026", command:"/usr/bin/something", cwd:"/tmp"}]' "$dir/process.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/process.json"
+        dg="$(_death_digest "$dir")"
+        rc=0
+        case "$how" in
+            name) out="$(TMUX_FAKE_HAS_SESSION_ERROR=hang CCTRL_TMUX_TIMEOUT_SECONDS=1 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+            touch) _death_shim "$dir" python3 'death-touched' 'exit 1'
+                out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+                rm -f "$dir/bin/python3" ;;
+            evidence) mkdir -p "$dir/claude-sessions"
+                _restore_sleep_stub "$dir" "printf '{broken' > '$dir/claude-sessions/4242.json'"
+                out="$(CCTRL_RESTORE_GATE_SAMPLE=1 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+                rm -f "$dir/bin/sleep" "$dir/claude-sessions/4242.json" ;;
+        esac
+        _death_expect "unanswered $how" 75 "$out" "$rc"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: launched on an unanswered check: $out"
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+        _death_expect "fresh list after $how" 0 "$out" "$rc"
+        [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "$how: the row must stay pickable: $out"
+    done
+    dir="$(_death_tmp notfinal-held)"
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    rc=0; out="$(TMUX_FAKE_SESSIONS=TMUX--homelab _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect held 75 "$out" "$rc"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect "held is final" 64 "$out" "$rc"
+    assert_contains "$out" "final"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a definite refusal was reopened"
+}
+
+test_death_a_gate_number_that_cannot_be_read_or_compared_holds() {
+    local how dir dg out rc
+    for how in awk-killed first-compressed sleep-killed memory swap; do
+        if [[ "$how" == memory || "$how" == swap ]] && [[ "$(uname -s)" != Darwin ]]; then continue; fi
+        dir="$(_death_tmp "gateread-$how")"
+        _death_fixture "$dir"
+        dg="$(_death_digest "$dir")"
+        _restore_sleep_stub "$dir" 'exit 0'
+        rc=0
+        case "$how" in
+            awk-killed) _death_shim "$dir" awk "'greater'" 'exit 137'
+                out="$(CCTRL_FAKE_LOAD1=99 CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+            first-compressed) : > "$dir/comp"
+                _restore_sleep_stub "$dir" "echo 1 > '$dir/comp'"
+                out="$(CCTRL_FAKE_COMPRESSED_PCT="" CCTRL_FAKE_COMPRESSED_PCT_FILE="$dir/comp" CCTRL_RESTORE_GATE_SAMPLE=1 CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+            sleep-killed) _restore_sleep_stub "$dir" 'exit 137'
+                out="$(CCTRL_RESTORE_GATE_SAMPLE=1 CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+            memory) printf '#!/bin/bash\nexit 137\n' > "$dir/bin/memory_pressure"; cp "$dir/bin/memory_pressure" "$dir/bin/vm_stat"; chmod +x "$dir/bin/memory_pressure" "$dir/bin/vm_stat"
+                out="$(CCTRL_FAKE_MEM_FREE_PCT="" CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+            swap) _death_shim "$dir" sysctl 'vm.swapusage' 'exit 137'
+                out="$(CCTRL_FAKE_SWAP_MB="" CCTRL_RESTORE_DEATH_HOLD_MAX=0 CCTRL_RESTORE_TIMEOUT=5 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$? ;;
+        esac
+        [[ "$rc" != 0 ]] || fail "$how: an unanswered gate must not end in success: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: launched past a gate that did not answer: $out"
+    done
+}
+
+test_death_a_live_session_file_that_cannot_be_read_holds() {
+    # A live pid whose session file is unreadable may run the row's conversation; so may anything in a
+    # directory that cannot be listed. The boot and plain restore keep ignoring both.
+    local how dir out rc
+    for how in file directory; do
+        dir="$(_death_tmp "sessfile-$how")"
+        _death_fixture "$dir"
+        mkdir -p "$dir/claude-sessions"
+        jq '.processes = [{pid:4242, ppid:1, started:"Mon Nov 30 08:00:00 2026", command:"/usr/bin/something", cwd:"/tmp"}]' "$dir/process.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/process.json"
+        if [[ "$how" == file ]]; then printf '{broken' > "$dir/claude-sessions/4242.json"; else chmod 000 "$dir/claude-sessions"; fi
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+        chmod 755 "$dir/claude-sessions"
+        [[ "$rc" != 0 ]] || fail "$how: want a refusal: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: launched although a live session could not be read"
+        rm -f "$dir/claude-sessions/4242.json"
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+        _death_expect "readable again ($how)" 0 "$out" "$rc"
+    done
+    dir="$(_death_tmp sessfile-plain)"
+    _restore_fixture "$dir"
+    mkdir -p "$dir/claude-sessions"
+    jq '.processes = [{pid:4242, ppid:1, started:"Mon Nov 30 08:00:00 2026", command:"/usr/bin/something", cwd:"/tmp"}]' "$dir/process.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/process.json"
+    printf '{broken' > "$dir/claude-sessions/4242.json"
+    rc=0; out="$(_restore_run "$dir" --yes --quiet </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 0 && "$(_restore_spawn_count "$dir")" == 4 ]] || fail "plain restore must be unchanged: rc $rc: $out"
+}
+
+test_death_a_corrupt_record_of_another_session_refuses_nothing() {
+    local dir out rc=0
+    dir="$(_death_tmp otherrec)"
+    _death_fixture "$dir"
+    printf 'not json{' > "$dir/session-metadata/rec-other.json"
+    printf '{"tmux_session":"TMUX--homelab--2", ' > "$dir/session-metadata/rec-longer-name.json"
+    : > "$dir/session-metadata/rec-empty.json"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect other-record 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "another session's corrupt record refused the row: $out"
+}
+
+test_death_a_killed_read_of_the_lock_never_takes_a_live_lock() {
+    local dir dg out rc=0 gone
+    dir="$(_death_tmp lockread)"
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    mkdir -p "$dir/data/restore/.restore.lock"
+    echo $(( $(date +%s) - 60 )) > "$dir/data/restore/.restore.lock/created"; printf '%s\n' "$$" > "$dir/data/restore/.restore.lock/pid"
+    printf '3600\n' > "$dir/data/restore/.restore.lock/max_age"; printf 'boot-aaaa\n' > "$dir/data/restore/.restore.lock/boot_id"
+    _death_shim "$dir" cat "'.restore.lock/'" 'exit 137'
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect lock-read 75 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "took the lock of a live run"
+    # a lock whose holder really is gone is still taken over
+    rm -f "$dir/bin/cat"
+    gone="$(bash -c 'echo $$')"; printf '%s\n' "$gone" > "$dir/data/restore/.restore.lock/pid"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect lock-dead 0 "$out" "$rc"
+}
+
+test_death_the_fleet_manager_is_not_launched_when_the_live_count_is_unreadable() {
+    local dir out rc=0 dg
+    dir="$(_death_tmp fmlive)"
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222") | .launch_flags) += {role:"orchestrator",orch_kind:"fleet"}'
+    dg="$(_death_digest "$dir")"
+    _restore_sleep_stub "$dir" "rm -f '$dir/catalogue.json'"
+    out="$(CCTRL_RESTORE_GATE_SAMPLE=1 _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    _death_expect fm-live 1 "$out" "$rc"
+    assert_contains "$out" "the live session count could not be read"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "the fleet manager launched with an unreadable live count"
+}
+
+test_death_the_touch_check_reads_every_place_a_session_may_have_written() {
+    # A relative config dir, a projects directory that cannot be listed or entered next to a readable
+    # older transcript, and the newest of two copies of one transcript.
+    local how dir out rc want
+    for how in config-relative config-projects-unreadable sibling-unreadable newest-copy rollout-also-compressed; do
+        dir="$(_death_tmp "touchplaces")"
+        _death_fixture "$dir"
+        local name=TMUX--homelab rec="$dir/session-metadata/rec-TMUX--homelab.json" cfg=""
+        want="cannot tell whether it was used by hand"
+        case "$how" in
+            config-relative) cfg="rel/cfg" ;;
+            config-projects-unreadable) cfg="$dir/cfg"; mkdir -p "$dir/cfg/projects"; chmod 000 "$dir/cfg/projects" ;;
+            sibling-unreadable) mkdir -p "$dir/claude-projects/z"; chmod 000 "$dir/claude-projects/z" ;;
+            newest-copy) mkdir -p "$dir/claude-projects/a"; : > "$dir/claude-projects/a/conv-bbb-222.jsonl"; want="transcript changed" ;;
+            rollout-also-compressed) name=TMUX--codexproj; : > "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T12-00-00-conv-ccc-333.jsonl.zst" ;;
+        esac
+        if [[ -n "$cfg" ]]; then
+            jq --arg c "$cfg" '. + {claude_config_dir:$c}' "$rec" > "$dir/x.json" && cat "$dir/x.json" > "$rec" && rm -f "$dir/x.json"
+            _death_touch_at "$rec" $(( $(date +%s) - 7200 ))
+        fi
+        rc=0; out="$(_death_pick "$dir" "$name")" || rc=$?
+        chmod -R u+rwX "$dir" 2>/dev/null || true
+        _death_expect "$how" 64 "$out" "$rc"
+        assert_contains "$out" "$want"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: the row launched anyway"
+    done
+}
+
+test_death_a_list_that_is_not_the_pinned_one_never_replaces_an_earlier_copy() {
+    local bin sdir pdir meta snapdir ev
+    _death_snap_fixture so
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 1 failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" "$ev/s2.json" || fail "blip capture failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 3 failed"
+    cp "$snapdir"/deaths/*.json "$ev/early-copy.json"
+    mkdir -p "$ev/data/restore"
+    jq -n '{key:"x",rows:{},source:{sha256:"0000"}}' > "$ev/data/restore/death-$(basename "$(ls "$snapdir"/deaths/*.json)")"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture after the death failed"
+    cmp -s "$snapdir"/deaths/*.json "$ev/early-copy.json" || fail "a list that is not the pinned one replaced the copy"
 }
 
 test_restore_host_prefix_does_not_break_host_check() {
@@ -22526,6 +22746,41 @@ test_restore_boot_name_taken_skips() {
     rc=0; TMUX_FAKE_SESSIONS="TMUX--homelab" _restore_run "$dir" --yes --quiet >/dev/null 2>&1 || rc=$?
     [[ "$rc" -eq 0 && "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "plain restore must not skip a held name (rc=$rc): $(cat "$dir/launch.log")"
     echo "ok: boot skips a recorded name another session holds; plain restore does not"
+}
+
+test_restore_boot_name_check_that_cannot_answer_launches_as_before() {
+    # Only a restore after a server death holds a name it could not check. At boot a tmux check
+    # that hangs, fails in an unknown way or says nothing at all never drops a row.
+    local how dir out rc n=0
+    for how in hang "protocol version mismatch" " "; do
+        n=$(( n + 1 ))
+        dir="$TMPDIR/restore-boot-namechk-$n"; rc=0
+        _restore_boot_fixture "$dir"
+        out="$(_RS_DEATH=true TMUX_FAKE_HAS_SESSION_ERROR="$how" CCTRL_TMUX_TIMEOUT_SECONDS=1 _restore_boot_run "$dir" --json 2>/dev/null)" || rc=$?
+        [[ "$rc" -eq 0 && "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "'$how' at boot must launch all 4 rows, got rc $rc, $(_restore_spawn_count "$dir"): $out"
+    done
+    echo "ok: a boot name check that cannot answer launches as before"
+}
+
+test_restore_boot_unreadable_metrics_and_records_do_not_hold() {
+    # The unreadable-holds rules belong to the restore after a server death only.
+    local dir="$TMPDIR/restore-boot-metrics" out rc=0
+    _restore_boot_fixture "$dir"
+    : > "$dir/empty"
+    printf 'not json{' > "$dir/session-metadata/rec-other.json"
+    out="$(CCTRL_FAKE_LOAD1="" CCTRL_FAKE_LOAD1_FILE="$dir/empty" CCTRL_FAKE_COMPRESSED_PCT="" CCTRL_FAKE_COMPRESSED_PCT_FILE="$dir/empty" \
+        CCTRL_FAKE_SWAPINS="" CCTRL_FAKE_SWAPINS_FILE="$dir/empty" _restore_boot_run "$dir" --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 0 && "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "unreadable metrics must not hold at boot: rc $rc: $out"
+    echo "ok: unreadable metrics do not hold a boot restore"
+}
+
+test_restore_after_server_death_as_an_option_value_is_only_a_value() {
+    local dir="$TMPDIR/restore-death-value" out rc=0
+    _restore_fixture "$dir"
+    out="$(_restore_run "$dir" --only --after-server-death --dry-run 2>&1 </dev/null)" || rc=$?
+    [[ "$out" != *"--server"* && "$out" != *"cannot be combined"* ]] || fail "a pattern value started the server-death mode (rc $rc): $out"
+    [[ "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "dry-run launched"
+    echo "ok: --after-server-death as the value of another option is only a value"
 }
 
 test_restore_fm_first() {
