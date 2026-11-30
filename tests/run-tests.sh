@@ -21292,13 +21292,17 @@ test_death_a_prepared_file_that_is_not_what_it_should_be_launches_nothing() {
         _death_fixture "$dir"
         dg="$(_death_digest "$dir")"
         case "$how" in
-            plan-not-rows) _death_shim "$dir" jq 'disposition' 'echo "{\"rows\":\"x\"}"; exit 0' ;;
+            plan-not-rows) _death_shim "$dir" jq 'disposition' 'exit 0' ;;
             plan-not-moved) _death_shim "$dir" mv 'plan2.json' 'exit 1' ;;
             known-ids-not-list) _death_shim "$dir" jq 'shadowed_task_ids' 'echo "{}"; exit 0' ;;
         esac
         rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
         [[ "$rc" == 1 ]] || fail "$how: want exit 1, got $rc: $out"
         [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: the row launched anyway"
+        case "$how" in
+            plan-not-rows|plan-not-moved) assert_contains "$out" "could not mark the sessions that were not picked" ;;
+            known-ids-not-list) assert_contains "$out" "could not read the known session ids" ;;
+        esac
     done
 }
 
