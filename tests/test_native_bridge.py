@@ -634,8 +634,22 @@ class CliProcessTests(unittest.TestCase):
         return [v for line in self.log.read_text().splitlines()
                 if (v := json.loads(line)).get("method") == "thread/queue/add"]
 
+    def adopt_started_daemons(self):
+        """Any send with no bridge enabled starts that thread's own daemon. Take
+        every endpoint the ledger lists into self.rows, so the stop below and the
+        kill after it cover daemons a test never recorded (a failing send leaves
+        one too); left running they write into ledger/ while cleanup() walks it."""
+        if not (self.root / "ledger" / "ledger.sqlite3").exists():
+            return
+        known = {(r.get("pid"), r.get("started")) for r in self.rows}
+        for row in bridge.Store(self.root / "ledger").endpoints():
+            # A fixture row for this very process is not a daemon: never signal it.
+            if row.get("pid") != os.getpid() and (row.get("pid"), row.get("started")) not in known:
+                self.rows.append(row)
+
     def tearDown(self):
         try:
+            self.adopt_started_daemons()
             if self.rows:
                 self.stop()
         finally:
@@ -644,6 +658,9 @@ class CliProcessTests(unittest.TestCase):
             for row in self.rows:
                 if row.get("started") and bridge.start_identity(row["pid"]) == row["started"]:
                     os.kill(row["pid"], signal.SIGTERM)
+                    until = time.monotonic() + 5
+                    while time.monotonic() < until and bridge.start_identity(row["pid"]) == row["started"]:
+                        time.sleep(.05)
             self.temp.cleanup()
 
     def test_cli_enable_send_stable_retry_and_stop_uses_owned_proxy(self):
