@@ -14788,6 +14788,32 @@ _jqfail_run() { # what mode data bin pybin log fail-hash -> runs one command und
     esac
 }
 
+test_peer_recv_single_stamps_and_prints_the_ack_command() {
+    # A single recv (no --all/--limit) stamps the delivered row with its
+    # ack_token, prints it, and ends the human output with the ready ack command.
+    local data="$TMPDIR/recv-single-stamp" out tok id other human
+    _drain_setup "$data" 2
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --json)"
+    tok="$(jq -r '.ack_token // empty' <<< "$out")"
+    [[ "$tok" == ab-* ]] || fail "single recv --json must print an ack_token: $out"
+    id="$(jq -r '.message.id' <<< "$out")"
+    [[ "$(jq -r --arg i "$id" 'select(.id == $i) | .ack_batch' "$data/messages.jsonl")" == "$tok" ]] \
+        || fail "single recv must store the printed token on the row it delivered"
+    other="$(jq -r --arg i "$id" 'select(.id != $i) | .id' "$data/messages.jsonl")"
+    [[ "$(jq -r --arg i "$other" 'select(.id == $i) | (.ack_batch // "none") + ":" + .status' "$data/messages.jsonl")" == "none:queued" ]] \
+        || fail "single recv must not stamp or deliver the other row"
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack --batch "$tok" --as bob --json)"
+    jq -e --arg i "$id" '.acked == [$i]' <<< "$out" >/dev/null || fail "the single recv token must ack exactly its row: $out"
+    human="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob)"
+    other="$(jq -r 'select(.status == "delivered") | .id' "$data/messages.jsonl")"
+    [[ "$(printf '%s\n' "$human" | tail -n 1)" == "Read it, then ack it once handled: cctrl peer ack $other --as bob" ]] \
+        || fail "single human recv must end with the ready ack command: $(printf '%s\n' "$human" | tail -n 2)"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer ack "$other" --as bob >/dev/null
+    out="$(CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --json)"
+    jq -e '.empty == true and (has("ack_token")) and .ack_token == null' <<< "$out" >/dev/null || fail "an empty single recv must carry ack_token: null: $out"
+    echo "ok: single recv stamps the token, prints it, and ends with the ready ack command"
+}
+
 test_peer_ack_applies_addressee_guard() {
     # A name recycled to a newer occupant must not ack mail delivered to a
     # predecessor: by id (rc 64, reason named), in a batch (rc 0 plus a

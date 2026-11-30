@@ -11440,7 +11440,7 @@ _peer_cmd_recv() {
 
     if [[ "$selected" == "null" ]]; then
         if $json; then
-            jq -n '{message:null,empty:true}'
+            jq -n '{message:null,empty:true,ack_token:null}'
         else
             echo "No messages."
         fi
@@ -11452,6 +11452,9 @@ _peer_cmd_recv() {
         jq -n --argjson message "$selected" --arg tok "$ack_token" '{message:$message,empty:false,ack_token:(if $tok == "" then null else $tok end)}'
     else
         jq '.' <<< "$selected" | _peer_print_human
+        local one_id
+        one_id="$(jq -r '.id // empty' <<< "$selected")"
+        [[ -z "$one_id" ]] || echo "Read it, then ack it once handled: cctrl peer ack $one_id --as $identity"
     fi
 }
 
