@@ -21691,7 +21691,7 @@ _restore_death() {
             --death) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--death needs a key"; return 64; }; death_sel="$2"; shift 2 ;;
             --only-exact) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--only-exact needs a session name"; return 64; }; picks+=("$2"); shift 2 ;;
             --plan) [[ $# -ge 2 && -n "$2" ]] || { _restore_death_refuse "$json" 64 "--plan needs a digest"; return 64; }; plan_digest="$2"; shift 2 ;;
-            --accept-gap) [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { _restore_death_refuse "$json" 64 "--accept-gap needs a number of minutes"; return 64; }; accept_gap="$2"; shift 2 ;;
+            --accept-gap) [[ $# -ge 2 && "$2" =~ ^[0-9]{1,6}$ ]] || { _restore_death_refuse "$json" 64 "--accept-gap needs a number of minutes (digits only, at most 6)"; return 64; }; accept_gap=$((10#$2)); shift 2 ;;
             --again) again=true; shift ;;
             --background) background=true; shift ;;
             --json) shift ;;
@@ -21823,13 +21823,22 @@ _restore_death_core() {
     fi
     # Interactive pick on a terminal: numbers select, empty input launches nothing.
     if ! $launching && ! $json && [[ -t 0 && -t 1 ]]; then
-        local answer num name
+        local answer num name row_count
+        local -a nums=()
+        row_count="$(jq '.rows | length' "$rowsf")"
+        [[ "$row_count" =~ ^[0-9]+$ ]] || { echo "cctrl: restore --after-server-death: cannot count the listed rows; nothing launched" >&2; _scratch_rm "$scratch"; return 1; }
         printf 'Numbers to restore (space separated; empty = launch nothing): '
         IFS= read -r answer || answer=""
-        for num in $answer; do
-            [[ "$num" =~ ^[0-9]+$ ]] || { echo "not a number: $num" >&2; _scratch_rm "$scratch"; return 64; }
-            name="$(jq -r --argjson n "$num" '.rows[$n - 1] | select(. != null) | .tmux_session // empty' "$rowsf")"
-            [[ -n "$name" ]] || { echo "no row numbered $num" >&2; _scratch_rm "$scratch"; return 64; }
+        # Only plain numbers 1..N: 0, negatives, leading zeros, glob characters and
+        # huge numbers are all refused (a jq index of 0 - 1 would select the LAST row).
+        set -f
+        read -r -a nums <<< "$answer" || true
+        set +f
+        for num in ${nums[@]+"${nums[@]}"}; do
+            [[ "$num" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "not a row number: $num (type numbers from 1 to $row_count)" >&2; _scratch_rm "$scratch"; return 64; }
+            (( num <= row_count )) || { echo "no row numbered $num (the list has $row_count)" >&2; _scratch_rm "$scratch"; return 64; }
+            name="$(jq -r --argjson n "$num" '.rows[$n - 1] | .tmux_session // empty' "$rowsf")"
+            [[ -n "$name" ]] || { echo "row $num has no session name to restore" >&2; _scratch_rm "$scratch"; return 64; }
             picks+=("$name")
         done
         (( ${#picks[@]} > 0 )) || { _scratch_rm "$scratch"; return 0; }
@@ -21846,7 +21855,8 @@ _restore_death_core() {
             _RS_LOCK_STOLEN=""; lock_rc=0
             _restore_lock_acquire "$run_id" "$_RS_LOCK_MAX_AGE" || lock_rc=$?
             if (( lock_rc == 1 )); then _restore_lock_refusal "$json"; _scratch_rm "$scratch"; return 75; fi
-            (( lock_rc == 0 )) && _RS_HAVE_LOCK=true
+            if (( lock_rc != 0 )); then _restore_death_refuse "$json" 1 "the restore directory cannot be created, so the run cannot be locked; nothing launched"; _scratch_rm "$scratch"; return 1; fi
+            _RS_HAVE_LOCK=true
         fi
     fi
     $launching || { _scratch_rm "$scratch"; return 0; }

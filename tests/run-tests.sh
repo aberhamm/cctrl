@@ -20261,6 +20261,15 @@ test_death_gap_over_15_minutes_needs_accept_gap() {
     rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 5)" || rc=$?
     _death_expect gap-too-small 64 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched without enough --accept-gap"
+    # a leading zero is a decimal number, never octal: 08 is 8 minutes, too small
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 08)" || rc=$?
+    _death_expect gap-leading-zero 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "--accept-gap 08 launched a 33 minute gap"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 99999999999999999999)" || rc=$?
+    _death_expect gap-huge 64 "$out" "$rc"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 040)" || rc=$?
+    _death_expect gap-040 0 "$out" "$rc"
+    : > "$dir/launch.log"; rm -rf "$dir/data/restore"
     rc=0; out="$(_death_pick "$dir" TMUX--homelab --accept-gap 40)" || rc=$?
     _death_expect gap-accepted 0 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "accepted gap must launch one: $out"
@@ -20439,6 +20448,32 @@ test_death_an_unreadable_state_file_is_never_read_as_nothing() {
     rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
     [[ "$rc" != 0 ]] || fail "an unreadable state of this death must stop the run: $out"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched with an unreadable state"
+}
+
+_death_pty() { # dir line: list on a real terminal and type LINE at the pick prompt; prints the terminal output
+    local dir="$1" line="$2"
+    PTY_LINE="$line" SR_WRAP="python3 -I $ROOT/tests/pty_drive.py Numbers 30" _death_run "$dir" 2>&1
+}
+
+test_death_a_pick_on_a_terminal_takes_only_numbers_1_to_n() {
+    local dir out rc bad
+    # 2 is TMUX--homelab: the one valid pick launches exactly that row
+    dir="$TMPDIR/death-pty-ok"; _death_fixture "$dir"
+    rc=0; out="$(_death_pty "$dir" 2)" || rc=$?
+    (( rc == 0 )) || fail "a valid number must launch (rc=$rc): $out"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "one row expected: $(cat "$dir/launch.log")"
+    grep -q "conv-bbb-222" "$dir/launch.log" || fail "wrong row: $(cat "$dir/launch.log")"
+    # 0 used to select the LAST row; anything outside 1..N, and anything that is not a plain number, launches nothing
+    for bad in 0 5 -1 00 "1 0" 1x "*" 99999999999999999999; do
+        dir="$TMPDIR/death-pty-bad"; rm -rf "$dir"; _death_fixture "$dir"
+        rc=0; out="$(_death_pty "$dir" "$bad")" || rc=$?
+        [[ "$rc" == 64 ]] || fail "typing '$bad' must be refused with 64, got $rc: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "typing '$bad' launched: $(cat "$dir/launch.log")"
+    done
+    dir="$TMPDIR/death-pty-empty"; _death_fixture "$dir"
+    rc=0; out="$(_death_pty "$dir" "")" || rc=$?
+    (( rc == 0 )) || fail "an empty answer must exit 0, got $rc: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "an empty answer launched"
 }
 
 # ---- closed, released and touched rows are never launched ----
