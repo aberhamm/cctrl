@@ -20494,6 +20494,18 @@ test_death_a_background_launch_with_a_bad_request_refuses_in_front() {
     [[ -s "$dir/bg.log" ]] || fail "a good request was not detached"
 }
 
+test_death_a_server_label_with_odd_characters_still_lists_its_rows() {
+    # servers[] holds the label with other characters turned into _; the rows keep it raw.
+    local dir="$TMPDIR/death-oddlabel" out rc=0 dg
+    _death_fixture "$dir"
+    _death_set_snapshot "$dir" '.servers[0].label = "my_srv" | .tasks |= map(if .live == true then .tmux_server = "my srv" else . end)'
+    jq '.[0].label = "my_srv"' "$dir/servers-now.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/servers-now.json"
+    out="$(_death_run "$dir" --server my_srv </dev/null 2>&1)" || rc=$?
+    grep -q "TMUX--homelab" <<< "$out" || fail "rows of a server with an odd label are missing: $out"
+    grep "TMUX--homelab" <<< "$out" | grep -q "server unknown\|no current evidence" && fail "the row was not matched to its server: $out"
+    return 0
+}
+
 test_death_a_codex_session_used_after_the_death_is_touched() {
     # A Codex thread keeps no Claude transcript: its rollout file is the evidence.
     local dir="$TMPDIR/death-codex" out rc=0 ns before after

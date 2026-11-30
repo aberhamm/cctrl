@@ -1290,7 +1290,7 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
     gone: dict[str, str] = {}
     for _, older, _ in earlier:
         for task in older.get("tasks", []):
-            if task.get("live") is True and task.get("tmux_server") == label and task.get("tmux_session") not in chosen_names:
+            if task.get("live") is True and clean_label(task.get("tmux_server")) == label and task.get("tmux_session") not in chosen_names:
                 gone[str(task.get("tmux_session"))] = str(task.get("provider_task_id"))
     # Other deaths with a launch in the last 6 hours.
     recent = 0
@@ -1316,7 +1316,7 @@ def death_select(args: argparse.Namespace) -> dict[str, Any]:
         "gap_minutes": gap_minutes, "gap_warn": gap_minutes > DEATH_WARN_GAP_MINUTES,
         "crash_loop": {"recent": recent, "refused": recent >= 2, "again_required": recent == 1},
         "gone_before_snapshot": [{"tmux_session": k, "provider_task_id": v} for k, v in sorted(gone.items())],
-        "live_at_death": sum(1 for t in doc.get("tasks", []) if t.get("live") is True and t.get("tmux_server") == label),
+        "live_at_death": sum(1 for t in doc.get("tasks", []) if t.get("live") is True and clean_label(t.get("tmux_server")) == label),
         "considered": considered,
     }
 
@@ -1336,6 +1336,11 @@ def _record_files(metadata_dir: str | None, name: str | None) -> list[Path]:
         if isinstance(value, dict) and name in {value.get("tmux_session"), value.get("name")}:
             out.append(path)
     return out
+
+
+def clean_label(value: Any) -> Any:
+    """A server label as servers[] holds it (the capture turns other characters into _)."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value) if isinstance(value, str) else value
 
 
 def codex_rollout_mtime(thread_id: str | None, codex_dir: str | None) -> float | None:
@@ -1404,7 +1409,7 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
     for task in source.get("tasks", []):
         if task.get("live") is not True:
             continue
-        server = task.get("tmux_server")
+        server = clean_label(task.get("tmux_server")) if task.get("tmux_server") is not None else None
         name = task.get("tmux_session")
         tid = task.get("provider_task_id")
         row = {"tmux_session": name, "provider_task_id": tid, "last_active": task.get("last_active"), "status": "refused", "reason": "", "state": ""}
