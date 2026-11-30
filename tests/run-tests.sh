@@ -20337,6 +20337,91 @@ test_death_changed_server_preserves_the_old_list_once() {
     [[ "$(ls "$snapdir/deaths" | wc -l | tr -d ' ')" == 1 ]] || fail "the copy must be written once"
 }
 
+_death_snap_env() { # ev bin sdir pdir meta snapdir identity-file [after-identity-file]: one snapshot under a fake server identity
+    local ev="$1" bin="$2" sdir="$3" pdir="$4" meta="$5" snapdir="$6" ident="$7" after="${8:-}"
+    CCTRL_DATA_DIR="$ev/data" CCTRL_FAKE_SERVER_IDENTITY_FILE="$ident" CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE="$after" CCTRL_FAKE_BOOT_UUID=boot-aaaa \
+        _snapshot_run "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" --json >/dev/null
+}
+
+_death_snap_fixture() { # prefix: sets bin sdir pdir meta snapdir ev for a snapshot test with two server identities
+    local p="$TMPDIR/$1"
+    bin="$p-bin"; sdir="$p-sess"; pdir="$p-proj"; meta="$p-meta"; snapdir="$p-snaps"; ev="$p-ev"
+    mkdir -p "$snapdir"
+    _snapshot_fixture "$bin" "$sdir" "$pdir" "$meta"
+    _snapshot_v2_evidence "$ev"
+    jq -n '[{label:"main",socket:"/x/main",pid:1000,start_time:100,instance_id:null,sessions:1}]' > "$ev/s1.json"
+    jq -n '[{label:"main",socket:"/x/main",pid:2000,start_time:900,instance_id:null,sessions:1}]' > "$ev/s2.json"
+}
+
+test_death_a_newer_capture_replaces_an_early_preserved_copy() {
+    # A blip (the servers differ between the two reads of one capture) may preserve the
+    # list early. The real death comes later, and the list shown must be the LATER one.
+    local bin sdir pdir meta snapdir ev
+    _death_snap_fixture sr
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 1 failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" "$ev/s2.json" || fail "blip capture failed"
+    [[ "$(ls "$snapdir/deaths" | wc -l | tr -d ' ')" == 1 ]] || fail "the blip should have kept one early copy: $(ls "$snapdir/deaths" 2>&1)"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 3 failed"
+    sleep 1
+    cp "$snapdir/latest.json" "$ev/last-list-of-the-old-server.json"
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture after the death failed"
+    [[ "$(ls "$snapdir/deaths" | wc -l | tr -d ' ')" == 1 ]] || fail "one copy per death expected: $(ls "$snapdir/deaths")"
+    cmp -s "$snapdir"/deaths/*.json "$ev/last-list-of-the-old-server.json" || fail "the preserved copy is not the last list of the old server"
+}
+
+test_death_a_copy_a_restore_pinned_is_never_replaced() {
+    local bin sdir pdir meta snapdir ev
+    _death_snap_fixture sq
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 1 failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" "$ev/s2.json" || fail "blip capture failed"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "capture 3 failed"
+    cp "$snapdir"/deaths/*.json "$ev/pinned-copy.json"
+    mkdir -p "$ev/data/restore"
+    printf '{"key":"x","rows":{}}\n' > "$ev/data/restore/death-$(basename "$(ls "$snapdir"/deaths/*.json)")"
+    sleep 1
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s2.json" || fail "capture after the death failed"
+    cmp -s "$snapdir"/deaths/*.json "$ev/pinned-copy.json" || fail "a copy that a restore pinned was replaced"
+}
+
+test_death_the_preserved_lists_keep_the_newest_five_and_every_unfinished_one() {
+    local bin sdir pdir meta snapdir ev i now f
+    _death_snap_fixture sp
+    mkdir -p "$snapdir/deaths" "$ev/data/restore"
+    now="$(date +%s)"
+    for i in 1 2 3 4 5 6 7 8; do
+        f="$snapdir/deaths/boot-aaaa-main-$i-$i.json"
+        jq -n --argjson i "$i" '{schema_version:2,n:$i}' > "$f"
+        _death_touch_at "$f" $(( now - 1000 * i ))
+    done
+    printf '{"key":"k","rows":{}}\n' > "$ev/data/restore/death-boot-aaaa-main-7-7.json"
+    printf '{"key":"k","rows":{},"final":{"outcome":"complete"}}\n' > "$ev/data/restore/death-boot-aaaa-main-6-6.json"
+    _death_snap_env "$ev" "$bin" "$sdir" "$pdir" "$meta" "$snapdir" "$ev/s1.json" || fail "snapshot failed"
+    for i in 1 2 3 4 5 7; do [[ -f "$snapdir/deaths/boot-aaaa-main-$i-$i.json" ]] || fail "list $i must be kept"; done
+    [[ ! -e "$snapdir/deaths/boot-aaaa-main-6-6.json" ]] || fail "list 6 (finished, beyond the newest 5) must go"
+    [[ ! -e "$snapdir/deaths/boot-aaaa-main-8-8.json" ]] || fail "list 8 (no restore, beyond the newest 5) must go"
+}
+
+test_death_the_state_prune_keeps_every_unfinished_state() {
+    local dir="$TMPDIR/death-stateprune" now i f
+    _death_fixture "$dir"
+    mkdir -p "$dir/data/restore"
+    now="$(date +%s)"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+        f="$dir/data/restore/death-old-$i.json"
+        if (( i <= 3 )); then printf '{"key":"k","rows":{}}\n' > "$f"; else printf '{"key":"k","rows":{},"final":{"outcome":"complete"}}\n' > "$f"; fi
+        _death_touch_at "$f" $(( now - 100000 + i * 100 ))
+    done
+    # 1..3 are the oldest and unfinished; 4 is the oldest finished
+    out="$(_death_pick "$dir" TMUX--homelab)" || fail "launch failed: $out"
+    for i in 1 2 3; do [[ -f "$dir/data/restore/death-old-$i.json" ]] || fail "unfinished state $i was pruned"; done
+    [[ ! -e "$dir/data/restore/death-old-4.json" ]] || fail "the oldest finished state beyond 10 must be pruned"
+    for i in 5 6 7 8 9 10 11 12 13; do [[ -f "$dir/data/restore/death-old-$i.json" ]] || fail "finished state $i is within the newest ten and must stay"; done
+}
+
 test_death_preserve_failure_leaves_latest_untouched() {
     local bin="$TMPDIR/sf-bin" sdir="$TMPDIR/sf-sess" pdir="$TMPDIR/sf-proj" meta="$TMPDIR/sf-meta" snapdir="$TMPDIR/sf-snaps" ev="$TMPDIR/sf-ev" before
     mkdir -p "$snapdir"

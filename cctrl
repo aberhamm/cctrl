@@ -20353,7 +20353,8 @@ _snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last go
     # Run just before latest.json is replaced. If a server the old latest.json
     # saw (same boot) is absent from the new capture, or has another pid or
     # start time, the old file is the last list of what that server held: copy
-    # it once to deaths/<boot>-<label>-<pid>-<start>.json (mode 600). 0 = nothing
+    # it to deaths/<boot>-<label>-<pid>-<start>.json (mode 600; a newer list replaces
+    # an earlier copy until a restore pinned it). 0 = nothing
     # to do or kept; 1 = a needed copy failed (the caller leaves latest.json alone).
     local dir="$1" new="$2" old="$1/latest.json" boot label pid start name dest tmp rc=0
     [[ -s "$old" ]] || return 0
@@ -20365,7 +20366,10 @@ _snapshot_deaths_preserve() { # snapshot_dir new_snapshot_file: keep the last go
         if jq -e --arg l "$label" --argjson p "$pid" --argjson s "$start" '(.servers // []) | any(.label == $l and .pid == $p and .start_time == $s)' "$new" >/dev/null 2>&1; then continue; fi
         name="${boot}-$(printf '%s' "$label" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')-${pid}-${start}.json"
         dest="$dir/deaths/$name"
-        [[ -e "$dest" ]] && continue
+        # An earlier copy of this server is only an early guess (a capture that saw
+        # the servers change can trigger one): a newer list replaces it, until a
+        # restore has pinned it by writing its state file.
+        if [[ -e "$dest" ]] && [[ -s "$(_restore_dir)/death-$name" ]]; then continue; fi
         if ! _cctrl_data_mkdir "$dir/deaths" 700 2>/dev/null; then rc=1; continue; fi
         tmp="$(mktemp "$dir/deaths/.copy-XXXXXX" 2>/dev/null)" || { rc=1; continue; }
         if cp "$old" "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv "$tmp" "$dest" 2>/dev/null; then :; else rm -f "$tmp"; rc=1; fi
@@ -21935,7 +21939,10 @@ _restore_death_core() {
         --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg now "$now" || {
         _restore_death_refuse "$json" 1 "cannot write the restore state; nothing launched"; _scratch_rm "$scratch"; return 1; }
     # shellcheck disable=SC2012
-    ls -1t "$rdir"/death-*.json 2>/dev/null | tail -n +11 | while IFS= read -r old; do rm -f "$old"; done
+    # Only the states of FINISHED deaths are ever pruned: an unfinished one still holds rows that are final.
+    ls -1t "$rdir"/death-*.json 2>/dev/null | tail -n +11 | while IFS= read -r old; do
+        [[ -n "$(jq -r '.final.outcome // empty' "$old" 2>/dev/null)" ]] && rm -f "$old"
+    done
 
     # ---- the engine, with the boot restore's gates and stricter limits ----
     _RS_BOOT=false; _RS_DEATH=true; _RS_BOOT_ID="$boot_id"; _RS_QUIET=false; _RS_NOTES=(); _RS_EXTRA_ATTENTION=0
