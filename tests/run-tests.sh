@@ -14686,95 +14686,96 @@ test_peer_mailbox_rewrite_survives_failing_jq() {
     # to write 0 bytes). For every distinct jq call a command makes, fail that
     # call alone and require: the mailbox is still intact; and when it is byte-
     # identical to before, recv printed nothing and exited non-zero.
-    local base="$TMPDIR/jqfail" bin="$TMPDIR/jqfail-bin" pybin="$TMPDIR/jqfail-pybin" run="$TMPDIR/jqfail-run"
+    local jf_base="$TMPDIR/jqfail" jf_bin="$TMPDIR/jqfail-bin" jf_pybin="$TMPDIR/jqfail-pybin" jf_run="$TMPDIR/jqfail-run"
     local real_py before out rc sig mode what hashes upd_hash n=0
-    mkdir -p "$base"
-    _jqfail_shim "$bin"
+    mkdir -p "$jf_base"
+    _jqfail_shim "$jf_bin"
     real_py="$(command -v python3)"
-    mkdir -p "$pybin"
-    cat > "$pybin/python3" <<SH
+    mkdir -p "$jf_pybin"
+    cat > "$jf_pybin/python3" <<SH
 #!/bin/bash
 if [[ "\${2:-}" == "rewrite" && "\$1" == */lib/mailbox.py ]]; then exit 1; fi
 exec "$real_py" "\$@"
 SH
-    chmod +x "$pybin/python3"
-    _drain_setup "$base/tpl" 2
-    before="$(cat "$base/tpl/messages.jsonl")"
+    chmod +x "$jf_pybin/python3"
+    _drain_setup "$jf_base/tpl" 2
+    before="$(cat "$jf_base/tpl/messages.jsonl")"
     for what in recv-single recv-all ack send; do
         for mode in helper fallback; do
             # Every distinct jq call this command makes.
-            rm -rf -- "$run"; cp -R "$base/tpl" "$run"
-            : > "$base/log"
-            _jqfail_run "$what" "$mode" "$run" "$bin" "$pybin" "$base/log" "" >/dev/null 2>&1 || true
-            hashes="$(cut -f1 "$base/log" | sort -u)"
+            rm -rf -- "$jf_run"; cp -R "$jf_base/tpl" "$jf_run"
+            : > "$jf_base/log"
+            _jqfail_run "$what" "$mode" "$jf_run" "$jf_bin" "$jf_pybin" "$jf_base/log" "" >/dev/null 2>&1 || true
+            hashes="$(cut -f1 "$jf_base/log" | sort -u)"
             [[ -n "$hashes" ]] || fail "$what/$mode: the jq shim saw no call"
-            upd_hash="$(grep -F 'ack_batch' "$base/log" | head -1 | cut -f1 || true)"
+            upd_hash="$(grep -F 'ack_batch' "$jf_base/log" | head -1 | cut -f1 || true)"
             for sig in $hashes; do
-                rm -rf -- "$run"; cp -R "$base/tpl" "$run"
-                : > "$base/log2"
+                rm -rf -- "$jf_run"; cp -R "$jf_base/tpl" "$jf_run"
+                : > "$jf_base/log2"
                 rc=0
-                out="$(_jqfail_run "$what" "$mode" "$run" "$bin" "$pybin" "$base/log2" "$sig" 2>"$base/err")" || rc=$?
+                out="$(_jqfail_run "$what" "$mode" "$jf_run" "$jf_bin" "$jf_pybin" "$jf_base/log2" "$sig" 2>"$jf_base/err")" || rc=$?
                 n=$((n + 1))
                 if [[ "$what" == send ]]; then
-                    _mailbox_intact "$run/messages.jsonl" 2 || [[ "$(jq -c 'select(type == "object")' "$run/messages.jsonl" | wc -l | tr -d ' ')" == 3 ]] \
+                    _mailbox_intact "$jf_run/messages.jsonl" 2 || [[ "$(jq -c 'select(type == "object")' "$jf_run/messages.jsonl" | wc -l | tr -d ' ')" == 3 ]] \
                         || fail "$what/$mode: failing jq $sig left a damaged mailbox"
-                    [[ "$(grep -c '^$' "$run/messages.jsonl" || true)" == 0 ]] || fail "$what/$mode: failing jq $sig wrote a blank line"
+                    [[ "$(grep -c '^$' "$jf_run/messages.jsonl" || true)" == 0 ]] || fail "$what/$mode: failing jq $sig wrote a blank line"
                     continue
                 fi
-                [[ -s "$run/messages.jsonl" ]] || fail "$what/$mode: failing jq $sig emptied the mailbox (rc $rc)"
-                _mailbox_intact "$run/messages.jsonl" 2 || fail "$what/$mode: failing jq $sig damaged the mailbox (rc $rc)"
-                if cmp -s "$run/messages.jsonl" <(printf '%s\n' "$before"); then
+                [[ -s "$jf_run/messages.jsonl" ]] || fail "$what/$mode: failing jq $sig emptied the mailbox (rc $rc)"
+                _mailbox_intact "$jf_run/messages.jsonl" 2 || fail "$what/$mode: failing jq $sig damaged the mailbox (rc $rc)"
+                if cmp -s "$jf_run/messages.jsonl" <(printf '%s\n' "$before"); then
                     if [[ "$what" == recv-* ]]; then
-                        [[ -z "$out" ]] || jq -e '.ok == false' <<< "$out" >/dev/null 2>&1 || fail "$what/$mode: store untouched but recv printed mail (jq $sig: $(grep -F "$sig" "$base/log" | head -1 | cut -c1-200)): $out"
+                        [[ -z "$out" ]] || jq -e '.ok == false' <<< "$out" >/dev/null 2>&1 || fail "$what/$mode: store untouched but recv printed mail (jq $sig: $(grep -F "$sig" "$jf_base/log" | head -1 | cut -c1-200)): $out"
                         [[ "$rc" -ne 0 ]] || fail "$what/$mode: store untouched but recv exited 0 (jq $sig)"
                     fi
                 fi
-                ls "$run" | grep -q 'messages.jsonl.tmp' && fail "$what/$mode: a temp file was left behind (jq $sig)"
+                compgen -G "$jf_run/messages.jsonl.tmp*" >/dev/null && fail "$what/$mode: a temp file was left behind (jq $sig)"
             done
             # The update call itself: rc 1, nothing printed, store byte-identical, mail queued.
             if [[ "$what" == recv-single && -n "$upd_hash" ]]; then
-                rm -rf -- "$run"; cp -R "$base/tpl" "$run"
+                rm -rf -- "$jf_run"; cp -R "$jf_base/tpl" "$jf_run"
                 rc=0
-                out="$(_jqfail_run "$what" "$mode" "$run" "$bin" "$pybin" "$base/log2" "$upd_hash" 2>"$base/err")" || rc=$?
+                out="$(_jqfail_run "$what" "$mode" "$jf_run" "$jf_bin" "$jf_pybin" "$jf_base/log2" "$upd_hash" 2>"$jf_base/err")" || rc=$?
                 [[ "$rc" -eq 1 ]] || fail "single recv with a failing update jq must exit 1, got $rc ($mode)"
                 [[ -z "$out" ]] || fail "single recv with a failing update jq printed: $out"
-                [[ -s "$base/err" ]] || fail "single recv with a failing update jq must say why on stderr"
-                cmp -s "$run/messages.jsonl" <(printf '%s\n' "$before") || fail "single recv with a failing update jq changed the store ($mode)"
-                [[ "$(jq -rs '[.[] | select(.status == "queued")] | length' "$run/messages.jsonl")" -eq 2 ]] || fail "mail must stay queued ($mode)"
+                [[ -s "$jf_base/err" ]] || fail "single recv with a failing update jq must say why on stderr"
+                cmp -s "$jf_run/messages.jsonl" <(printf '%s\n' "$before") || fail "single recv with a failing update jq changed the store ($mode)"
+                [[ "$(jq -rs '[.[] | select(.status == "queued")] | length' "$jf_run/messages.jsonl")" -eq 2 ]] || fail "mail must stay queued ($mode)"
             fi
         done
     done
     # A failing jq must not switch the addressee guard off: mail for an earlier
     # occupant of the name stays unread (not printed, not marked delivered).
-    mkdir -p "$base/guard"
-    CCTRL_DATA_DIR="$base/guard" "$ROOT/cctrl" peer register bob >/dev/null
-    CCTRL_DATA_DIR="$base/guard" "$ROOT/cctrl" peer register carol >/dev/null
-    CCTRL_DATA_DIR="$base/guard" CCTRL_NOW_UTC=2026-01-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --no-deliver -- old >/dev/null 2>&1
-    jq '.bob.created_at = "2026-06-01T00:00:00Z"' "$base/guard/peers.json" > "$base/guard/p" && mv "$base/guard/p" "$base/guard/peers.json"
-    : > "$base/log"
-    _jqfail_run recv-single helper "$base/guard" "$bin" "$pybin" "$base/log" "" >/dev/null 2>&1 || true
-    sig="$(grep -F 'created_at // ""' "$base/log" | head -1 | cut -f1 || true)"
+    mkdir -p "$jf_base/guard"
+    CCTRL_DATA_DIR="$jf_base/guard" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$jf_base/guard" "$ROOT/cctrl" peer register carol >/dev/null
+    CCTRL_DATA_DIR="$jf_base/guard" CCTRL_NOW_UTC=2026-01-01T00:00:00Z "$ROOT/cctrl" peer send bob --from carol --no-deliver -- old >/dev/null 2>&1
+    jq '.bob.created_at = "2026-06-01T00:00:00Z"' "$jf_base/guard/peers.json" > "$jf_base/guard/p" && mv "$jf_base/guard/p" "$jf_base/guard/peers.json"
+    : > "$jf_base/log"
+    _jqfail_run recv-single helper "$jf_base/guard" "$jf_bin" "$jf_pybin" "$jf_base/log" "" >/dev/null 2>&1 || true
+    sig="$(grep -F 'created_at // ""' "$jf_base/log" | head -1 | cut -f1 || true)"
     [[ -n "$sig" ]] || fail "guard check: no jq call reads the peer's created_at"
     for what in recv-single recv-all; do
         rc=0
-        out="$(_jqfail_run "$what" helper "$base/guard" "$bin" "$pybin" "$base/log2" "$sig" 2>/dev/null)" || rc=$?
+        out="$(_jqfail_run "$what" helper "$jf_base/guard" "$jf_bin" "$jf_pybin" "$jf_base/log2" "$sig" 2>/dev/null)" || rc=$?
         [[ "$rc" -ne 0 ]] || fail "$what: an unreadable peer record must fail, not skip the addressee guard: $out"
         [[ "$out" != *old* ]] || fail "$what: a failing jq leaked a guard-blocked message: $out"
-        [[ "$(jq -r '.status' "$base/guard/messages.jsonl")" == "queued" ]] || fail "$what: a failing jq delivered guard-blocked mail"
+        [[ "$(jq -r '.status' "$jf_base/guard/messages.jsonl")" == "queued" ]] || fail "$what: a failing jq delivered guard-blocked mail"
     done
     # A jq that exits 0 but emits only part of the rows is caught by the line count.
-    rm -rf -- "$run"; cp -R "$base/tpl" "$run"
+    rm -rf -- "$jf_run"; cp -R "$jf_base/tpl" "$jf_run"
     rc=0
-    out="$(JQ_TRUNCATE=1 _jqfail_run recv-all fallback "$run" "$bin" "$pybin" "$base/log2" "" 2>/dev/null)" || rc=$?
+    out="$(JQ_TRUNCATE=1 _jqfail_run recv-all fallback "$jf_run" "$jf_bin" "$jf_pybin" "$jf_base/log2" "" 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 1 && -z "$out" ]] || fail "a truncating jq in the fallback rewrite must refuse (rc 1, no output), got $rc: $out"
-    cmp -s "$run/messages.jsonl" <(printf '%s\n' "$before") || fail "a truncating jq in the fallback rewrite changed the store"
-    rm -rf -- "$base" "$bin" "$pybin" "$run"
+    cmp -s "$jf_run/messages.jsonl" <(printf '%s\n' "$before") || fail "a truncating jq in the fallback rewrite changed the store"
+    rm -rf -- "$jf_base" "$jf_bin" "$jf_pybin" "$jf_run"
     echo "ok: no failing jq truncated or corrupted the mailbox ($n failure points over recv, ack, send; helper and fallback rewrite)"
 }
 
 _jqfail_run() { # what mode data bin pybin log fail-hash -> runs one command under the shims
-    local what="$1" mode="$2" data="$3" bin="$4" pybin="$5" log="$6" hash="$7" path="$4:$PATH" id
-    [[ "$mode" == fallback ]] && path="$4:$5:$PATH"
+    local what="$1" mode="$2" data="$3" bin="$4" pybin="$5" log="$6" hash="$7" path id
+    path="$bin:$PATH"
+    [[ "$mode" == fallback ]] && path="$bin:$pybin:$PATH"
     case "$what" in
         recv-single) PATH="$path" JQ_SHIM_LOG="$log" JQ_FAIL_HASH="$hash" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --json ;;
         recv-all) PATH="$path" JQ_SHIM_LOG="$log" JQ_FAIL_HASH="$hash" CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer recv --as bob --all --json ;;
