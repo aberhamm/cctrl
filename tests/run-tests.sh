@@ -21217,7 +21217,8 @@ test_death_a_new_server_change_mid_run_stops_the_launch() {
 _death_swap_run() { # dir swap_at: two named rows, the server is replaced from re-read number swap_at on; prints "rc launches reads"
     local dir="$1" at="$2" dg rc=0
     rm -rf "$dir/reads" "$dir/data/restore"; : > "$dir/launch.log"
-    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:3000,start_time:($ns+50),instance_id:null,sessions:0}]' > "$dir/servers-later.json"
+    jq -n --argjson ns "$(cat "$dir/new-start")" --argjson p "${SWAP_PID:-3000}" --argjson d "${SWAP_START_DELTA:-50}" \
+        '[{label:"main",socket:"/x/main",pid:$p,start_time:($ns+$d),instance_id:null,sessions:0}]' > "$dir/servers-later.json"
     dg="$(_death_digest "$dir")"
     CCTRL_RESTORE_WAVE_SIZE=1 CCTRL_FAKE_SERVER_IDENTITY_AFTER_FILE="$dir/servers-later.json" CCTRL_FAKE_SERVER_IDENTITY_SWAP_AT="$at" \
         CCTRL_FAKE_SERVER_IDENTITY_COUNT_FILE="$dir/reads" _death_run "$dir" --only-exact TMUX--cctrl --only-exact TMUX--homelab --plan "$dg" </dev/null >"$dir/swap.out" 2>&1 || rc=$?
@@ -21242,6 +21243,31 @@ test_death_a_server_swapped_inside_a_wave_stops_the_next_launch() {
         [[ "$n" == "$want" ]] || fail "swap at re-read $at: want $want launched, got $n (rc $rc): $(cat "$dir/swap.out")"
         [[ "$rc" == 1 ]] || fail "swap at re-read $at: want rc 1, got $rc: $(cat "$dir/swap.out")"
     done
+}
+
+test_death_a_reused_pid_with_another_start_is_another_server() {
+    # A server that reuses the pid but started at another time is another server: swapped inside a
+    # wave it stops the run, and in place of the dead one it still counts as a replacement.
+    local dir="$(_death_tmp pidreuse)" r rc n
+    _death_fixture "$dir"
+    _restore_sleep_stub "$dir" 'exit 0'
+    r="$(SWAP_PID=2000 SWAP_START_DELTA=50 _death_swap_run "$dir" 1)"; read -r rc n _ <<< "$r"
+    [[ "$rc" == 1 && "$n" == 0 ]] || fail "same pid, other start, from the first re-read: want rc 1 and no launch, got $r"
+    dir="$(_death_tmp pidreuse2)"; _death_fixture "$dir"
+    jq -n --argjson ns "$(cat "$dir/new-start")" '[{label:"main",socket:"/x/main",pid:1000,start_time:$ns,instance_id:null,sessions:0}]' > "$dir/servers-now.json"
+    local out; out="$(_death_run "$dir" --json </dev/null 2>&1)" || true
+    [[ "$(jq -r '.rows | length' <<< "$out" 2>/dev/null)" -ge 1 ]] || fail "a new server that reuses the dead pid (another start) must list its rows: $out"
+}
+
+test_death_a_list_is_bound_to_the_server_it_was_made_under() {
+    # The same start time, another pid: still another server, the list's digest no longer fits.
+    local dir="$(_death_tmp digestpid)" dg rc=0 out
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    jq '.[0].pid = 2001' "$dir/servers-now.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/servers-now.json"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 64 ]] || fail "a list made under another server pid must be refused, got rc $rc: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched under another server"
 }
 
 test_death_a_stop_inside_a_wave_ends_the_wave_at_once() {
