@@ -20446,9 +20446,9 @@ test_death_old_release_reads_a_new_snapshot() {
 }
 
 _death_touch_at() { # file epoch: set the file's mtime
-    local f="$1" e="$2" t
-    t="$(date -r "$e" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$e" +%Y%m%d%H%M.%S)"
-    touch -t "$t" "$f"
+    local tfile="$1" tepoch="$2" tstamp
+    tstamp="$(date -r "$tepoch" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$tepoch" +%Y%m%d%H%M.%S)"
+    touch -t "$tstamp" "$tfile"
 }
 
 _death_middle_server() { # dir: a snapshot saw a middle server (pid 1500) that lived and died before the current one
