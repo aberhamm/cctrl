@@ -39,11 +39,24 @@ class ClaudeTransportTests(unittest.TestCase):
     def own_target(self):
         return bc.discover_sessions(self.root / 'config')[0]
 
-    def raw_send(self, frames):
+    def raw_send(self, frames, *, rejected_ok=False, gap=0):
+        # rejected_ok: the server closes on a bad first frame (_receive raises
+        # ProtocolError and the connection context exits), which can happen
+        # before the client sends its next frame. For a case that expects that
+        # rejection only, a close during the send is the expected outcome; every
+        # other caller still fails on a broken pipe. gap pauses between frames
+        # so a test can take that race deterministically.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.connect(self.endpoint.socket_path)
-            for frame in frames:
-                connection.sendall((json.dumps(frame) + '\n').encode())
+            for index, frame in enumerate(frames):
+                if index and gap:
+                    time.sleep(gap)
+                try:
+                    connection.sendall((json.dumps(frame) + '\n').encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    if not rejected_ok:
+                        raise
+                    break
             if sys.platform == 'darwin':
                 time.sleep(0.15)
             try:
@@ -97,8 +110,13 @@ class ClaudeTransportTests(unittest.TestCase):
         self.raw_send([self.frame()])
         self.wait_error()
         self.endpoint.errors.clear()
-        self.raw_send([{'type': 'auth', 'token': '0' * 32}, self.frame()])
-        self.wait_error()
+        # The server closes on the bad first frame; the second frame may or may
+        # not be sent before that. Either way it must not be delivered.
+        for gap in (0, 0.2):
+            self.endpoint.errors.clear()
+            self.raw_send([{'type': 'auth', 'token': '0' * 32}, self.frame()],
+                          rejected_ok=True, gap=gap)
+            self.wait_error()
 
     def test_forged_reply_address_is_rejected_after_auth(self):
         self.raw_send([{'type': 'auth', 'token': self.endpoint._token},
