@@ -21270,6 +21270,110 @@ test_death_a_list_is_bound_to_the_server_it_was_made_under() {
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched under another server"
 }
 
+_death_shim() { # dir name pattern body: a command that replaces NAME when an argument contains PATTERN (BODY runs then), else runs the real one
+    local dir="$1" name="$2" pat="$3" body="$4" real
+    real="$(command -v "$name")"
+    cat > "$dir/bin/$name" <<SH
+#!/bin/bash
+for a in "\$@"; do
+    case "\$a" in *$pat*) $body ;; esac
+done
+exec "$real" "\$@"
+SH
+    chmod +x "$dir/bin/$name"
+}
+
+test_death_a_prepared_file_that_is_not_what_it_should_be_launches_nothing() {
+    # The three files the run builds before it launches (the filtered plan, the move that installs it,
+    # the list of known ids) each stop the run when they come out wrong, even when no tool errors.
+    local how dir dg rc out
+    for how in plan-not-rows plan-not-moved known-ids-not-list; do
+        dir="$(_death_tmp "prep-$how")"
+        _death_fixture "$dir"
+        dg="$(_death_digest "$dir")"
+        case "$how" in
+            plan-not-rows) _death_shim "$dir" jq 'disposition' 'echo "{\"rows\":\"x\"}"; exit 0' ;;
+            plan-not-moved) _death_shim "$dir" mv 'plan2.json' 'exit 1' ;;
+            known-ids-not-list) _death_shim "$dir" jq 'shadowed_task_ids' 'echo "{}"; exit 0' ;;
+        esac
+        rc=0; out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        [[ "$rc" == 1 ]] || fail "$how: want exit 1, got $rc: $out"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: the row launched anyway"
+    done
+}
+
+test_death_a_codex_rollout_is_found_in_the_archive_and_the_newest_one_counts() {
+    # An archived rollout counts, and so does the newest of several rollouts of one thread.
+    local how dir out ns old
+    for how in archived newest-of-several; do
+        dir="$(_death_tmp "codexev-$how")"
+        _death_fixture "$dir"
+        ns="$(cat "$dir/new-start")"
+        old="$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl"
+        if [[ "$how" == archived ]]; then
+            rm -f "$old"; mkdir -p "$dir/codex-home/archived_sessions"
+            : > "$dir/codex-home/archived_sessions/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl"
+            _death_touch_at "$dir/codex-home/archived_sessions/rollout-2026-08-05T11-00-00-conv-ccc-333.jsonl" $(( ns + 30 ))
+        else
+            mkdir -p "$dir/codex-home/sessions/2026/08/06"
+            : > "$dir/codex-home/sessions/2026/08/06/rollout-2026-08-06T11-00-00-conv-ccc-333.jsonl"
+            _death_touch_at "$dir/codex-home/sessions/2026/08/06/rollout-2026-08-06T11-00-00-conv-ccc-333.jsonl" $(( ns + 30 ))
+        fi
+        out="$(_death_run "$dir" </dev/null 2>&1)" || true
+        grep "TMUX--codexproj" <<< "$out" | grep -q "its Codex rollout changed" || fail "$how: a rollout changed after the death must make the row touched: $out"
+    done
+}
+
+test_death_the_gap_limits_are_inclusive() {
+    # Exactly 15 minutes needs no --accept-gap; exactly 24 hours is allowed with one.
+    local dir out rc how mins flag
+    for how in "15:" "1440:--accept-gap 1440"; do
+        mins="${how%%:*}"; flag="${how#*:}"
+        dir="$(_death_tmp "gapedge-$mins")"
+        _death_fixture "$dir"
+        _death_set_snapshot "$dir" ".servers[0].start_time = $(( $(date +%s) - 400000 )) | .generated_at = \"$(date -u -r $(( $(cat "$dir/new-start") - mins * 60 )) +%Y-%m-%dT%H:%M:%SZ)\""
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab $flag)" || rc=$?
+        [[ "$rc" == 0 && "$(_restore_spawn_count "$dir")" == 1 ]] || fail "a gap of exactly $mins minutes must launch ($flag): rc $rc: $out"
+    done
+}
+
+test_death_the_crash_loop_window_is_six_hours() {
+    # Restores 2 hours ago count: one needs --again, a second makes a third refused.
+    local dir="$(_death_tmp loopwin)" out rc=0 now
+    _death_fixture "$dir"
+    now="$(date +%s)"
+    mkdir -p "$dir/data/restore"
+    jq -n --argjson n "$now" '{key:"death-boot-aaaa-main-1-1",launched_at_epoch:($n-7200),rows:{}}' > "$dir/data/restore/death-boot-aaaa-main-1-1.json"
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect loopwin-one 64 "$out" "$rc"
+    assert_contains "$out" "--again"
+    jq -n --argjson n "$now" '{key:"death-boot-aaaa-main-2-2",launched_at_epoch:($n-5400),rows:{}}' > "$dir/data/restore/death-boot-aaaa-main-2-2.json"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab --again)" || rc=$?
+    _death_expect loopwin-two 64 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "two restores 2 hours ago must refuse a third"
+}
+
+test_death_a_touch_check_that_crashes_at_the_launch_launches_nothing() {
+    # The list said launchable; at the launch the touch check itself fails: not launched.
+    local dir="$(_death_tmp touchcrash)" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    _death_shim "$dir" python3 'death-touched' 'exit 1'
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the touch check failed: $out"
+    assert_contains "$out" "touch check failed"
+}
+
+test_death_a_restore_directory_that_cannot_be_prepared_launches_nothing() {
+    local dir="$(_death_tmp dirinit)" out rc=0 dg
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    mkdir -p "$dir/data/restore"; rm -rf "$dir/data/restore/runs"; : > "$dir/data/restore/runs"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 1 && "$(_restore_spawn_count "$dir")" == 0 ]] || fail "want rc 1 and no launch, got $rc: $out"
+    assert_contains "$out" "restore directory cannot be"
+}
+
 test_death_a_stop_inside_a_wave_ends_the_wave_at_once() {
     # Three rows in one wave; the server is replaced before the second. The third row is not even
     # looked at: it is deferred, and nothing else reads the server again.
