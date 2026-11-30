@@ -14814,6 +14814,36 @@ test_peer_recv_single_stamps_and_prints_the_ack_command() {
     echo "ok: single recv stamps the token, prints it, and ends with the ready ack command"
 }
 
+test_peer_ack_guard_uses_the_provider_id() {
+    # Mail addressed to a provider task id is ackable only by the peer that
+    # holds that id; a peer with another id, or none, is refused (rc 64) and
+    # the row stays delivered. Identity resolution (which needs a live provider
+    # session for a peer with an id) is replaced by the values it would set.
+    local data="$TMPDIR/ack-provider" out rc id ptid
+    mkdir -p "$data"
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register bob >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer register carol >/dev/null
+    CCTRL_DATA_DIR="$data" "$ROOT/cctrl" peer send bob --from carol --no-deliver -- hi >/dev/null 2>&1
+    jq '.recipient_provider_task_id = "task-A" | .status = "delivered"' "$data/messages.jsonl" > "$data/m" && mv "$data/m" "$data/messages.jsonl"
+    id="$(jq -r '.id' "$data/messages.jsonl")"
+    for ptid in "" "task-B"; do
+        rc=0
+        # shellcheck disable=SC2016 # evaluated in the sourced shell
+        out="$(PTID="$ptid" CCTRL_DATA_DIR="$data" cctrl_source_eval '
+            _mailbox_resolve_identity_for_mode() { MAILBOX_RESOLVED_IDENTITY=bob; MAILBOX_RESOLVED_PEER_CREATED=""; MAILBOX_RESOLVED_PROVIDER_ID="$PTID"; }
+            _peer_cmd_ack "'"$id"'" --as bob --json' 2>&1)" || rc=$?
+        [[ "$rc" -eq 64 ]] || fail "ack with provider id '${ptid:-none}' against a row for task-A must exit 64, got $rc: $out"
+        [[ "$(jq -r '.status' "$data/messages.jsonl")" == "delivered" ]] || fail "a refused ack changed the row (provider id '${ptid:-none}')"
+    done
+    rc=0
+    # shellcheck disable=SC2016 # evaluated in the sourced shell
+    out="$(PTID=task-A CCTRL_DATA_DIR="$data" cctrl_source_eval '
+        _mailbox_resolve_identity_for_mode() { MAILBOX_RESOLVED_IDENTITY=bob; MAILBOX_RESOLVED_PEER_CREATED=""; MAILBOX_RESOLVED_PROVIDER_ID="$PTID"; }
+        _peer_cmd_ack "'"$id"'" --as bob --json' 2>&1)" || rc=$?
+    [[ "$rc" -eq 0 && "$(jq -r '.status' "$data/messages.jsonl")" == "acked" ]] || fail "the holder of task-A must be able to ack (rc $rc): $out"
+    echo "ok: the ack guard compares the provider id: other or no id refused, the holder acks"
+}
+
 test_peer_ack_applies_addressee_guard() {
     # A name recycled to a newer occupant must not ack mail delivered to a
     # predecessor: by id (rc 64, reason named), in a batch (rc 0 plus a
