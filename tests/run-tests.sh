@@ -21651,6 +21651,48 @@ test_death_a_name_two_conversations_carry_never_launches_the_unlisted_one() {
     done
 }
 
+test_death_a_refused_ambiguous_name_refuses_in_front_and_writes_no_state() {
+    # --background must refuse up front (exit 64, nothing detached), and a refused run must not
+    # leave a restore state behind: that state would count as "another restore started".
+    local how dir out rc dg
+    for how in foreground background; do
+        dir="$(_death_tmp "twinstate")"
+        _death_fixture "$dir"
+        _death_add_twin "$dir" not-live
+        dg="$(_death_digest "$dir")"
+        : > "$dir/bg.log"
+        rc=0
+        if [[ "$how" == background ]]; then
+            out="$(CCTRL_RESTORE_BACKGROUND_EXEC_LOG="$dir/bg.log" CCTRL_SESSION_NAME=TMUX--x _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" --background </dev/null 2>&1)" || rc=$?
+        else
+            out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        fi
+        _death_expect "$how" 64 "$out" "$rc"
+        assert_contains "$out" "more than one conversation carries the name"
+        [[ ! -s "$dir/bg.log" ]] || fail "$how: a refused request was detached anyway: $(cat "$dir/bg.log")"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: a conversation launched"
+        ! ls "$dir"/data/restore/death-*.json >/dev/null 2>&1 || fail "$how: a refused run wrote a restore state: $(ls "$dir"/data/restore)"
+    done
+}
+
+test_death_a_pick_that_matches_no_restorable_plan_row_by_name_and_id_refuses() {
+    # The listed row TMUX--homelab (conversation conv-bbb-222) has no restorable plan row of its own;
+    # another row with the same id is restorable under a different name, and a different conversation
+    # (conv-zzz-999) is restorable under the listed name. Only the id match keeps the wrong one from
+    # starting, and a run that starts nothing must say so instead of "restored=0" with exit 0.
+    local dir out rc=0
+    dir="$(_death_tmp "idmatch")"
+    _death_fixture "$dir"
+    _death_add_twin "$dir" not-live
+    _death_set_snapshot "$dir" '.tasks += [.tasks[] | select(.provider_task_id == "conv-bbb-222" and .live == true) | .tmux_session = "TMUX--homelab-old" | .live = false]'
+    _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222" and .live == true)).cwd = "relative/dir"'
+    out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect idmatch 64 "$out" "$rc"
+    assert_contains "$out" "matches no row that can be restored from the plan"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "a conversation launched that is not the listed one: $(cat "$dir/launch.log")"
+    ! grep -q "conv-zzz-999" "$dir/launch.log" 2>/dev/null || fail "the unlisted conversation launched"
+}
+
 test_death_a_launch_that_could_not_be_logged_stays_pickable() {
     # The mark "launching" is written before the launch line. When that line cannot be written
     # nothing starts, so the row must not stay "outcome unknown": a later list shows it again.
@@ -21669,6 +21711,7 @@ SH
     chmod +x "$dir/bin/jq"
     out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
     (( rc != 0 )) || fail "a launch that could not be logged must not exit 0: $out"
+    assert_contains "$out" "the launch could not be logged"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the launch line could not be written"
     rm -f "$dir/bin/jq"
     out="$(_death_run "$dir" --json </dev/null 2>&1)" || true

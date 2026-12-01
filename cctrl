@@ -22253,6 +22253,27 @@ _restore_death_core() {
         _restore_death_refuse "$json" 1 "could not build the list of picked sessions; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
+    # A name that more than one restorable plan row carries is ambiguous: refused, never guessed.
+    # A pick that matches no restorable plan row (name AND id) would end as "restored=0": refused too.
+    # Both checks run before anything is written, so a refusal uses no crash-loop budget.
+    local ambiguous missing check_out
+    if ! check_out="$(jq -r --argjson picks "$picked_json" '
+            "A:" + ([$picks[] as $p | select(([.rows[] | select(.disposition == "restore" and (.tmux_session // "") == $p.name)] | length) > 1) | $p.name] | join(", ")),
+            "M:" + ([$picks[] as $p | select(([.rows[] | select(.disposition == "restore" and (.tmux_session // "") == $p.name and (.provider_task_id // "") == $p.id)] | length) == 0) | $p.name] | join(", "))' "$planf")" \
+        || [[ "$check_out" != A:*$'\n'M:* ]]; then
+        _restore_death_refuse "$json" 1 "could not check the picked names against the plan; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
+    ambiguous="${check_out%%$'\n'*}"; ambiguous="${ambiguous#A:}"
+    missing="${check_out#*$'\n'}"; missing="${missing#M:}"
+    if [[ -n "$ambiguous" ]]; then
+        _restore_death_refuse "$json" 64 "more than one conversation carries the name ($ambiguous); nothing launched"
+        _scratch_rm "$scratch"; return 64
+    fi
+    if [[ -n "$missing" ]]; then
+        _restore_death_refuse "$json" 64 "$missing matches no row that can be restored from the plan; nothing launched"
+        _scratch_rm "$scratch"; return 64
+    fi
     # The state file pins the source: a source that changed since the first launch refuses.
     # A pin that cannot be read refuses, and the write below checks it once more.
     if [[ -e "$state_file" ]]; then
@@ -22313,17 +22334,6 @@ _restore_death_core() {
         || ! jq -e 'type == "object"' "$scratch/source.json" >/dev/null 2>&1; then
         _restore_death_refuse "$json" 1 "could not record the snapshot this run uses; nothing launched"
         _scratch_rm "$scratch"; return 1
-    fi
-    # A name that more than one restorable plan row carries is ambiguous: refused, never guessed.
-    local ambiguous
-    if ! ambiguous="$(jq -r --argjson picks "$picked_json" '
-            [$picks[] as $p | select(([.rows[] | select(.disposition == "restore" and (.tmux_session // "") == $p.name)] | length) > 1) | $p.name] | join(", ")' "$planf")"; then
-        _restore_death_refuse "$json" 1 "could not check the picked names against the plan; nothing launched"
-        _scratch_rm "$scratch"; return 1
-    fi
-    if [[ -n "$ambiguous" ]]; then
-        _restore_death_refuse "$json" 64 "more than one conversation carries the name ($ambiguous); nothing launched"
-        _scratch_rm "$scratch"; return 64
     fi
     # A filter or file step that fails stops the run: the unfiltered plan would launch every row.
     # A row is kept only when BOTH its name and its conversation id are a pick.
