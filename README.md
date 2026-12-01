@@ -2527,10 +2527,11 @@ line on stderr, and a full run ends with a slowest-20 table. An unknown name
 exits 64. A filtered run prints `FILTERED RUN: N of M` and skips the Python
 unittests; it is not a gate. (`/bin/bash` 3.2 timings are whole seconds.)
 
-Since plan 105 P4 there is no call list: every `test_*()` definition in
-`tests/run-tests.sh` runs, in source order, each in its own subshell (so an
+Since plan 105 P4 there is no call list: every `test_*()` definition in the
+files `_RT_FILES` names in `tests/run-tests.sh` (that file, plus any
+`tests/suite/*.sh` it loads) runs, in source order, each in its own subshell (so an
 `export`, `cd` or trap in one test cannot leak into the next). Three small
-lists in the file, each entry with a reason, are the only exceptions:
+lists in `tests/run-tests.sh`, each entry with a reason, are the only exceptions:
 `RUN_FIRST` (the tmux shim contract, then the private-tmux guard), `SKIP` (defined, never run) and
 `RUN_LAST` (`test_tmux_sockets_left_behind`). To add a test, define it; to
 run a focused group use `CCTRL_TEST_ONLY=<group>` (groups are the

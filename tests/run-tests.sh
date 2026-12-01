@@ -194,6 +194,10 @@ _runner_finish() {
 }
 # <<< test runner
 _RT_SELF="$ROOT/tests/run-tests.sh"
+# Every file that defines tests, in load order (this file first). Readers that
+# look at the test source (discovery, lints, registry checks) go through this
+# list or `_rt_cat`, never through "$ROOT/tests/run-tests.sh" alone.
+_RT_FILES=("$_RT_SELF")
 _runner_parse "$@"
 # Build speed: a FULL run (no test names, no CCTRL_TEST_NAMES, no group, not
 # --list) takes the host-wide suite lock and, only if it ends green on a clean
@@ -1381,7 +1385,8 @@ SH
 
 test_syntax() {
     bash -n "$ROOT/cctrl"
-    bash -n "$ROOT/tests/run-tests.sh"
+    local rtf
+    for rtf in "${_RT_FILES[@]}"; do bash -n "$rtf"; done
     bash -n "$ROOT/install.sh"
     zsh -n "$ROOT/completions/_cctrl"
 
@@ -1455,12 +1460,25 @@ test_every_defined_test_is_registered() {
     # Checks (see _registration_problems): every SKIP/RUN_FIRST/RUN_LAST/group
     # entry names a defined test (SKIP and RUN_* entries carry a reason);
     # no test is reachable only through a group (undiscoverable); discovery equals an
-    # independent grep count; no duplicates. "Every tests/suite/*.sh was
-    # sourced" arrives with the split (P6).
-    local problems
-    problems="$(_registration_problems "$ROOT/tests/run-tests.sh")"
+    # independent grep count; no duplicates. Also: the files in tests/suite/
+    # are exactly the ones _RT_FILES loads, and every discovered test is
+    # defined (so a piece that was listed but never sourced cannot go quiet).
+    local problems all="$TMPDIR/reg-real-all.sh" rtf want have n_disc
+    _rt_cat > "$all"
+    problems="$(_registration_problems "$all")"
     [[ -z "$problems" ]] || fail "test registry problems:
 $problems"
+    want="$(for rtf in "${_RT_FILES[@]}"; do
+        [[ -f "$rtf" ]] || fail "a file in _RT_FILES does not exist: $rtf"
+        [[ "$rtf" == "$_RT_SELF" ]] || printf '%s\n' "${rtf#"$ROOT/tests/suite/"}"
+    done | sort)"
+    have="$(find "$ROOT/tests/suite" -maxdepth 1 -name '*.sh' 2>/dev/null | sed 's|.*/||' | sort || true)"
+    [[ "$want" == "$have" ]] || fail "tests/suite/*.sh and _RT_FILES differ
+loaded: $want
+on disk: $have"
+    while IFS= read -r n_disc; do
+        declare -F "$n_disc" >/dev/null || fail "discovered test is not defined: $n_disc"
+    done < <(_rt_discover)
     echo "ok: every defined test_* function is registered"
 }
 
@@ -1542,7 +1560,7 @@ test_no_unreferenced_functions() {
     # line). Approximate: any second mention (comment, string) keeps a function
     # alive; install/, contrib/, plugins/ and skills/ are not scanned, so a
     # function used only there must be allowlisted.
-    local allow=" " dead="" f n files=("$ROOT/cctrl" "$ROOT/tests/run-tests.sh")
+    local allow=" " dead="" f n files=("$ROOT/cctrl" "${_RT_FILES[@]}")
     [[ -d "$ROOT/lib" ]] && files+=("$ROOT/lib")
     [[ -d "$ROOT/hooks" ]] && files+=("$ROOT/hooks")
     [[ -d "$ROOT/completions" ]] && files+=("$ROOT/completions")
@@ -1690,13 +1708,13 @@ FX
     # Discovery (P4): --list is every definition minus the SKIP entries, in
     # source order, with RUN_LAST last.
     local n_def n_skip
-    n_def="$(grep -Ec '^test_[A-Za-z0-9_]+\(\)' "$ROOT/tests/run-tests.sh")"
-    n_skip="$(grep -c '^_rt_register SKIP ' "$ROOT/tests/run-tests.sh")"
+    n_def="$(_rt_cat | grep -Ec '^test_[A-Za-z0-9_]+\(\)')"
+    n_skip="$(_rt_cat | grep -c '^_rt_register SKIP ')"
     [[ "$(printf '%s\n' "$out" | grep -c '^test_')" -eq $(( n_def - n_skip )) ]] || fail "real --list should be every definition minus the $n_skip SKIP entries"
     local n_sk
     while IFS= read -r n_sk; do
         if grep -Fxq -- "$n_sk" <<<"$out"; then fail "real --list contains the SKIP-listed test $n_sk"; fi
-    done < <(grep '^_rt_register SKIP ' "$ROOT/tests/run-tests.sh" | awk '{print $3}')
+    done < <(_rt_cat | grep '^_rt_register SKIP ' | awk '{print $3}')
     [[ "$(printf '%s\n' "$out" | tail -n 1)" == "test_tmux_sockets_left_behind" ]] || fail "real --list should end with the RUN_LAST test"
     [[ "$(printf '%s\n' "$out" | grep -c '^test_')" -gt 400 ]] || fail "real --list has too few tests"
     rc=0; out="$("${clean[@]}" "$BASH" "$ROOT/tests/run-tests.sh" test_no_such_test_zz 2>&1)" || rc=$?
@@ -20097,7 +20115,7 @@ test_death_no_test_shares_a_fixture_directory_with_another() {
     # Every death test builds its fixtures under its own mktemp directory. A literal
     # $TMPDIR/<name> would be shared by two tests that pick the same name.
     local hits
-    hits="$(sed -n '/^_death_tmp()/,/^test_death_a_new_server_change_mid_run_stops_the_launch/p' "$ROOT/tests/run-tests.sh" | grep -n '\$TMPDIR/\(death\|s[a-z]*\)-[a-z]' | grep -v 'mktemp -d' || true)"
+    hits="$(_rt_cat | sed -n '/^_death_tmp()/,/^test_death_a_new_server_change_mid_run_stops_the_launch/p' | grep -n '\$TMPDIR/\(death\|s[a-z]*\)-[a-z]' | grep -v 'mktemp -d' || true)"
     [[ -z "$hits" ]] || fail "a death test uses a fixed fixture path: $hits"
 }
 
@@ -32567,8 +32585,8 @@ test_suite_pass_stamp_rules() {
     suite_stamp_check "$(printf '%040d' 5)" 5.3 3.14 || fail "prune removed the newest stamp"
     # run-tests.sh records only after every gate, on the full path.
     local last rep
-    last="$(grep -n 'suite_record_pass' "$ROOT/tests/run-tests.sh" | tail -1 | cut -d: -f1)"
-    rep="$(grep -n '^_runner_report || exit 1' "$ROOT/tests/run-tests.sh" | tail -1 | cut -d: -f1)"
+    last="$(_rt_cat | grep -n 'suite_record_pass' | tail -1 | cut -d: -f1)"
+    rep="$(_rt_cat | grep -n '^_runner_report || exit 1' | tail -1 | cut -d: -f1)"
     [[ -n "$last" && -n "$rep" ]] || fail "run-tests.sh never records a pass after the report"
     (( last > rep )) || fail "the pass record must come after the final report"
     echo "ok: pass stamps only on full green clean runs; keyed on tree+bash+python; pruned"
@@ -33017,7 +33035,7 @@ _group_tests() {
 }
 
 # --- Registry and run (plan 105 P4) -------------------------------------
-# A test is any `test_*()` definition in this file (awk, source order; not
+# A test is any `test_*()` definition in a file of _RT_FILES (awk, source order; not
 # `declare -F`, which sorts alphabetically on bash 3.2). Three small explicit
 # lists, each entry registered with a reason:
 #   RUN_FIRST  runs before everything else, also in a focused group
@@ -33038,11 +33056,14 @@ _rt_register RUN_FIRST test_private_tmux_shim_contract 'before the guard below: 
 _rt_register RUN_FIRST test_tmux_default_server_is_private 'before any test, focused group or not: proves a bare tmux hits the private server (plan 071 p5 incident)'
 _rt_register SKIP test_task_inventory_provider_neutral_readonly 'fails at HEAD d0f93f0 too (its fake tmux list-sessions output is rejected as invalid-session-identity); it was only ever run through the task-inventory and codex-ownership-matrix groups. Plan 105 P4c: fixing the stale fixture is a follow-up'
 _rt_register RUN_LAST test_tmux_sockets_left_behind 'backstop: fails if any earlier test left a socket in the private dir, so it must run after all of them'
+_rt_cat() { # every test source file, in load order, as one stream
+    cat "${_RT_FILES[@]}"
+}
 _rt_discover() { # discovered test names in source order, minus the three lists
     awk -v special="$_RT_RUN_FIRST $_RT_SKIP $_RT_RUN_LAST" '
         BEGIN { n = split(special, a, " "); for (i = 1; i <= n; i++) sp[a[i]] = 1 }
         /^test_[A-Za-z0-9_]+\(\)/ { name = $0; sub(/\(\).*/, "", name); if (!(name in sp)) print name }
-    ' "$_RT_SELF"
+    ' "${_RT_FILES[@]}"
 }
 
 _rt_n=""
