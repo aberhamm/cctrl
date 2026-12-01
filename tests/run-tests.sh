@@ -195,8 +195,9 @@ _runner_finish() {
 # <<< test runner
 _RT_SELF="$ROOT/tests/run-tests.sh"
 # Every file that defines tests, in load order (this file first). Readers that
-# look at the test source (discovery, lints, registry checks) go through this
-# list or `_rt_cat`, never through "$ROOT/tests/run-tests.sh" alone.
+# look at the test definitions (discovery, lints, registry checks) go through
+# this list or `_rt_cat`. Readers of the runner block or of the tail of this
+# file (the entry) keep reading "$ROOT/tests/run-tests.sh" itself.
 _RT_FILES=("$_RT_SELF")
 _runner_parse "$@"
 # Build speed: a FULL run (no test names, no CCTRL_TEST_NAMES, no group, not
@@ -32585,8 +32586,8 @@ test_suite_pass_stamp_rules() {
     suite_stamp_check "$(printf '%040d' 5)" 5.3 3.14 || fail "prune removed the newest stamp"
     # run-tests.sh records only after every gate, on the full path.
     local last rep
-    last="$(_rt_cat | grep -n 'suite_record_pass' | tail -1 | cut -d: -f1)"
-    rep="$(_rt_cat | grep -n '^_runner_report || exit 1' | tail -1 | cut -d: -f1)"
+    last="$(grep -n 'suite_record_pass' "$ROOT/tests/run-tests.sh" | tail -1 | cut -d: -f1)"
+    rep="$(grep -n '^_runner_report || exit 1' "$ROOT/tests/run-tests.sh" | tail -1 | cut -d: -f1)"
     [[ -n "$last" && -n "$rep" ]] || fail "run-tests.sh never records a pass after the report"
     (( last > rep )) || fail "the pass record must come after the final report"
     echo "ok: pass stamps only on full green clean runs; keyed on tree+bash+python; pruned"
