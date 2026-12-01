@@ -21348,12 +21348,13 @@ test_death_a_prepared_file_that_is_not_what_it_should_be_launches_nothing() {
     # The three files the run builds before it launches (the filtered plan, the move that installs it,
     # the list of known ids) each stop the run when they come out wrong, even when no tool errors.
     local how dir dg rc out
-    for how in plan-not-rows plan-not-moved known-ids-not-list; do
+    for how in check-not-two-lines plan-not-rows plan-not-moved known-ids-not-list; do
         dir="$(_death_tmp "prep-$how")"
         _death_fixture "$dir"
         dg="$(_death_digest "$dir")"
         case "$how" in
-            plan-not-rows) _death_shim "$dir" jq 'disposition' 'exit 0' ;;
+            check-not-two-lines) _death_shim "$dir" jq "'\"M:\" + '" 'exit 0' ;;
+            plan-not-rows) _death_shim "$dir" jq "'not picked'" 'exit 0' ;;
             plan-not-moved) _death_shim "$dir" mv 'plan2.json' 'exit 1' ;;
             known-ids-not-list) _death_shim "$dir" jq 'shadowed_task_ids' 'echo "{}"; exit 0' ;;
         esac
@@ -21361,6 +21362,7 @@ test_death_a_prepared_file_that_is_not_what_it_should_be_launches_nothing() {
         [[ "$rc" == 1 ]] || fail "$how: want exit 1, got $rc: $out"
         [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: the row launched anyway"
         case "$how" in
+            check-not-two-lines) assert_contains "$out" "could not check the picked names against the plan" ;;
             plan-not-rows|plan-not-moved) assert_contains "$out" "could not mark the sessions that were not picked" ;;
             known-ids-not-list) assert_contains "$out" "could not read the known session ids" ;;
         esac
