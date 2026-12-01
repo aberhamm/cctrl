@@ -21607,7 +21607,11 @@ test_death_a_killed_read_of_the_lock_never_takes_a_live_lock() {
     mkdir -p "$dir/data/restore/.restore.lock"
     echo $(( $(date +%s) - 60 )) > "$dir/data/restore/.restore.lock/created"; printf '%s\n' "$$" > "$dir/data/restore/.restore.lock/pid"
     printf '3600\n' > "$dir/data/restore/.restore.lock/max_age"; printf 'boot-aaaa\n' > "$dir/data/restore/.restore.lock/boot_id"
-    _death_shim "$dir" cat "'.restore.lock/'" 'exit 137'
+    # Only the read of the holder's pid is killed. The age then comes from the lock's own
+    # `created` file (60 s, past the 5 s grace of a lock with no readable holder), so the
+    # lock LOOKS stale and only the strict re-read of the pid keeps it. Killing every read
+    # of the lock would end as "busy" through the fresh directory time, with or without it.
+    _death_shim "$dir" cat "'.restore.lock/pid'" 'exit 137'
     out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
     _death_expect lock-read 75 "$out" "$rc"
     [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "took the lock of a live run"
@@ -21616,6 +21620,63 @@ test_death_a_killed_read_of_the_lock_never_takes_a_live_lock() {
     gone="$(bash -c 'echo $$')"; printf '%s\n' "$gone" > "$dir/data/restore/.restore.lock/pid"
     rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
     _death_expect lock-dead 0 "$out" "$rc"
+}
+
+_death_add_twin() { # dir how: a second conversation (conv-zzz-999) under the name TMUX--homelab that the list does not show
+    local dir="$1" how="$2"
+    _death_set_snapshot "$dir" '.tasks += [.tasks[] | select(.provider_task_id == "conv-bbb-222") | .provider_task_id = "conv-zzz-999" | .resume_identity = "conv-zzz-999"]'
+    case "$how" in
+        not-live) _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-zzz-999")).live = false' ;;
+        other-server) _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-zzz-999")).tmux_server = "second"' ;;
+    esac
+    jq '.rows += [.rows[] | select(.provider_task_id == "conv-bbb-222") | .provider_task_id = "conv-zzz-999" | .task_key = (.task_key | sub("conv-bbb-222"; "conv-zzz-999"))]' \
+        "$dir/catalogue.json" > "$dir/x.json" && mv "$dir/x.json" "$dir/catalogue.json"
+    : > "$dir/claude-projects/p/conv-zzz-999.jsonl"
+    _death_touch_at "$dir/claude-projects/p/conv-zzz-999.jsonl" $(( $(date +%s) - 7200 ))
+}
+
+test_death_a_name_two_conversations_carry_never_launches_the_unlisted_one() {
+    # The list shows one conversation under TMUX--homelab; the snapshot holds a second one under
+    # the same name (not live, or on another server). Naming the listed one must not start both.
+    local how dir out rc
+    for how in not-live other-server; do
+        dir="$(_death_tmp "twin")"
+        _death_fixture "$dir"
+        _death_add_twin "$dir" "$how"
+        rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+        _death_expect "$how" 64 "$out" "$rc"
+        assert_contains "$out" "more than one conversation carries the name"
+        [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "$how: a conversation launched although its name is ambiguous: $(cat "$dir/launch.log")"
+        ! grep -q "conv-zzz-999" "$dir/launch.log" 2>/dev/null || fail "$how: the unlisted conversation launched"
+    done
+}
+
+test_death_a_launch_that_could_not_be_logged_stays_pickable() {
+    # The mark "launching" is written before the launch line. When that line cannot be written
+    # nothing starts, so the row must not stay "outcome unknown": a later list shows it again.
+    local dir dg out rc=0 real
+    dir="$(_death_tmp logfail)"
+    _death_fixture "$dir"
+    dg="$(_death_digest "$dir")"
+    real="$(command -v jq)"
+    cat > "$dir/bin/jq" <<SH
+#!/bin/bash
+for a in "\$@"; do
+    [ "\$a" = launch ] && exit 137
+done
+exec "$real" "\$@"
+SH
+    chmod +x "$dir/bin/jq"
+    out="$(_death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+    (( rc != 0 )) || fail "a launch that could not be logged must not exit 0: $out"
+    [[ "$(_restore_spawn_count "$dir")" == 0 ]] || fail "launched although the launch line could not be written"
+    rm -f "$dir/bin/jq"
+    out="$(_death_run "$dir" --json </dev/null 2>&1)" || true
+    [[ "$(jq -r '.rows[] | select(.tmux_session == "TMUX--homelab") | .status' <<< "$out")" == launchable ]] \
+        || fail "the row is not pickable again after a launch that never started: $out"
+    rc=0; out="$(_death_pick "$dir" TMUX--homelab)" || rc=$?
+    _death_expect log-retry 0 "$out" "$rc"
+    [[ "$(_restore_spawn_count "$dir")" == 1 ]] || fail "the retry must launch exactly once: $(cat "$dir/launch.log")"
 }
 
 test_death_the_fleet_manager_is_not_launched_when_the_live_count_is_unreadable() {
@@ -22779,6 +22840,8 @@ test_restore_after_server_death_as_an_option_value_is_only_a_value() {
     _restore_fixture "$dir"
     out="$(_restore_run "$dir" --only --after-server-death --dry-run 2>&1 </dev/null)" || rc=$?
     [[ "$out" != *"--server"* && "$out" != *"cannot be combined"* ]] || fail "a pattern value started the server-death mode (rc $rc): $out"
+    [[ "$out" != *"is not allowed with --after-server-death"* ]] || fail "a pattern value was read as the mode flag (rc $rc): $out"
+    [[ "$rc" -eq 0 ]] || fail "a dry run with --after-server-death as a pattern value must exit 0, got $rc: $out"
     [[ "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "dry-run launched"
     echo "ok: --after-server-death as the value of another option is only a value"
 }
