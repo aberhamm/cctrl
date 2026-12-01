@@ -21392,6 +21392,11 @@ _restore_do_row() {
         # The audit line of a launch must exist before it starts.
         _restore_death_fail "the launch could not be logged; nothing more is started"
         _RR_RESULT=failed; _RR_RETRY=false
+        # Nothing was started, so the "launching" mark written above would only make a
+        # later list say "outcome unknown". Take it back; if that fails too the mark
+        # stays (the safe direction: the row is then never launched blind).
+        # shellcheck disable=SC2016
+        _restore_state_apply "$_RS_STATE" 'del(.rows[$id])' --arg id "$row_id" 2>/dev/null || true
         return 0
     fi
     _RR_LAUNCHED=true
@@ -22005,15 +22010,15 @@ _restore_death_read_decision() { # decision_file: sets _DD_* from ONE jq read; a
     return 0
 }
 
-_restore_death_read_rows() { # rows_file: sets _DR_DIGEST, _DR_DIGEST_OK (true|false|null), _DR_DIGEST_REASON and the parallel arrays _DR_NAMES/_DR_STATUS/_DR_WHY from ONE jq read; any failure is rc 1
-    local blob rec name st why
-    _DR_DIGEST=""; _DR_DIGEST_OK=""; _DR_DIGEST_REASON=""; _DR_NAMES=(); _DR_STATUS=(); _DR_WHY=()
+_restore_death_read_rows() { # rows_file: sets _DR_DIGEST, _DR_DIGEST_OK (true|false|null), _DR_DIGEST_REASON and the parallel arrays _DR_NAMES/_DR_IDS/_DR_STATUS/_DR_WHY from ONE jq read; any failure is rc 1
+    local blob rec name st why rid
+    _DR_DIGEST=""; _DR_DIGEST_OK=""; _DR_DIGEST_REASON=""; _DR_NAMES=(); _DR_IDS=(); _DR_STATUS=(); _DR_WHY=()
     blob="$(jq -j '
       if ((.digest | type == "string") and (.rows | type == "array") and (all(.rows[]; type == "object"))
           and (.digest_ok == null or (.digest_ok | type == "boolean")) and ((.digest_reason // "") | type == "string"))
       then ([(.digest), ((.digest_ok | tostring)), ((.digest_reason // "") | gsub("[\u001e\u001f\n]"; " ")), "end"] | join("\u001f")) + "\u001e"
            + ([.rows[] | select((.tmux_session // "") != "" and (.tmux_session | type == "string"))
-               | [(.tmux_session | gsub("[\u001e\u001f\n]"; " ")), ((.status // "") | tostring),
+               | [(.tmux_session | gsub("[\u001e\u001f\n]"; " ")), ((.provider_task_id // "") | tostring | gsub("[\u001e\u001f\n]"; " ")), ((.status // "") | tostring),
                   (if .status == "live" then "already running now" else ((.reason // "") | tostring | gsub("[\u001e\u001f\n]"; " ")) end), "end"]
                | join("\u001f")] | map(. + "\u001e") | join(""))
       else error("incomplete") end' "$1")" || return 1
@@ -22026,10 +22031,11 @@ _restore_death_read_rows() { # rows_file: sets _DR_DIGEST, _DR_DIGEST_OK (true|f
     while [[ -n "$blob" ]]; do
         rec="${blob%%$'\x1e'*}"; blob="${blob#*$'\x1e'}"
         name="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
+        rid="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
         st="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
         why="${rec%%$'\x1f'*}"; rec="${rec#*$'\x1f'}"
         [[ "$rec" == end && -n "$name" ]] || return 1
-        _DR_NAMES+=("$name"); _DR_STATUS+=("$st"); _DR_WHY+=("$why")
+        _DR_NAMES+=("$name"); _DR_IDS+=("$rid"); _DR_STATUS+=("$st"); _DR_WHY+=("$why")
     done
     return 0
 }
@@ -22221,8 +22227,8 @@ _restore_death_core() {
         _scratch_rm "$scratch"; return 64
     fi
     # Resolve every name against ALL listed rows; one bad name refuses everything.
-    local pn sess hits hit_n picked_json bad="" li
-    local -a death_chosen=()
+    local pn sess hits hit_n picked_json bad="" li i
+    local -a death_chosen=() death_chosen_ids=()
     for pn in "${picks[@]}"; do
         hits=(); hit_n=0; li=-1
         for (( i = 0; i < ${#_DR_NAMES[@]}; i++ )); do
@@ -22234,13 +22240,15 @@ _restore_death_core() {
             bad="${hits[0]} cannot be restored here: ${_DR_WHY[$li]}"
             break
         fi
-        death_chosen+=("${hits[0]}")
+        if [[ -z "${_DR_IDS[$li]}" ]]; then bad="${hits[0]} has no conversation id to match on"; break; fi
+        death_chosen+=("${hits[0]}"); death_chosen_ids+=("${_DR_IDS[$li]}")
     done
     if [[ -n "$bad" ]]; then
         _restore_death_refuse "$json" 64 "$bad; nothing launched"
         _scratch_rm "$scratch"; return 64
     fi
-    picked_json="$(printf '%s\n' "${death_chosen[@]}" | jq -R . | jq -s 'unique')" || picked_json=""
+    # A pick is the listed name AND its exact conversation id, never the name alone.
+    picked_json="$(for (( i = 0; i < ${#death_chosen[@]}; i++ )); do printf '%s\n%s\n' "${death_chosen[$i]}" "${death_chosen_ids[$i]}"; done | jq -R . | jq -s '[range(0; length; 2) as $k | {name: .[$k], id: .[$k + 1]}] | unique')" || picked_json=""
     if ! jq -e 'type == "array" and length > 0' <<< "$picked_json" >/dev/null 2>&1; then
         _restore_death_refuse "$json" 1 "could not build the list of picked sessions; nothing launched"
         _scratch_rm "$scratch"; return 1
@@ -22306,11 +22314,24 @@ _restore_death_core() {
         _restore_death_refuse "$json" 1 "could not record the snapshot this run uses; nothing launched"
         _scratch_rm "$scratch"; return 1
     fi
+    # A name that more than one restorable plan row carries is ambiguous: refused, never guessed.
+    local ambiguous
+    if ! ambiguous="$(jq -r --argjson picks "$picked_json" '
+            [$picks[] as $p | select(([.rows[] | select(.disposition == "restore" and (.tmux_session // "") == $p.name)] | length) > 1) | $p.name] | join(", ")' "$planf")"; then
+        _restore_death_refuse "$json" 1 "could not check the picked names against the plan; nothing launched"
+        _scratch_rm "$scratch"; return 1
+    fi
+    if [[ -n "$ambiguous" ]]; then
+        _restore_death_refuse "$json" 64 "more than one conversation carries the name ($ambiguous); nothing launched"
+        _scratch_rm "$scratch"; return 64
+    fi
     # A filter or file step that fails stops the run: the unfiltered plan would launch every row.
-    if ! jq --argjson ids "$picked_json" '
-        .rows |= map(if (.disposition == "restore" and ((.tmux_session // "") as $t | ($ids | index($t)) == null))
+    # A row is kept only when BOTH its name and its conversation id are a pick.
+    if ! jq --argjson picks "$picked_json" '
+        def picked: ((.tmux_session // "") as $t | (.provider_task_id // "") as $i | any($picks[]; .name == $t and .id == $i));
+        .rows |= map(if (.disposition == "restore" and (picked | not))
                      then (del(.attention)) + {disposition:"insufficient-evidence", reason:"not picked", action_capabilities:{restore:{supported:false,reason:"not picked"}}}
-                     elif ((.tmux_session // "") as $t | ($ids | index($t)) == null) then del(.attention)
+                     elif (picked | not) then del(.attention)
                      else . end)' "$planf" > "$scratch/plan2.json" \
         || ! jq -e '.rows | type == "array"' "$scratch/plan2.json" >/dev/null 2>&1 \
         || ! mv -f "$scratch/plan2.json" "$planf"; then
