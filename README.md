@@ -2890,7 +2890,8 @@ cctrl/
   skills/                  # bundled agent skills (cctrl-spawn, -session-end, -fleet-manager)
   completions/_cctrl       # zsh tab completion
   docs/                    # plans, debug reports, findings
-  tests/run-tests.sh       # end-to-end suite (real binary, fixture dirs)
+  tests/run-tests.sh       # end-to-end suite entry: runner, groups, registry (real binary, fixture dirs)
+  tests/suite/*.sh         # the test definitions, loaded in order by run-tests.sh
   costs/                   # session spending log (gitignored)
   data/                    # runtime data (gitignored)
 ```
