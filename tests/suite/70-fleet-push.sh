@@ -548,6 +548,7 @@ test_peer_push_shares_ring_cap_with_bell() {
     # counts the same mail. At the cap a push is deferred (rc 0, no paste,
     # mailbox untouched, mail queued). Time is injected with CCTRL_NOW_UTC.
     _bell_fixture "$TMPDIR/push-cap"
+    # shellcheck disable=SC2154 # _bell_cfg_default is set at top level in 45-doorbell-hooks.sh
     _bell_enable "$_bell_cfg_default"   # roles [orchestrator], no cap key: 4/hour
     make_fake_tmux "$TMPDIR/tmux"
     local st="$BELL_DATA/doorbell/state/TMUX--t-a.json" log="$TMPDIR/push-cap-tmux.log" out err rc before s5 idle

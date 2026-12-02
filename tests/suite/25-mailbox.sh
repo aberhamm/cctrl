@@ -300,6 +300,7 @@ test_strip_sgr_shared_regex() {
     # (lib/ansi_escape.pl, plan 086). Probe _strip_sgr with the same
     # colon-SGR-subparameter and ST-terminated-OSC shapes plan 073 hardened
     # pane_draft.pl against, so the two can't silently drift apart again.
+    # shellcheck disable=SC2034 # read by _strip_sgr, which is sourced from cctrl
     local fn="$TMPDIR/strip-sgr-fn086.sh" SCRIPT_DIR="$ROOT"
     awk '/^_strip_sgr\(\) \{/,/^}/' "$ROOT/cctrl" > "$fn"
     # shellcheck source=/dev/null

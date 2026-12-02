@@ -871,6 +871,7 @@ SH
     : > "$dir/ps.txt"
     local -a envv=(env HOME="$uhome" CCTRL_HOME="$home" CCTRL_BIN="$binhome/cctrl" CCTRL_SESSION_METADATA_DIR="$meta"
         CCTRL_RUNTIME_DIR="$rt" PATH="$stubs:$PATH" FAKE_PS_FILE="$dir/ps.txt")
+    # shellcheck disable=SC2034 # declared, never read; only hidden before the split by same-name uses elsewhere
     local out rc count
 
     # 1. dry run is the default and deletes nothing; keeps newest 3 + current.
@@ -1388,6 +1389,7 @@ test_cctrl_current_swap_is_atomic_on_bsd_mv() {
     local home="$TMPDIR/swap-home"
     mkdir -p "$home/releases/rel-a" "$home/releases/rel-b"
 
+    # shellcheck disable=SC2034 # declared, never read (swap is the function below); hidden before the split by other uses
     local swap
     swap() {
         local target="$1"

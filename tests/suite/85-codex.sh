@@ -1356,7 +1356,9 @@ JSON
         _launch_detached() {
             printf '%s|%s|%s\n' "${CCTRL_ATTACH_PROMPT:-}" "${CCTRL_RESUME_POLL_TIMEOUT:-}" "${CCTRL_CODEX_TITLE_POLL_TIMEOUT:-}" >> "$env_log"
             [[ "$mode" != launch-fail ]] || return 1
+            # shellcheck disable=SC2034 # read by cctrl after the stubbed _launch_detached returns
             CCTRL_LAST_LAUNCH_ID="$fixture_launch_id"
+            # shellcheck disable=SC2034 # read by cctrl after the stubbed _launch_detached returns
             CCTRL_LAST_LAUNCH_RECORD="$provisional"
             if [[ "$mode" == boot-timeout ]]; then
                 printf '{"provisional_launch_id":"%s","name":"%s","health_status":"timeout"}\n' "$fixture_launch_id" "$fixture_session" > "$provisional"

@@ -826,6 +826,7 @@ test_peer_attest_stub_tmux_separators_and_bound() {
     # tmux run-shell start-time check is bounded, so a wedged server cannot
     # hang a send (it reads started-unreadable and still queues).
     command -v perl >/dev/null || { echo "skip: no perl"; return 0; }
+    # shellcheck disable=SC2034 # started is unused here (the heredoc script sets its own); hidden before the split
     local t="$TMPDIR/attest-stubtmux" bin data meta sess="TMUX--st_x_y" out rc t0 t1 started mode
     rm -rf "$t"; mkdir -p "$t/bin" "$t/data" "$t/meta"
     bin="$t/bin"; data="$t/data"; meta="$t/meta"

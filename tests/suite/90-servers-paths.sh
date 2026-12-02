@@ -486,6 +486,7 @@ test_tmux_server_route_cache_and_paths() (
     PATH="$SRV2_DIR:$PATH" CCTRL_TMUX_TIMEOUT_SECONDS=2 cctrl_source_eval '_tmux_route_cache_prime; _tmux_run_with_timeout display-message -p -t "=c-old:" x' >/dev/null 2>&1 || rc=$?
     [[ "$rc" -eq 124 ]] || fail "timeout wrapper rc $rc (want 124)"
     local hung="" w
+    # shellcheck disable=SC2034 # loop counter, not read
     for w in 1 2 3 4 5 6 7 8 9 10; do
         hung="$(cat "$SRV2_DIR/hung.pid" 2>/dev/null || true)"
         [[ "$hung" =~ ^[0-9]+$ ]] && break
@@ -1653,6 +1654,7 @@ HOLD
     [[ "$(cat "$lp/pid")" == "$hpid" ]] || fail "lock pid file does not name the holder"
     # Second full run waits, says who holds it, and does NOT break a live holder.
     ( CCTRL_SUITE_STATE_DIR="$d/state" CCTRL_SUITE_LOCK_POLL=0.2 bash -c 'source "$0"; suite_lock_acquire; echo GOT; suite_lock_release' "$lib" ) > "$d/w1.out" 2> "$d/w1.err" & w1=$!
+    # shellcheck disable=SC2034 # loop counter, not read
     for i in $(seq 1 100); do grep -q "waiting for suite lock" "$d/w1.err" 2>/dev/null && break; sleep 0.1; done
     grep -q "waiting for suite lock held by PID $hpid since" "$d/w1.err" || fail "waiter did not announce the holder: $(cat "$d/w1.err")"
     ! grep -q GOT "$d/w1.out" || fail "waiter ran concurrently with a live holder"

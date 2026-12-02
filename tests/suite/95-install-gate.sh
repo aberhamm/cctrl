@@ -497,6 +497,7 @@ test_predecessor_retire_fresh_launch_waits_for_the_conversation_id() {
           tasks:[{provider:"claude", provider_task_id:$h, tmux_session:"x", live:true}]}' > "$dir/data/snapshots/latest.json"
     _pred_cctrl "$dir" CCTRL_PREDECESSOR_CLOSE=sync CCTRL_FAKE_BOOTTIME="$boot_epoch" TMUX_FAKE_PANE_PID=101 \
         CCTRL_RESUME_POLL_TIMEOUT=6 CCTRL_RESUME_POLL_INTERVAL=1 -- start -d "$dir/pred-s5-project" >/dev/null 2>&1 || fail "launch failed"
+    # shellcheck disable=SC2034 # loop counter, not read
     for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
         [[ "$(_pred_state_of "$dir" "$_PRED_P")" == closed ]] && break
         sleep 1

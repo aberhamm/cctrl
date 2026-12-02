@@ -231,6 +231,7 @@ fi
 _RT_BANNER_FD=1
 [[ "$_RT_LIST" -eq 0 ]] || _RT_BANNER_FD=2
 TMPDIR="$(mktemp -d)"
+# shellcheck disable=SC2034 # read by the tests/suite pieces
 CCTRL_TEST_REAL_HOME="${HOME:?HOME must be set}"
 # Never let a bare `tmux` reach the developer's real default server. Run from
 # inside a tmux pane (or with TMUX unset), an untargeted tmux command resolves
@@ -369,6 +370,7 @@ export CCTRL_RUNTIME_DIR="$TMPDIR/runtime"
 # guard matches on this run's own pid ($$, unaffected by subshells) rather
 # than diffing a startup snapshot, so a concurrent suite run or worktree
 # doing the same thing at the same time is never blamed on this run.
+# shellcheck disable=SC2034 # read by the tests/suite pieces
 CCTRL_TEST_TMUX_SOCKET_DIR="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"
 if [[ "${CCTRL_TEST_ONLY:-}" == "codex-ownership-matrix" ]]; then
     mkdir -p "$TMPDIR/home"
