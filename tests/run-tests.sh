@@ -199,6 +199,10 @@ _RT_SELF="$ROOT/tests/run-tests.sh"
 # this list or `_rt_cat`. Readers of the runner block or of the tail of this
 # file (the entry) keep reading "$ROOT/tests/run-tests.sh" itself.
 _RT_FILES=("$_RT_SELF")
+# Floor for the number of test_*() definitions over all of _RT_FILES. Adding a
+# test needs no edit; deleting tests on purpose means lowering this number.
+# It stops an emptied or cut-off test file from passing as a smaller suite.
+_RT_MIN_TESTS=907
 _runner_parse "$@"
 # Build speed: a FULL run (no test names, no CCTRL_TEST_NAMES, no group, not
 # --list) takes the host-wide suite lock and, only if it ends green on a clean
@@ -1480,6 +1484,15 @@ on disk: $have"
     while IFS= read -r n_disc; do
         declare -F "$n_disc" >/dev/null || fail "discovered test is not defined: $n_disc"
     done < <(_rt_discover)
+    # An emptied or cut-off file: every file other than this one must define a
+    # test, and the total must not fall below the floor (_RT_MIN_TESTS).
+    local n_file n_all=0
+    for rtf in "${_RT_FILES[@]}"; do
+        n_file="$(grep -Ec '^test_[A-Za-z0-9_]+\(\)' "$rtf" || true)"
+        n_all=$(( n_all + n_file ))
+        [[ "$rtf" == "$_RT_SELF" || "$n_file" -gt 0 ]] || fail "test file defines no test: $rtf"
+    done
+    [[ "$n_all" -ge "$_RT_MIN_TESTS" ]] || fail "only $n_all test definitions, floor is $_RT_MIN_TESTS (an emptied or cut-off file? if tests were removed on purpose, lower _RT_MIN_TESTS)"
     echo "ok: every defined test_* function is registered"
 }
 
