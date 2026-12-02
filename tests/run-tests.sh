@@ -21751,7 +21751,7 @@ test_death_the_touch_check_reads_every_place_a_session_may_have_written() {
             config-projects-unreadable) cfg="$dir/cfg"; mkdir -p "$dir/cfg/projects"; chmod 000 "$dir/cfg/projects" ;;
             sibling-unreadable) mkdir -p "$dir/claude-projects/z"; chmod 000 "$dir/claude-projects/z" ;;
             newest-copy) mkdir -p "$dir/claude-projects/a"; : > "$dir/claude-projects/a/conv-bbb-222.jsonl"; want="transcript changed" ;;
-            rollout-also-compressed) name=TMUX--codexproj; : > "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T12-00-00-conv-ccc-333.jsonl.zst" ;;
+            rollout-also-compressed) name="TMUX--codexproj"; : > "$dir/codex-home/sessions/2026/08/05/rollout-2026-08-05T12-00-00-conv-ccc-333.jsonl.zst" ;;
         esac
         if [[ -n "$cfg" ]]; then
             jq --arg c "$cfg" '. + {claude_config_dir:$c}' "$rec" > "$dir/x.json" && cat "$dir/x.json" > "$rec" && rm -f "$dir/x.json"
