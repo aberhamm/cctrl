@@ -28,6 +28,7 @@ for f in "${files[@]}"; do
         exit 2
     fi
 done
+grep -E '^tests/(run-tests\.sh|suite/[^:]+):' "$out" | sed 's/^/SC-PROBE /' || true # TEMPORARY probe line: drop before landing
 sed -n 's/^\([^:]*\):[0-9]*:[0-9]*: .*\[\(SC[0-9]*\)\]$/\1 \2/p' "$out" \
     | sort | uniq -c | sed 's/^ *//' > "$now"
 
