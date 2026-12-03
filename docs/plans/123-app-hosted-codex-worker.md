@@ -34,12 +34,15 @@ because that would take the chat back from the app (no phone, no browser).
 **Biggest risk found while planning.** Two existing code paths would silently pull an
 app-hosted chat back into the daemon the moment the desktop app is closed: the bridge
 wake-on-send and the mailbox app delivery. Both call `thread/resume` on the daemon when
-the chat is `notLoaded` and no writer lock exists. Phase P1 closes both before anything
-else ships.
+the chat is `notLoaded` and no writer lock exists. The same holds for chats Matthew
+opens or creates in the desktop app himself. A third path, the mailbox ownership check,
+fails the other way: while the app holds the chat it reports "not app-owned", so the
+worker cannot register as a peer, send as itself, or be shown reachable. Phase P1 closes
+all three before anything else ships.
 
 ## Evidence (reported, not re-verified by this plan)
 
-Live test on the always-on Mac, 2026-12-03, reported by the operator's homelab session:
+Live test on the always-on Mac, 2026-12-03, reported by the operator's infra session:
 
 1. Chat created in the daemon (`thread/start` with cwd, `turn/start`), waited until idle,
    then `thread/unsubscribe`. About 60 s later the daemon released the writer lock (the
@@ -56,16 +59,16 @@ Live test on the always-on Mac, 2026-12-03, reported by the operator's homelab s
 
 ## Where it fits today (file:line on main at 93be45d)
 
-- README "three ownership paths" table: `README.md:400-408`. The row "cctrl-launched app
+- README "three ownership paths" table: `README.md:402-408`. The row "cctrl-launched app
   task" (`--app-owned`) records owner/runtime `app`/`app-server`. Its server is the one
   cctrl connects to through `codex app-server proxy` (`lib/codex_app_server.py:342`,
   endpoint `managed-control-socket` at `:292`), which README calls the desktop daemon
-  connection (`README.md:600-610`). Since 12-03 that is the daemon, not the desktop app.
+  connection (`README.md:607-610`). Since 12-03 that is the daemon, not the desktop app.
 - `--app-owned` start: dispatch `cctrl:3914-3916`, shell `_launch_app_owned_codex`
   `cctrl:3762-3887`, adapter `launch_report` `lib/codex_app_server.py:1112-1225`
   (`thread/start` then optional `turn/start`), registry events
   `_task_register_app_owned_launch` `cctrl:3699-3742`. The launch event already has an
-  empty `set:{}` payload slot (`cctrl:3734-3738`).
+  empty `set:{}` payload slot (`cctrl:3737`).
 - Release to app: README `README.md:466-491`, state machine
   `_session_release_to_app_one_on_server` `cctrl:19407` and `_session_release_to_app`
   `cctrl:19647`. It ends with owner `app`/`app-server` on the daemon-connected server; it
@@ -77,8 +80,19 @@ Live test on the always-on Mac, 2026-12-03, reported by the operator's homelab s
   daemon-created chat reports.
 - Mailbox app delivery: `lib/codex_peer_delivery.py:154-158` resumes a `notLoaded` thread
   on the daemon and then `turn/start`s it; called from `_peer_app_deliver_locked`
-  `cctrl:12113-12169`. Its lock check (`:101-123`) refuses only when a lock exists.
-- Stale queue report: `stale_queued` `lib/native_bridge.py:1433-1473`, reads
+  `cctrl:12113-12169`. Its lock check (`:102-124`) raises (status `failed`) only when a
+  lock exists that the daemon has not loaded; with no lock it falls through to the resume.
+- Mailbox ownership check: `_peer_app_owned_verify` `cctrl:10013-10025` runs
+  `codex_peer_delivery.py --verify-only`, which hits the same lock check and raises at
+  `:123-124` whenever the desktop app holds the chat. Callers: peer register
+  (`cctrl:7899`), sender binding (`cctrl:10056`), reachability (`cctrl:11646`), app
+  delivery (`cctrl:12123`).
+- Lock evidence limits: `notLoaded` can show while the daemon still holds the lock
+  (`README.md:495-499`); lock presence alone is not ownership proof, and an app writer may
+  hold it without the task id in its argv (`README.md:483-485`).
+- Steer: `turn/steer` runs on the daemon (`lib/bridge_codex.py:774`); a skip or failure
+  falls back to the queue path (`lib/native_bridge.py:1078-1082`).
+- Stale queue report: `stale_queued` `lib/native_bridge.py:1433-1478`, reads
   `thread/queue/list` through the daemon (`lib/bridge_codex.py:390-425`).
 - Snapshot restore picks only `control_owner == cctrl` and `execution_runtime == tmux`
   (`cctrl:23836`). `session ls` maps owner `app` to state `app-owned` (`cctrl:19251`).
@@ -109,8 +123,10 @@ README table gets a note on that row, not a new row.
 
 A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing launch:
 
-1. **Create** in the daemon as today (`thread/start`, cwd, settings). Do **not**
-   `turn/start` the first message in the daemon: it would run without the browser. If P0
+1. **Create** in the daemon (`thread/start`, cwd, settings). The shell calls the existing
+   `launch` adapter **without** `--message` in app-hosted mode, because `launch_report`
+   runs `turn/start` whenever a message is given (`lib/codex_app_server.py:1141`), and the
+   first message must not run in the daemon: it would run without the browser. If P0
    shows an empty chat cannot be woken (no rollout yet), fall back to the reported
    sequence: `turn/start` a fixed bootstrap line, wait for idle (`thread/read`, bounded
    60 s).
@@ -125,12 +141,20 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
    wakes). `open` starts the desktop app if it is not running; that is accepted here
    because the user asked for an app-hosted worker. cctrl starts nothing else and keeps
    nothing alive.
-5. **Confirm** the app took the chat, polling every 2 s up to 60 s. Confirmed when all
-   hold: the lock file exists again; the daemon's `thread/read` (no turns, no resume)
-   still says `notLoaded`, so the daemon is not the holder; the lock holder (`lsof` on the
-   lock path) is a process whose executable is inside the desktop app bundle; and no live
-   cctrl tmux owner or argv match exists (`_codex_thread_has_live_process`,
-   `cctrl:17511`). With a first message, the queue (`thread/queue/list`) also drains.
+5. **Confirm** the app took the chat, polling every 2 s up to 60 s. Only the `lsof`
+   holder decides; `notLoaded` from the daemon is recorded but is not proof
+   (`README.md:495-499`). Confirmed when all hold:
+   - the lock file exists again;
+   - its `lsof` holder PID differs from the daemon's PID and from the `app-server proxy`
+     child cctrl started, and the holder's executable is inside the desktop app bundle
+     (P0 must show the daemon's binary is outside the bundle; if it is not, the PID test
+     alone decides and the bundle test is dropped);
+   - no live cctrl tmux owner and no argv match exist. Those checks are the shell
+     functions `_codex_thread_has_live_tmux_owner` (`cctrl:17520`) and
+     `_codex_thread_has_live_process` (`cctrl:17511`), so the shell runs them after the
+     adapter returns its holder facts; they are not ported to Python.
+
+   With a first message, the queue (`thread/queue/list`) also drains.
 6. **Record**: only after confirmation, one registry event sets `app_host: desktop`.
    On timeout the result is `handoff: unconfirmed`; the record still gets
    `app_host: desktop` (the daemon must not resume it either way), the queued message is
@@ -140,7 +164,9 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
 
 The `--json` result gains `handoff` (`confirmed | unconfirmed | release-timeout |
 not-requested`), `app_host`, and the wake/queue sub-results. Exit code is 0 only for
-`confirmed`.
+`confirmed`. A non-zero `unconfirmed` still wrote a record and created a chat, so the
+output says: do not re-run `start` (that makes a second worker); run
+`cctrl session wake-app <id>` instead.
 
 ### Later messages
 
@@ -156,15 +182,18 @@ not-requested`), `app_host`, and the wake/queue sub-results. Exit code is 0 only
    the process started is ambiguous and never retried.
 3. Wake only if the chat is **not** loaded in the app and wake is allowed
    (`--no-wake` and `messaging.codex.wakeOnSend` still apply):
-   - "Loaded in the app" uses the same test as start step 5 (lock exists, daemon says
-     `notLoaded`, holder is the desktop app). Loaded: no wake; the app runs the queue
-     itself (reported item 4).
+   - "Loaded in the app" uses the same test as start step 5 (lock exists, holder PID is
+     not the daemon's, holder is the desktop app). Loaded: no wake; the app runs the
+     queue itself (reported item 4).
    - Lock held by anything else (a CLI or tmux writer): no wake, note `foreign_writer`.
    - No lock and the desktop app process is running: `open -g codex://threads/wake/<id>`.
    - No lock and the app is not running: no wake by default; note "queued; desktop app
      not running, runs when the chat is opened". (Open question 2.)
    - `lsof` missing or failing: unknown, no wake, say so.
 4. ACK and reply receipts only queue, as today.
+5. `--steer` to an app-hosted recipient is refused up front with outcome `app-hosted`
+   and queued instead, rather than relying on the daemon's `turn/steer` skip falling back
+   (`lib/native_bridge.py:1078-1082`). The sender is told it was queued.
 
 ### Never resume app-hosted chats on the daemon (P1)
 
@@ -185,6 +214,30 @@ provider facts:
 Why the gate is needed even with today's lock check: when the desktop app quits, its lock
 goes away, the chat reads `notLoaded`, source `appServer`, unarchived, so today's gate
 says "wake" and the daemon takes the chat back.
+
+**Chats cctrl did not create.** Chats Matthew opens or creates in the desktop app (the
+README "native app task" row, `README.md:408`) carry an app source but no cctrl record,
+so a registry-only gate misses them and the same pull-back happens. Recommended (open
+question 6): invert the gate. A daemon resume (bridge wake or mailbox delivery) is
+allowed only when the cctrl record says `app_host: daemon` explicitly (cctrl-created,
+daemon-hosted); every other app-source chat is queue-only, with a wake link instead of a
+resume when the desktop app is running. This changes today's behaviour for untagged app
+chats, so it waits for Matthew's answer; if he declines, P1 ships the registry-only gate
+and the gap is written into the README as a known limit.
+
+**Mailbox ownership check.** `_peer_app_owned_verify` (`cctrl:10013-10025`) gets an
+app-hosted branch: for `app_host: desktop` it passes on the registry record, a daemon
+`thread/read` cwd match (no turns, no resume), and either "loaded in the app" (step 5
+test) or "no lock" (app closed, message waits in the queue). It never calls the
+`--verify-only` lock check that raises at `codex_peer_delivery.py:123-124`. A lock held
+by anything other than the desktop app still fails. This fixes all four callers: register
+(`cctrl:7899`), sender binding (`cctrl:10056`), reachability (`cctrl:11646`), delivery
+(`cctrl:12123`).
+
+**Not guarded, out of scope.** `cctrl start -r <id> --agent codex` (terminal resume would
+take the chat as a CLI writer) and `cctrl session archive` on an app-hosted id are not
+refused today (the same gap exists for `--app-owned`). P5 lists them as unsupported
+actions in the README note.
 
 ### Status and output: rollout jsonl
 
@@ -236,19 +289,25 @@ failure with the message left queued.
   throwaway chat: (a) does daemon `thread/queue/add` reach the queue the app drains;
   (b) can the daemon `thread/queue/list` and `thread/read` an app-held chat without
   loading it; (c) can an empty chat (no turn) be unsubscribed, queued and woken;
-  (d) does `open -g` still wake; (e) what does `lsof` show as the lock holder's
-  executable; (f) what does a wake link do when the app already holds the chat, and when
-  a CLI holds it. Results go into this plan as reported facts.
+  (d) does `open -g` still wake; (e) the lock holder's PID and executable path from
+  `lsof`, and the daemon's PID and executable path, to confirm the daemon binary is
+  outside the app bundle; (f) what does a wake link do when the app already holds the
+  chat, and when a CLI holds it. Results go into this plan as reported facts.
 - **P1 gates (ships alone, safe without the rest).** Registry read helper for
-  `app_host`; the two resume gates; tests. No behaviour change for chats without the
-  field.
+  `app_host`; the two resume gates (scope per open question 6); the app-hosted branch of
+  `_peer_app_owned_verify`; tests. No behaviour change for chats without the field unless
+  Matthew picks the inverted gate.
 - **P2 start flow.** `--app-hosted`, config key, adapter `handoff` with
   `thread/unsubscribe`, lock polling, queue, wake, confirm, `session wake-app`.
 - **P3 later messages.** Bridge and mailbox routing for app-hosted recipients; stale
   report change if P0 needs it.
 - **P4 status.** Rollout reader, `session ls` state, attach hint.
-- **P5 docs.** README table note, `--app-hosted` section, peer-messaging wake section,
-  recovery recipe caveat, help and completions.
+- **P5 docs.** README table note (with unsupported actions: terminal resume, archive),
+  `--app-hosted` section, recovery recipe caveat, help and completions. Stale since
+  12-03 and to be rewritten: `docs/peer-messaging.md:276-281` and `:451-461` ("the shared
+  app server owns" desktop-app threads; "cannot create a second writer") and
+  `AGENTS.md:128` (the bridge "resumes only a daemon-owned desktop-app thread"), which
+  all assume the daemon is the desktop app.
 
 Each phase: one commit, targeted tests, then the full suite before push; installs need
 Matthew's yes.
@@ -262,8 +321,13 @@ Matthew's yes.
   assert `thread/resume` and `turn/start` are never sent for an `app_host: desktop`
   record, in `send_and_wake`, `wake`, and `codex_peer_delivery.deliver`, including the
   app-closed case (no lock, `notLoaded`, source `appServer`).
-- Fake `CODEX_HOME` with a lock folder; a fake `lsof` that reports a holder path inside
-  or outside a fake app bundle. Cover: release timeout, confirm timeout, holder is a CLI,
+- `_peer_app_owned_verify` with an `app_host: desktop` record and the app holding the
+  lock: passes for all four callers (register, sender binding, reachability, delivery);
+  fails when a CLI holds the lock.
+- `--steer` to an app-hosted recipient: refused, queued, no `turn/steer` sent.
+- Fake `CODEX_HOME` with a lock folder; a fake `lsof` that reports a holder PID and path
+  inside or outside a fake app bundle. Cover: release timeout, confirm timeout, holder is
+  a CLI, holder PID equals the daemon's PID (not confirmed, even with `notLoaded`),
   `lsof` missing.
 - Start flow end to end against fakes: confirmed, unconfirmed, release-timeout, no `-m`.
 - Rollout reader on fixtures: busy, idle, partial last line, unknown events, archived
@@ -281,8 +345,11 @@ consider `codex.appHosted.default: true`.
 Rollback: turn the flag or config off; new workers go back to daemon-hosted. Existing
 app-hosted chats stay in the app and keep working there. **Hazard:** a cctrl build
 without the P1 gate ignores `app_host` and would wake those chats on the daemon when the
-app is closed. Before downgrading below P1, set `messaging.codex.wakeOnSend: false` or
-archive the app-hosted chats.
+app is closed. `messaging.codex.wakeOnSend: false` covers only the bridge
+(`lib/native_bridge.py:994-997`); the mailbox app delivery (`codex_peer_delivery.py:154-158`)
+has no switch. Before downgrading below P1: set `wakeOnSend: false`, and either archive
+the app-hosted chats or deregister them as app peers (`cctrl peer` registration) so no
+mailbox delivery targets them.
 
 ## Open questions for Matthew
 
@@ -296,3 +363,7 @@ archive the app-hosted chats.
    the handoff one-way like release-to-app?
 5. P0 needs a live probe on the always-on Mac with a throwaway chat, including one wake
    link while the app holds the chat. Approve P0 as described?
+6. Chats you open or create in the desktop app yourself: should P1 stop all daemon
+   resumes for them (inverted gate: only records marked `app_host: daemon` may be
+   resumed), or keep today's wake for them and document the gap (plan default: inverted
+   gate)?
