@@ -47,8 +47,6 @@ def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[st
     stderr_path = cwd / f"{prefix}.stderr"
     status_path = cwd / f"{prefix}.status"
     remaining = max(0.01, deadline - time.monotonic())
-    if os.name == "nt" and Path(command[0]).suffix.lower() == ".py":
-        command = [sys.executable, *command]
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -60,24 +58,25 @@ def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[st
         stdout, stderr = process.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            if os.name == "nt":
-                process.terminate()
-            else:
-                os.killpg(process.pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            pass
-        try:
-            stdout, stderr = process.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            # terminate() ends only the direct child; launchers (chm.exe, .cmd) leave a
+            # grandchild holding the pipes, so end the whole tree.
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            stdout, stderr = process.communicate()
+        else:
             try:
-                if os.name == "nt":
-                    process.kill()
-                else:
-                    os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGTERM)
             except (OSError, ProcessLookupError):
                 pass
-            stdout, stderr = process.communicate()
+            try:
+                stdout, stderr = process.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+                stdout, stderr = process.communicate()
     status = 124 if timed_out else int(process.returncode or 0)
     _write(stdout_path, stdout)
     _write(stderr_path, stderr)

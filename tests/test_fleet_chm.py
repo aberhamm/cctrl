@@ -78,10 +78,21 @@ class ChmFleetCollectorTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def executable(self, name, body):
+    def script(self, name, body):
         path = self.root / f"{name}.py"
         path.write_text(body, encoding="utf-8")
         return path
+
+    def executable(self, name, body):
+        """Write a fake command the collector can exec directly, like a real chm binary."""
+        script = self.script(name, body)
+        if os.name == "nt":
+            wrapper = script.with_suffix(".cmd")
+            wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+            return wrapper
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(0o755)
+        return script
 
     def collect(self, hosts, *, ssh=None, timeout=1):
         hosts_file = self.root / "hosts.json"
@@ -125,7 +136,7 @@ class ChmFleetCollectorTests(unittest.TestCase):
     def test_remote_success_uses_fake_ssh(self):
         payload = self.root / "remote.json"
         payload.write_text(json.dumps(chm_document()), encoding="utf-8")
-        ssh = self.executable("fake-ssh", f"import pathlib,sys\npathlib.Path({str(payload)!r}).open()\nsys.stdout.write(pathlib.Path({str(payload)!r}).read_text())\n")
+        ssh = self.script("fake-ssh", f"import pathlib,sys\npathlib.Path({str(payload)!r}).open()\nsys.stdout.write(pathlib.Path({str(payload)!r}).read_text())\n")
         results, _ = self.collect({
             "windows": {"hostname": "windows.invalid", "user": "operator", "chm": {"command": "C:\\Tools\\chm.exe sessions --json"}}
         }, ssh=ssh)
