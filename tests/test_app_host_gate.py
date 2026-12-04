@@ -254,9 +254,29 @@ class DeliveryGateTests(unittest.TestCase):
         self.assertIn("queued in the desktop app chat", result["reason"])
 
 
-def lsof_runner(holders, commands):
-    """A fake lsof/ps: holders are PIDs, commands maps pid -> command line."""
+APP_MAIN = BUNDLE + "Contents/MacOS/ChatGPT"
+APP_SERVER = BUNDLE + "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.x=true app-server"
+APP_PID = 100
+
+
+def lsof_runner(holders, commands, parents=None, app_running=True):
+    """A fake lsof/ps: holders are PIDs, commands maps pid -> command line.
+
+    parents maps pid -> parent pid (None = unreadable). The default tree is the app
+    main process (PID 100) with every holder a child of it; pass parents to change that.
+    """
     def run(command):
+        if command[0] == "ps" and "-U" in command:
+            line = f" {APP_PID} {APP_MAIN} --flag\n" if app_running else ""
+            return SimpleNamespace(returncode=0, stdout=line)
+        if command[0] == "ps" and "ppid=" in command:
+            pid = int(command[-1])
+            if pid == APP_PID:
+                return SimpleNamespace(returncode=0, stdout="1\n")
+            if parents is None:
+                return SimpleNamespace(returncode=0, stdout=f"{APP_PID}\n")
+            parent = parents.get(pid)
+            return SimpleNamespace(returncode=1 if parent is None else 0, stdout="" if parent is None else f"{parent}\n")
         if command[0] == "lsof":
             if holders is None:
                 raise OSError("lsof missing")
@@ -289,7 +309,7 @@ class OwnershipCheckTests(unittest.TestCase):
     def test_app_holds_the_lock_passes_without_loading_it(self):
         self.lock.write_text("")
         client = FakeDelivery("notLoaded")
-        run = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        run = lsof_runner([777], {777: APP_SERVER})
         with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
             self.assertEqual("verified", self.verify("desktop", run, client)["status"])
         self.assertEqual([], client.calls)
@@ -309,17 +329,52 @@ class OwnershipCheckTests(unittest.TestCase):
 
     def test_bundled_cli_inside_the_app_is_not_the_app(self):
         self.lock.write_text("")
+        # Same binary the app runs, started from a terminal: parents are a shell, then launchd.
         cli = BUNDLE + "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex resume thread-a"
         with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
-            result = self.verify("desktop", lsof_runner([777], {777: cli}))
+            result = self.verify("desktop", lsof_runner([777], {777: cli}, parents={777: 500, 500: 1}))
         self.assertEqual("failed", result["status"])
         self.assertIn("not the desktop app", result["reason"])
+
+    def test_real_app_server_with_the_app_as_ancestor_is_the_app(self):
+        self.lock.write_text("")
+        # app main (100) -> helper (300) -> app-server (777)
+        run = lsof_runner([777], {777: APP_SERVER}, parents={777: 300, 300: APP_PID})
+        with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+            self.assertEqual("verified", self.verify("desktop", run)["status"])
+
+    def test_app_server_path_without_an_app_ancestor_is_other(self):
+        self.lock.write_text("")
+        with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+            result = self.verify("desktop", lsof_runner([777], {777: APP_SERVER}, parents={777: 500, 500: 1}))
+            self.assertEqual("failed", result["status"])
+            self.assertIn("not the desktop app", result["reason"])
+            # the app is not running at all: nothing to be a child of
+            gone = self.verify("desktop", lsof_runner([777], {777: APP_SERVER}, parents={777: 1}, app_running=False))
+            self.assertEqual("failed", gone["status"])
+
+    def test_unreadable_parent_chain_is_unknown_never_app(self):
+        self.lock.write_text("")
+        with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+            for parents in ({}, {777: 300}):  # first link unreadable; second link unreadable
+                result = self.verify("desktop", lsof_runner([777], {777: APP_SERVER}, parents=parents))
+                self.assertEqual("failed", result["status"], parents)
+        got = app_host.classify_lock_holder(str(self.lock), app_bundle=BUNDLE,
+                                            run=lsof_runner([777], {777: APP_SERVER}, parents={}))
+        self.assertEqual("unknown", got["status"])
+
+    def test_ancestry_walk_is_bounded(self):
+        self.lock.write_text("")
+        deep = {n: n + 1 for n in range(1000, 1030)}  # never reaches the app or PID 1
+        got = app_host.classify_lock_holder(str(self.lock), app_bundle=BUNDLE,
+                                            run=lsof_runner([1000], {1000: APP_SERVER}, parents=deep))
+        self.assertEqual("other", got["status"])
 
     def test_holder_pid_equal_to_daemon_pid_fails_even_inside_the_bundle(self):
         self.lock.write_text("")
         client = FakeDelivery("notLoaded")
         client.daemon_version = {"pid": 777}
-        run = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        run = lsof_runner([777], {777: APP_SERVER})
         with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
             result = self.verify("desktop", run, client)
         self.assertEqual("failed", result["status"])
@@ -341,7 +396,7 @@ class OwnershipCheckTests(unittest.TestCase):
     def test_every_chat_not_tagged_daemon_takes_the_app_lock_branch(self):
         # unset (record without the field), none (no record), unknown and desktop all count as
         # the app's to hold: the app holding the lock passes, no lock passes, a CLI holder fails.
-        app = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        app = lsof_runner([777], {777: APP_SERVER})
         cli = lsof_runner([555], {555: "/usr/local/bin/codex resume thread-a"})
         for host in ("unset", "none", "desktop", "unknown", None):
             self.lock.write_text("")
@@ -356,7 +411,7 @@ class OwnershipCheckTests(unittest.TestCase):
             self.assertEqual("verified", self.verify(host, None)["status"], host)
 
     def test_delivery_to_an_app_held_untagged_chat_queues_it(self):
-        app = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        app = lsof_runner([777], {777: APP_SERVER})
         for host in ("unset", "none", "desktop"):
             self.lock.write_text("")
             receipt = Path(self.tmp.name) / (host + ".json")

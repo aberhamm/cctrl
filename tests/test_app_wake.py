@@ -30,6 +30,8 @@ from test_codex_wake import FakeServer, THREAD
 
 BUNDLE_ID = "com.fake.desk"
 APP_PID = 111
+BUNDLED_CLI_PID = 444  # the same binary run from a terminal: no app ancestor
+SERVER_PID = 333  # the app's own app-server, a child of the app main process
 URL = f"codex://threads/wake/{THREAD}"
 
 
@@ -49,6 +51,10 @@ class FakeSystem:
     def command_of(self, pid):
         if pid == APP_PID or pid == 222:
             return self.bundle + "Contents/MacOS/Desk"
+        if pid == BUNDLED_CLI_PID:
+            return self.bundle + "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex resume x"
+        if pid == SERVER_PID:
+            return self.bundle + "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server"
         return "/usr/local/bin/codex --cli"
 
     def __call__(self, argv):
@@ -60,7 +66,7 @@ class FakeSystem:
             if self.launch_on_open:
                 self.app_pid = 222
             if self.take_chat_on_open:
-                self.holder = 222 if self.launch_on_open else APP_PID
+                self.holder = SERVER_PID
             return SimpleNamespace(returncode=self.open_rc, stdout="", stderr=self.open_stderr)
         if name == "lsof":
             pids = [] if self.holder is None else [self.holder]
@@ -68,6 +74,10 @@ class FakeSystem:
         if name == "ps" and "-U" in argv:
             line = f" {self.app_pid} {self.bundle}Contents/MacOS/Desk --flag\n" if self.app_pid else ""
             return SimpleNamespace(returncode=0, stdout=line, stderr="")
+        if name == "ps" and "ppid=" in argv:
+            pid = int(argv[-1])
+            parent = {SERVER_PID: self.app_pid or APP_PID}.get(pid, 1)
+            return SimpleNamespace(returncode=0, stdout=f"{parent}\n", stderr="")
         if name == "ps":
             pid = int(argv[-1])
             return SimpleNamespace(returncode=0, stdout=self.command_of(pid) + "\n", stderr="")
@@ -164,7 +174,7 @@ class WakeAppTests(WakeBase):
 
     def test_chat_already_held_by_the_app_is_not_woken(self):
         self.lock()
-        system = self.system(holder=APP_PID)
+        system = self.system(holder=SERVER_PID)
         result = self.wake(system)
         self.assertEqual("already-open-in-app", result["reason"])
         self.assertEqual([], system.opens())
@@ -172,6 +182,12 @@ class WakeAppTests(WakeBase):
     def test_chat_held_by_a_cli_is_not_woken(self):
         self.lock()
         system = self.system(holder=555)
+        self.assertEqual("foreign-writer", self.wake(system)["reason"])
+        self.assertEqual([], system.opens())
+
+    def test_bundled_cli_run_from_a_terminal_is_not_the_app(self):
+        self.lock()
+        system = self.system(holder=BUNDLED_CLI_PID)
         self.assertEqual("foreign-writer", self.wake(system)["reason"])
         self.assertEqual([], system.opens())
 
@@ -296,7 +312,7 @@ class BridgeHookTests(WakeBase, RegistryBase):
 
     def test_chat_the_app_already_holds_gets_the_app_note_and_no_wake(self):
         self.lock()
-        fake = self.system(holder=APP_PID)
+        fake = self.system(holder=SERVER_PID)
         with patch.object(app_host, "_run", fake), patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": self.bundle}):
             result = self.send()
         self.assertEqual([], self.wakes)

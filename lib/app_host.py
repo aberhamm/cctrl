@@ -140,7 +140,33 @@ def _executable(pid: int, run: Runner) -> str | None:
     return line or None
 
 
-BUNDLED_CLI_DIR = "Contents/Resources/codex-cli/"
+MAX_ANCESTRY = 10  # levels of parent processes to walk
+
+
+def _parent(pid: int, run: Runner) -> int | None:
+    try:
+        result = run(["ps", "-o", "ppid=", "-p", str(pid)])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (result.stdout or "").strip()
+    if result.returncode != 0 or not re.fullmatch(r"\d+", text):
+        return None
+    return int(text)
+
+
+def _ancestry(pid: int, run: Runner) -> list[int] | None:
+    """pid and its parents up to PID 1 (at most MAX_ANCESTRY levels), or None if a link cannot be read."""
+    chain = [pid]
+    for _ in range(MAX_ANCESTRY):
+        if chain[-1] <= 1:
+            return chain
+        parent = _parent(chain[-1], run)
+        if parent is None:
+            return None
+        if parent in chain:
+            return chain
+        chain.append(parent)
+    return chain
 
 
 def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
@@ -149,14 +175,13 @@ def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
     """Who holds a chat's writer lock. status: none | app | other | unknown.
 
     none: no lock file, nobody has the chat open.
-    app: every holder is a process whose command starts inside the desktop app
-        bundle, and none is the daemon (by PID) or a connection cctrl started.
-    other: a holder is the daemon, a cctrl child, or a process outside the bundle
-        (a CLI or tmux writer).
-    unknown: the lock exists but the holder cannot be read (lsof missing or failing).
-    The daemon's own binary lives outside the bundle, so the path test alone
-    already refuses it; the PID test also refuses it when the daemon was
-    started from a path that looks like the bundle.
+    app: every holder runs from inside the desktop app bundle AND its parent chain
+        reaches the app's main process (the app starts its own app-server from the
+        bundled CLI, so the path alone cannot tell the app from a bundled CLI run
+        in a terminal), and none is the daemon (by PID) or a cctrl connection.
+    other: a holder is the daemon, a cctrl child, a process outside the bundle, or
+        a bundled binary with no app ancestor (a CLI or tmux writer).
+    unknown: the lock exists but the holder or its parent chain cannot be read.
     """
     if not os.path.lexists(lock_path):
         return {"status": "none", "reason": "no writer lock"}
@@ -175,8 +200,15 @@ def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
         command = _executable(pid, run)
         if command is None:
             return {"status": "unknown", "reason": "cannot read the lock holder's command", "pid": pid}
-        if not command.startswith(bundle) or command.startswith(bundle + BUNDLED_CLI_DIR):
-            # The bundle also ships a runnable CLI; a CLI or tmux session started from it is not the app.
+        if not command.startswith(bundle):
+            return {"status": "other", "reason": "another Codex process (not the desktop app) holds the writer lock", "pid": pid}
+        # Inside the bundle: the app's own app-server and a bundled CLI run from the same
+        # binary, so only an app ancestor tells them apart.
+        chain = _ancestry(pid, run)
+        if chain is None:
+            return {"status": "unknown", "reason": "cannot read the lock holder's parent processes", "pid": pid}
+        app_pid = app_main_pid(bundle, run)
+        if app_pid is None or app_pid not in chain:
             return {"status": "other", "reason": "another Codex process (not the desktop app) holds the writer lock", "pid": pid}
     return {"status": "app", "reason": "the desktop app holds the writer lock", "pid": pids[0]}
 
