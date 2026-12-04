@@ -10,6 +10,7 @@ import re
 import signal
 from contextlib import contextmanager
 import sys
+import app_host as app_host_registry
 from codex_app_server import AppServerClient, Timeouts, discover_runtime, AdapterError
 
 
@@ -80,7 +81,14 @@ def marker_present(value, marker):
     return False
 
 
-def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned, dry_run=False, verify_only=False, codex_home=None):
+def _int_or_none(value):
+    return value if type(value) is int else None
+
+
+def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned, dry_run=False, verify_only=False, codex_home=None, app_host=None, lock_runner=None):
+    # app_host is the cctrl record's value for this chat: only 'daemon' may be resumed on the
+    # daemon, 'desktop' also gets the desktop-app ownership check. None, 'unset', 'none' and
+    # 'unknown' all mean "never resume here" (fail closed).
     if not app_owned:
         return {'status': 'failed', 'reason': 'verified app ownership assertion required'}
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,160}', thread_id):
@@ -100,7 +108,18 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
             if not isinstance(codex_home, str) or not os.path.isabs(codex_home):
                 raise ValueError('connected server returned invalid codexHome')
             lock = Path(codex_home) / 'thread-writer-locks' / (thread_id + '.lock')
-            if lock.exists():
+            if app_host == 'desktop':
+                # The desktop app hosts this chat, so it holds the lock and the daemon has not
+                # loaded it. Pass on "no lock" (app closed) or "the app holds it"; fail on
+                # anything else. Never the daemon loaded-thread check below.
+                own = tuple(pid for pid in (os.getpid(), _int_or_none(getattr(client, 'pid', None))) if pid is not None)
+                version = getattr(client, 'daemon_version', None)
+                holder = app_host_registry.classify_lock_holder(
+                    str(lock), daemon_pid=_int_or_none(version.get('pid')) if isinstance(version, dict) else None,
+                    own_pids=own, run=lock_runner)
+                if holder['status'] not in {'none', 'app'}:
+                    raise ValueError('app-hosted chat is held by something other than the desktop app: ' + holder['reason'])
+            elif lock.exists():
                 cursor = None
                 seen = set()
                 found = False
@@ -145,6 +164,10 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
             return {'status': 'verified' if kind in {'idle', 'notLoaded', 'active'} else 'failed', 'reason': 'exact thread and cwd checked'}
         if kind not in {'idle', 'notLoaded'}:
             return {'status': 'deferred', 'reason': f'thread status is {kind or "unknown"}'}
+        if app_host == 'desktop':
+            return {'status': 'deferred', 'reason': 'app-hosted: the message stays queued and is never sent by resuming the chat on the daemon'}
+        if kind == 'notLoaded' and app_host != 'daemon':
+            return {'status': 'deferred', 'reason': 'app-hosted or untagged chat: not reopened on the daemon, the message stays queued until the chat is opened in the app'}
         if any(isinstance(turn, dict) and turn.get('status') == 'inProgress' for turn in thread.get('turns', [])):
             return {'status': 'deferred', 'reason': 'thread has an active turn'}
         if dry_run:
@@ -184,6 +207,8 @@ def main():
     for name in ('body-file', 'receipt-file', 'codex'):
         parser.add_argument('--' + name)
     parser.add_argument('--attempt-id', default='verify')
+    parser.add_argument('--app-host', choices=('daemon', 'desktop', 'unset', 'none', 'unknown'),
+                        help="the cctrl record's app_host for this chat; without it the registry is read here")
     for name in ('app-owned', 'dry-run', 'verify-only'):
         parser.add_argument('--' + name, action='store_true')
     parser.add_argument('--overall-timeout', type=float, default=4.0)
@@ -194,6 +219,7 @@ def main():
             if not args.verify_only and (not args.body_file or not args.receipt_file):
                 raise ValueError('--body-file and --receipt-file required for delivery')
             body = Path(args.body_file).read_text() if args.body_file else ''
+            host_value = args.app_host or app_host_registry.read_app_host(args.thread_id)[0]
             runtime = discover_runtime(args.codex or os.environ.get('CCTRL_CODEX_BIN'))
             with AppServerClient(runtime, socket_path=os.environ.get('CCTRL_CODEX_APP_SERVER_SOCKET') or None, timeouts=Timeouts(terminate=0.05)) as client:
                 facts = client.initialize()
@@ -202,7 +228,7 @@ def main():
                 from codex_app_server import _extract_version
                 if _extract_version(facts.get('userAgent', '')) != runtime.cli_version:
                     raise ValueError('Codex executable does not match connected desktop daemon')
-                result = deliver(client, thread_id=args.thread_id, cwd=args.expected_cwd, body=body, attempt_id=args.attempt_id, receipt_file=args.receipt_file, app_owned=args.app_owned, dry_run=args.dry_run, verify_only=args.verify_only, codex_home=facts.get("codexHome"))
+                result = deliver(client, thread_id=args.thread_id, cwd=args.expected_cwd, body=body, attempt_id=args.attempt_id, receipt_file=args.receipt_file, app_owned=args.app_owned, dry_run=args.dry_run, verify_only=args.verify_only, codex_home=facts.get("codexHome"), app_host=host_value)
     except Exception as exc:
         # Cleanup cannot revoke a persisted submission receipt. Preserve uncertainty
         # so callers never clear its attempt identity and submit a duplicate.

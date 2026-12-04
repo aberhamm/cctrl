@@ -211,6 +211,11 @@ test_app_peer_binding_and_delivery() {
     python3 "$ROOT/tests/test_codex_peer_delivery.py"
 }
 
+test_app_host_gate() {
+    python3 "$ROOT/tests/test_app_host_gate.py"
+    python3 "$ROOT/tests/test_codex_wake.py"
+}
+
 test_codex_app_server_adapter() {
     local -x CCTRL_CODEX_APP_SERVER_TRANSPORT=jsonl
     local fake_root="$TMPDIR/codex-app-server" fake="$TMPDIR/codex-app-server/codex"

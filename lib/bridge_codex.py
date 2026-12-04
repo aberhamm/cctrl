@@ -16,6 +16,7 @@ import re
 import time
 from typing import Any, Callable
 
+import app_host
 from codex_app_server import (
     AdapterError, AppServerClient, Runtime, discover_runtime, _extract_version,
     EXIT_SERVER_ERROR,
@@ -162,6 +163,7 @@ def _request(connection: Any, method: str, params: dict[str, Any], timeout: floa
 STATE_NOTES = {
     "not_loaded_app": "queued; recipient idle and not loaded, runs when it is opened or woken",
     "busy": "queued; recipient busy, runs after its current turn",
+    "not_loaded_hosted_elsewhere": "queued; recipient is a desktop-app chat that cctrl does not host on its daemon, so it was not reopened here; it runs when the chat is opened in the app",
     "not_loaded_other": "queued; recipient is a CLI or tmux session that is not running, delivered when that session is resumed",
     "foreign_writer": "queued; recipient is held by another running Codex process (CLI or tmux session), which runs it when that session is idle",
     "archived": "queued; recipient thread is archived, it will not run until the thread is restored",
@@ -248,6 +250,11 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
                     out["lock_unchecked"] = True
                 else:
                     out["foreign_writer"] = os.path.lexists(os.path.join(locks, thread_id + ".lock"))
+                # Registry gate: only a chat the cctrl record marks app_host: daemon may be
+                # resumed on the daemon. Anything else (app-hosted, untagged, unreadable) never is.
+                allowed, why = app_host.daemon_resume_allowed(thread_id)
+                out["daemon_resume"] = allowed
+                out["daemon_resume_reason"] = why
             return out
         except Exception:
             return {"state": "unknown"}
@@ -266,6 +273,8 @@ def describe(facts: dict[str, Any]) -> dict[str, Any]:
     elif state == "not_loaded":
         if facts.get("foreign_writer") and not facts.get("lock_unchecked"):
             key = "foreign_writer"
+        elif facts.get("app_thread") and facts.get("daemon_resume") is not True:
+            key = "not_loaded_hosted_elsewhere"
         elif facts.get("app_thread"):
             key = "not_loaded_app"
         else:
@@ -276,8 +285,10 @@ def describe(facts: dict[str, Any]) -> dict[str, Any]:
 
 
 def wake_candidate(facts: dict[str, Any]) -> bool:
-    """True when wake() should be tried: an unloaded app thread not known to be archived or held by another process."""
+    """True when wake() should be tried: an unloaded app thread not known to be archived or held by another process,
+    and whose cctrl record says app_host: daemon (a missing or unreadable record is never woken)."""
     return (facts.get("state") == "not_loaded" and bool(facts.get("app_thread"))
+            and facts.get("daemon_resume") is True
             and facts.get("archived") is not True
             and not (facts.get("foreign_writer") and not facts.get("lock_unchecked")))
 
@@ -294,6 +305,8 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
       - the thread must read back as notLoaded (loaded threads drain by themselves);
       - archived must be known to be false (state db first, rollout path second; unknown is skipped);
       - source is a desktop-app source (never CLI, tmux, exec, sub-agent);
+      - the cctrl record for the thread says app_host: daemon (inverted gate: an
+        app-hosted, untagged or unreadable record is never resumed here);
       - the writer-lock folder exists and holds no lock file for it (a lock on
         an unloaded thread means another process writes it; a missing folder
         means the lock cannot be ruled out).
@@ -313,6 +326,11 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
             return {"status": "skipped", "reason": "recipient is not a desktop-app thread (CLI or tmux sessions are never resumed)"}
         if facts.get("foreign_writer"):
             return {"status": "skipped", "reason": "another process holds the thread's writer lock (or the lock cannot be checked)"}
+        # Inverted gate, re-read here so a stale caller cannot skip it: only a record
+        # that says app_host: daemon may be resumed on the daemon. Unknown fails closed.
+        allowed, why = app_host.daemon_resume_allowed(thread_id)
+        if not allowed:
+            return {"status": "skipped", "reason": why}
         try:
             response = _request(connection, "thread/resume", {"threadId": thread_id, "excludeTurns": True},
                                 WAKE_RESUME_TIMEOUT, deadline)
@@ -366,7 +384,10 @@ def send_and_wake(thread_id: str, text: str, client_id: str, runtime: Runtime | 
         if receipt or result.get("status") != "queued":
             return result
         result = {**result, **describe(facts)}
-        if wake_candidate(facts):
+        if (facts.get("state") == "not_loaded" and facts.get("app_thread")
+                and facts.get("daemon_resume") is not True and not facts.get("foreign_writer")):
+            result["wake"] = {"status": "skipped", "reason": facts.get("daemon_resume_reason") or app_host.NOT_RESUMED}
+        elif wake_candidate(facts):
             if wake_skip:
                 result["wake"] = {"status": "skipped", "reason": wake_skip}
             elif deadline - _now() < WAKE_READ_TIMEOUT + WAKE_RESUME_TIMEOUT:

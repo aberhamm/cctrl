@@ -18,6 +18,7 @@ import no_real_tmux  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+import app_host
 import bridge_codex
 import native_bridge as bridge
 from codex_app_server import AdapterError, EXIT_REQUEST_TIMEOUT, EXIT_SERVER_ERROR
@@ -85,6 +86,11 @@ class WakeBase(unittest.TestCase):
                                       "CCTRL_CONFIG_LOCAL": str(self.home / "local.json")})
         env.start()
         self.addCleanup(env.stop)
+        # These tests are about the state gates, so the registry says app_host: daemon;
+        # the registry gate itself is covered in tests/test_app_host_gate.py.
+        self.registry = patch.object(app_host, "daemon_resume_allowed", return_value=(True, "test record says daemon"))
+        self.registry.start()
+        self.addCleanup(self.registry.stop)
         self.store = bridge.Store(Path(self.temp.name) / "ledger")
         self.daemon = bridge.Daemon.__new__(bridge.Daemon)
         self.daemon.store, self.daemon.who = self.store, "codex:sender"

@@ -37,7 +37,7 @@ class DeliveryTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
     def run_delivery(self, **overrides):
-        params=dict(thread_id='thread', cwd='/tmp/project', body='wake mailbox', attempt_id='attempt', receipt_file=str(self.receipt), app_owned=True)
+        params=dict(thread_id='thread', cwd='/tmp/project', body='wake mailbox', attempt_id='attempt', receipt_file=str(self.receipt), app_owned=True, app_host='daemon')
         params.update(overrides)
         return deliver(self.client, **params)
     def test_busy_and_unknown_defer_without_mutation(self):
