@@ -18,6 +18,7 @@ import re
 import signal
 import subprocess
 import sys
+import shlex
 import time
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,8 @@ def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[st
     stderr_path = cwd / f"{prefix}.stderr"
     status_path = cwd / f"{prefix}.status"
     remaining = max(0.01, deadline - time.monotonic())
+    if os.name == "nt" and Path(command[0]).suffix.lower() == ".py":
+        command = [sys.executable, *command]
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -58,15 +61,21 @@ def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[st
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+            if os.name == "nt":
+                process.terminate()
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+        except (OSError, ProcessLookupError):
             pass
         try:
             stdout, stderr = process.communicate(timeout=0.5)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
                 pass
             stdout, stderr = process.communicate()
     status = 124 if timed_out else int(process.returncode or 0)
@@ -164,14 +173,127 @@ def _host_caps(registration: dict[str, Any], alias: str, **extra: Any) -> dict[s
     value.update(extra)
     return value
 
+def _chm_actions() -> dict[str, dict[str, Any]]:
+    return {
+        name: {"supported": False, "reason": "chm-discovery-only-no-tmux-control"}
+        for name in ("tmux_attach", "app_open", "handoff", "cctrl_restore")
+    }
+
+
+def _chm_result(document: Any, registration: dict[str, Any], alias: str) -> dict[str, Any]:
+    caps = _host_caps(registration, alias, chm_sessions={"supported": True, "reason": "available"})
+    if not isinstance(document, dict) or document.get("version") != 1:
+        version = document.get("version") if isinstance(document, dict) else None
+        return _envelope(
+            "malformed", version if isinstance(version, int) else None, caps, [],
+            {"code": "invalid-chm-version", "message": "chm sessions response must have version 1"},
+        )
+    sessions = document.get("sessions")
+    warnings = document.get("warnings")
+    if not isinstance(sessions, list) or not all(isinstance(row, dict) for row in sessions):
+        return _envelope(
+            "malformed", 1, caps, [],
+            {"code": "invalid-chm-sessions", "message": "chm sessions must be an array of objects"},
+        )
+    if not isinstance(warnings, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("provider"), str)
+        and isinstance(item.get("message"), str) for item in warnings
+    ):
+        return _envelope(
+            "malformed", 1, caps, [],
+            {"code": "invalid-chm-warnings", "message": "chm warnings must contain provider and message strings"},
+        )
+    caps["warnings"] = warnings
+    rows: list[dict[str, Any]] = []
+    for original in sessions:
+        provider = original.get("provider")
+        task_id = original.get("provider_task_id")
+        if provider not in {"claude", "omp"} or not isinstance(task_id, str) or not task_id:
+            return _envelope(
+                "malformed", 1, caps, [],
+                {"code": "invalid-chm-row", "message": "chm rows require a claude/omp provider and provider_task_id"},
+            )
+        row = dict(original)
+        row.update({
+            "task_key": str(original.get("task_key") or f"{provider}:{task_id}"),
+            "origin": "external-cli",
+            "execution_runtime": "external-cli",
+            "control_owner": "external",
+            "lifecycle_state": str(original.get("lifecycle_state") or "unknown"),
+            "registered_by_cctrl": False,
+            "launched_by_cctrl": False,
+            "action_capabilities": _chm_actions(),
+            "recency": original.get("last_activity_at") or original.get("started_at"),
+            "display_title": original.get("title") or original.get("name") or task_id,
+        })
+        rows.append(row)
+    return _envelope("ok", 1, caps, rows, None)
+
+
+def _collect_chm(index: int, alias: str, registration: dict[str, Any], args: argparse.Namespace,
+                 host_dir: Path, deadline: float) -> str:
+    config = registration.get("chm")
+    assert isinstance(config, dict)
+    command = config.get("command", "chm sessions --json")
+    if not isinstance(command, str) or not command.strip():
+        result = _envelope(
+            "malformed", None, _host_caps(registration, alias, chm_sessions={"supported": False, "reason": "invalid-command"}),
+            [], {"code": "invalid-chm-command", "message": "chm.command must be a non-empty string"},
+        )
+    else:
+        try:
+            if config.get("local") is True:
+                invocation = shlex.split(command, posix=os.name != "nt")
+            else:
+                invocation = [*shlex.split(args.ssh_bin, posix=os.name != "nt"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", _target(registration), command]
+            run = _run(invocation, host_dir, "chm", deadline)
+            if run["timed_out"]:
+                result = _envelope(
+                    "timeout", None, _host_caps(registration, alias, chm_sessions={"supported": False, "reason": "timeout"}),
+                    [], {"code": "chm-timeout", "message": "chm sessions exceeded its deadline"},
+                )
+            elif run["status"] != 0:
+                result = _envelope(
+                    "unavailable", None, _host_caps(registration, alias, chm_sessions={"supported": False, "reason": "command-failed"}),
+                    [], {"code": "chm-command-failed", "message": f"chm command exited {run['status']}"},
+                )
+            else:
+                try:
+                    document = json.loads(run["stdout"])
+                except Exception as exc:
+                    result = _envelope(
+                        "malformed", None, _host_caps(registration, alias, chm_sessions={"supported": False, "reason": "malformed-json"}),
+                        [], {"code": "chm-malformed-json", "message": str(exc)},
+                    )
+                else:
+                    result = _chm_result(document, registration, alias)
+        except Exception as exc:
+            result = _envelope(
+                "unavailable", None, _host_caps(registration, alias, chm_sessions={"supported": False, "reason": "collector-error"}),
+                [], {"code": "chm-collector-error", "message": str(exc)},
+            )
+            for suffix, content in (("stdout", b""), ("stderr", str(exc)), ("status", "70\n")):
+                path = host_dir / f"chm.{suffix}"
+                if not path.exists():
+                    _write(path, content)
+    result_path = host_dir / "result.json"
+    _write(result_path, json.dumps(result, sort_keys=True) + "\n")
+    return str(result_path)
+
 
 def _collect_one(index: int, alias: str, registration: dict[str, Any], args: argparse.Namespace) -> str:
     host_dir = Path(args.output_dir) / f"host-{index:05d}"
     host_dir.mkdir(parents=True, exist_ok=True)
     _write(host_dir / "registration.json", json.dumps({"alias": alias, **registration}, sort_keys=True) + "\n")
     deadline = time.monotonic() + args.timeout
+    chm = registration.get("chm")
+    if isinstance(chm, dict):
+        configured_timeout = chm.get("timeout", args.timeout)
+        if isinstance(configured_timeout, (int, float)) and not isinstance(configured_timeout, bool) and configured_timeout > 0:
+            deadline = time.monotonic() + min(float(configured_timeout), args.timeout)
+        return _collect_chm(index, alias, registration, args, host_dir, deadline)
     target = _target(registration)
-    base = [args.ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target]
+    base = [*shlex.split(args.ssh_bin, posix=os.name != "nt"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target]
     task_command = "source ~/.zprofile 2>/dev/null; cctrl task ls --json"
     try:
         task = _run(base + [task_command], host_dir, "task", deadline)

@@ -17,6 +17,17 @@ The doctrine is deliberately free of environment specifics (cctrl is public).
 Concrete probe endpoints, service inventory, SSH map, and the standing role brief
 live only in the operator's private infra repo.
 
+## Native process discovery with chm
+
+`cctrl fleet` can include a host that runs `chm sessions --json` instead of
+`cctrl task ls --json`. Configure the host registry's optional `chm` object as
+documented in the README. This source is inventory-only: Claude and OMP rows
+retain chm's status evidence, but every action capability is unsupported because
+no tmux owner was established. A chm warning or transport failure is visible in
+the fleet-v2 host block; failures make the fleet partial without hiding healthy
+hosts. This does not change `cctrl session ls` or grant the fleet manager a new
+control path.
+
 See also: [`skills/README.md`](../skills/README.md) and the per-repo counterpart,
 [`docs/cctrl-repo-orchestrator.md`](./cctrl-repo-orchestrator.md). A companion stack-watcher
 (sentinel) role is environment-specific and kept in the operator's private infra

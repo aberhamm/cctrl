@@ -552,6 +552,42 @@ when it returns the exact old-client `Unknown command: task` signature. Legacy
 rows remain visible with schema version 1 and unknown app ownership; malformed,
 timed-out, or partially unavailable providers never masquerade as legacy data.
 
+An optional `chm` object on a host registration replaces that host's cctrl/tmux
+inventory with read-only `chm sessions --json` discovery. This is useful for a
+native Windows machine that cannot run cctrl. The command is configurable because
+Windows OpenSSH may start `cmd.exe` or PowerShell without `chm` on `PATH`:
+
+```json
+{
+  "workstation": {
+    "hostname": "workstation.example",
+    "user": "operator",
+    "chm": {
+      "command": "C:\\Tools\\chm.exe sessions --json",
+      "timeout": 10
+    }
+  },
+  "local-processes": {
+    "hostname": "localhost",
+    "user": "",
+    "chm": {
+      "local": true,
+      "command": "chm sessions --json",
+      "timeout": 10
+    }
+  }
+}
+```
+
+Remote sources run the command as the final SSH command; quote it for the remote
+shell. Local sources split it as a command line without a shell. The timeout is
+bounded by fleet's 10-second per-host maximum. Chm rows preserve `status`,
+`status_source`, and `confidence`, while every action capability is unsupported
+because discovery does not establish tmux control. Chm warnings appear under the
+host capability block. An unreachable command, timeout, non-zero exit, invalid
+JSON, or unsupported chm schema version marks the overall fleet and that host
+`partial`; healthy hosts remain visible.
+
 Host aliases are routing/display labels, not identity. New `host add`
 registrations receive an immutable local federation id and an initially null
 remote id. Use `cctrl host refresh-identity <alias>` to initialize a legacy

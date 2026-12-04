@@ -27048,8 +27048,8 @@ _remote_exec() {
 }
 
 # ── Fleet (cross-host aggregation) ───────────────────────────────────
-# Read-only: aggregates `session ls --json` across local + registered hosts.
-# Cross-host prune/repair stays out of scope (prune/doctor remain per-host).
+# Read-only: aggregates provider-neutral inventory across local + registered
+# hosts, including optional chm discovery sources. Session listing is unchanged.
 
 _fleet_remote_peers() {
     local host_alias="$1" lookup hostname user ssh_target
@@ -27080,9 +27080,10 @@ cmd_fleet() (
                 echo "Usage: cctrl fleet [--json|--json-v2]"
                 echo ""
                 echo "  Aggregate provider-neutral task inventory across local + registered hosts."
+                echo "  Hosts may opt into chm discovery for native Claude/OMP process sessions."
                 echo "  --json keeps the compatibility top-level array; --json-v2 emits the"
                 echo "  versioned fleet envelope, task ownership, host capabilities, and failures."
-                echo "  Older hosts fall back only on the exact unsupported 'task' response."
+                echo "  Older cctrl hosts fall back only on the exact unsupported 'task' response."
                 return 0
                 ;;
             *) echo -e "${RED}Unknown fleet flag: $a${RESET}" >&2; return 64 ;;
@@ -27100,7 +27101,10 @@ cmd_fleet() (
     if [[ -f "$HOSTS_FILE" ]]; then
         jq --rawfile local "$scratch/local-names" '
             ($local | split("\n") | map(select(length>0) | ascii_downcase | rtrimstr(".local"))) as $locals
-            | with_entries(select((.value.hostname // "" | ascii_downcase | rtrimstr(".local")) as $h | ($locals | index($h)) == null))
+            | with_entries(select(
+                (.value.chm.local // false) == true or
+                ((.value.hostname // "" | ascii_downcase | rtrimstr(".local")) as $h | ($locals | index($h)) == null)
+              ))
         ' "$HOSTS_FILE" > "$scratch/remote-hosts.json" || return 70
     else
         printf '{}\n' > "$scratch/remote-hosts.json"
