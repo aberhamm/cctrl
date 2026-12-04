@@ -16676,7 +16676,7 @@ cmd_session() {
             echo "    --json                       Machine-readable output"
             echo "  cctrl session recover-app-owned <provider-task-id>"
             echo "                                 Verify an exact App Server task and retry only its registry launch event"
-            echo "  cctrl session tag-daemon-hosted [--apply] [--json]"
+            echo "  cctrl session tag-daemon-hosted [--ids FILE] [--apply] [--json]"
             echo "                                 One-off (plan 123 P1b): mark as app_host: daemon the Codex records cctrl"
             echo "                                 provably started on the daemon. Dry run unless --apply. Skips chats"
             echo "                                 released to the app, held by the app, or without an --app-owned receipt"
@@ -19263,13 +19263,20 @@ _session_recover_app_owned() {
 _session_tag_daemon_hosted() {
     # Plan 123 P1b one-off. Never contacts the daemon or the app and never runs open.
     local apply=false json=false a host_id plan rows row id key digest event_file result status tagged=0 failed=0 total
-    for a in "$@"; do
+    local ids_file="" ids_args=()
+    while (( $# )); do
+        a="$1"; shift
         case "$a" in
+            --ids)
+                [[ $# -gt 0 ]] || { echo "tag-daemon-hosted: --ids needs a file" >&2; return 64; }
+                ids_file="$1"; shift
+                [[ -f "$ids_file" && -r "$ids_file" ]] || { echo "tag-daemon-hosted: cannot read --ids file: $ids_file" >&2; return 64; }
+                ;;
             --apply) apply=true ;;
             --dry-run) apply=false ;;
             --json) json=true ;;
             -h|--help|help)
-                echo "Usage: cctrl session tag-daemon-hosted [--apply] [--json]"
+                echo "Usage: cctrl session tag-daemon-hosted [--ids FILE] [--apply] [--json]"
                 echo ""
                 echo "  After the P1 install, only a Codex record with app_host: daemon is resumed on the"
                 echo "  daemon. This tags the records cctrl provably started there: a cctrl --app-owned"
@@ -19277,6 +19284,8 @@ _session_tag_daemon_hosted() {
                 echo "  release-to-app handoff, and a writer lock that is free or held by the daemon."
                 echo "  Every other record is skipped, with the reason."
                 echo ""
+                echo "    --ids FILE  Allowlist: one full thread id per line (# and blank lines ignored)."
+                echo "                Only listed ids can be tagged; they must still pass every check above."
                 echo "    --apply   Write one app-host-tag event per selected record (default: dry run)"
                 echo "    --json    Machine-readable output"
                 return 0
@@ -19284,14 +19293,18 @@ _session_tag_daemon_hosted() {
             *) echo "Unknown tag-daemon-hosted argument: $a" >&2; return 64 ;;
         esac
     done
+    [[ -z "$ids_file" ]] || ids_args=(--ids "$ids_file")
+    if $apply && [[ -z "$ids_file" ]]; then
+        echo "Warning: --apply without --ids: no allowlist given, every record the rule selects will be tagged." >&2
+    fi
     host_id="$(_cctrl_host_id)" || return 1
-    plan="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id")" || return 1
+    plan="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id" ${ids_args[@]+"${ids_args[@]}"})" || return 1
     if $apply; then
         rows="$(jq -r '.[] | select(.decision == "tag") | .id' <<< "$plan")"
         while IFS= read -r id; do
             [[ -n "$id" ]] || continue
             # Fresh check right before the write: the lock holder or the record may have changed.
-            row="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id" --only "$id")" || { failed=$((failed + 1)); continue; }
+            row="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id" --only "$id" ${ids_args[@]+"${ids_args[@]}"})" || { failed=$((failed + 1)); continue; }
             if [[ "$(jq -r '.[0].decision // "skip"' <<< "$row")" != tag ]]; then
                 plan="$(jq -c --argjson row "$row" --arg id "$id" 'map(if .id == $id then ($row[0] // .) else . end)' <<< "$plan")"
                 continue

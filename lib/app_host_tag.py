@@ -11,7 +11,8 @@ A record is tagged only when ALL of these hold:
   - the record holds both the `app-register:` and the `app-launch:` event ids;
   - no `app_host` is set yet;
   - no release-to-app or launch-to-app handoff event is on the record;
-  - the writer lock is free or held by the daemon (classify_lock_holder).
+  - the writer lock is free or held by the daemon (classify_lock_holder);
+  - when an allowlist (`--ids FILE`) is given, the thread id is listed in it.
 Everything else is skipped with a reason. Nothing here connects to the daemon or
 the app, and nothing runs `open`.
 """
@@ -105,9 +106,22 @@ def decide(record: dict[str, Any], host_id: str, sessions_dir: str, codex_home: 
     return "skip", f"{label}: {reason}"
 
 
+def read_ids(path: str) -> set[str]:
+    """One full thread id per line; blank lines and `#` lines are ignored."""
+    ids = set()
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                ids.add(line)
+    return ids
+
+
 def plan(sessions_dir: str, host_id: str, codex_home: str, only: str | None = None,
-         run: app_host.Runner | None = None, app_bundle: str | None = None) -> list[dict[str, Any]]:
+         run: app_host.Runner | None = None, app_bundle: str | None = None,
+         allow: set[str] | None = None) -> list[dict[str, Any]]:
     rows = []
+    seen: set[str] = set()
     for path in sorted(glob.glob(os.path.join(sessions_dir, "task-*.json"))):
         try:
             if os.path.islink(path) or not os.path.isfile(path):
@@ -125,7 +139,10 @@ def plan(sessions_dir: str, host_id: str, codex_home: str, only: str | None = No
             continue
         if os.path.basename(path) != os.path.basename(app_host.record_path(thread_id, sessions_dir, host_id)):
             continue
+        seen.add(thread_id)
         decision, reason = decide(record, host_id, sessions_dir, codex_home, run, app_bundle)
+        if decision == "tag" and allow is not None and thread_id not in allow:
+            decision, reason = "skip", "not in allowlist"
         rows.append({
             "id": thread_id, "short_id": thread_id[:13],
             "label": str(record.get("tmux_session") or record.get("display_title") or "-"),
@@ -133,6 +150,10 @@ def plan(sessions_dir: str, host_id: str, codex_home: str, only: str | None = No
             "record_key": os.path.basename(path)[:-len(".json")],
             "decision": decision, "reason": reason,
         })
+    if allow is not None and only is None:
+        for missing in sorted(allow - seen):
+            rows.append({"id": missing, "short_id": missing[:13], "label": "-", "cwd": "-", "record_key": "",
+                         "decision": "skip", "reason": "listed id matches no record"})
     rows.sort(key=lambda row: row["id"])
     return rows
 
@@ -143,9 +164,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-id", required=True)
     parser.add_argument("--codex-home")
     parser.add_argument("--only")
+    parser.add_argument("--ids", help="allowlist file: one thread id per line, # lines ignored")
     args = parser.parse_args(argv)
     home = args.codex_home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
-    print(json.dumps(plan(args.sessions_dir, args.host_id, home, args.only)))
+    try:
+        allow = read_ids(args.ids) if args.ids else None
+    except OSError as exc:
+        print(f"cannot read --ids file: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(plan(args.sessions_dir, args.host_id, home, args.only, allow=allow)))
     return 0
 
 

@@ -37,7 +37,7 @@ exit 0
 FAKE_PS = """#!/bin/sh
 case "$*" in
   *-U*) echo " 111 ${CCTRL_CODEX_APP_BUNDLE}Contents/MacOS/Desk --flag"
-        echo " 97800 /fake/.codex/packages/app-server-daemon/bin/codex app-server --listen x" ;;
+        [ -n "$FAKE_NO_DAEMON" ] || echo " 97800 /fake/.codex/packages/app-server-daemon/bin/codex app-server --listen x" ;;
   *ppid=*) case "$4" in 333) echo 111 ;; *) echo 1 ;; esac ;;
   *command=*) case "$4" in
         333) echo "${CCTRL_CODEX_APP_BUNDLE}Contents/Resources/codex app-server" ;;
@@ -102,7 +102,12 @@ class TagDaemonHostedTests(unittest.TestCase):
 mkrec t-prov || exit 11
 mkrec t-daemon || exit 12; holder t-daemon {DAEMON_PID}
 mkrec t-rel || exit 13
-jq '.registry_event_ids += ["handoff:attempt-1"] | .ownership_evidence += [{{source:"cctrl-handoff"}}]' "$(recfile t-rel)" > "$(recfile t-rel).new" && mv "$(recfile t-rel).new" "$(recfile t-rel)"
+# Each handoff signal alone, and both together (evidence copied from a real entry so it is well formed).
+mkrec t-rel-id || exit 20
+jq '.registry_event_ids += ["handoff:attempt-1"]' "$(recfile t-rel-id)" > "$(recfile t-rel-id).new" && mv "$(recfile t-rel-id).new" "$(recfile t-rel-id)"
+mkrec t-rel-ev || exit 21
+jq '.ownership_evidence += [(.ownership_evidence[0] | .source = "cctrl-handoff")]' "$(recfile t-rel-ev)" > "$(recfile t-rel-ev).new" && mv "$(recfile t-rel-ev).new" "$(recfile t-rel-ev)"
+jq '.registry_event_ids += ["handoff:attempt-1"] | .ownership_evidence += [(.ownership_evidence[0] | .source = "cctrl-handoff")]' "$(recfile t-rel)" > "$(recfile t-rel).new" && mv "$(recfile t-rel).new" "$(recfile t-rel)"
 mkrec t-app || exit 14; holder t-app {APP_SERVER_PID}
 mkrec t-unknown || exit 15; holder t-unknown {UNREADABLE_PID}
 mkrec t-other || exit 16; holder t-other {OTHER_PID}
@@ -139,7 +144,7 @@ jq '.registry_event_ids |= map(select(startswith("app-launch:") | not))' "$(recf
         before = self.snapshot()
         out = self.run_cmd().stdout
         self.assertEqual(before, self.snapshot())
-        self.assertIn("Dry run: 2 of 9", out)
+        self.assertIn("Dry run: 2 of 11", out)
         rows = self.rows()
         self.assertEqual(before, self.snapshot())
         self.assertEqual({"t-prov", "t-daemon"}, {k for k, v in rows.items() if v["decision"] == "tag"})
@@ -159,6 +164,64 @@ jq '.registry_event_ids |= map(select(startswith("app-launch:") | not))' "$(recf
         self.assertIn("handoff", row["reason"])
         self.run_cmd("--apply")
         self.assertEqual("unset", self.host_value("t-rel"))
+
+    def test_handoff_event_id_alone_or_evidence_alone_is_skipped(self):
+        self.setup_chats()
+        rows = self.rows()
+        for thread in ("t-rel-id", "t-rel-ev", "t-rel"):
+            self.assertEqual("skip", rows[thread]["decision"], thread)
+            self.assertIn("handoff", rows[thread]["reason"], thread)
+        # The fixtures must be valid records, so an apply that wrongly selected them would write.
+        for thread in ("t-rel-id", "t-rel-ev", "t-rel"):
+            result = self.sh(f'_task_record_normalize_json "$(recfile {thread})" >/dev/null')
+            self.assertEqual(0, result.returncode, thread + result.stderr)
+        self.run_cmd("--apply")
+        for thread in ("t-rel-id", "t-rel-ev", "t-rel"):
+            self.assertEqual("unset", self.host_value(thread), thread)
+
+    def test_daemon_held_lock_without_a_daemon_pid_is_skipped(self):
+        self.setup_chats()
+        self.assertEqual("tag", self.rows()["t-daemon"]["decision"])
+        self.env["FAKE_NO_DAEMON"] = "1"
+        row = self.rows()["t-daemon"]
+        self.assertEqual("skip", row["decision"])
+        self.assertIn("another process", row["reason"])
+        self.run_cmd("--apply")
+        self.assertEqual("unset", self.host_value("t-daemon"))
+
+    def ids_file(self, *lines):
+        path = Path(self.tmp.name) / "ids.txt"
+        path.write_text("\n".join(lines) + "\n")
+        return str(path)
+
+    def test_ids_allowlist_tags_only_listed_provable_records(self):
+        self.setup_chats()
+        ids = self.ids_file("# reviewed list", "", "t-prov", "  t-rel  ", "t-app", "t-gone")
+        rows = self.rows("--ids", ids)
+        self.assertEqual("tag", rows["t-prov"]["decision"])
+        self.assertEqual("skip", rows["t-daemon"]["decision"])
+        self.assertEqual("not in allowlist", rows["t-daemon"]["reason"])
+        self.assertEqual("skip", rows["t-rel"]["decision"])
+        self.assertIn("handoff", rows["t-rel"]["reason"])
+        self.assertEqual("skip", rows["t-app"]["decision"])
+        self.assertIn("desktop app", rows["t-app"]["reason"])
+        self.assertEqual("skip", rows["t-gone"]["decision"])
+        self.assertIn("no record", rows["t-gone"]["reason"])
+        self.assertIn("Dry run: 1 of", self.run_cmd("--ids", ids).stdout)
+        self.run_cmd("--apply", "--ids", ids)
+        self.assertEqual("daemon", self.host_value("t-prov"))
+        for thread in ("t-daemon", "t-rel", "t-app"):
+            self.assertEqual("unset", self.host_value(thread), thread)
+
+    def test_apply_without_ids_warns_and_with_ids_does_not(self):
+        self.setup_chats()
+        self.assertIn("no allowlist", self.run_cmd("--apply").stderr)
+        self.assertNotIn("no allowlist", self.run_cmd("--apply", "--ids", self.ids_file("t-prov")).stderr)
+        self.assertNotIn("no allowlist", self.run_cmd().stderr)
+
+    def test_missing_ids_file_is_refused(self):
+        result = self.sh("cmd_session tag-daemon-hosted --ids /nonexistent/ids.txt")
+        self.assertEqual(64, result.returncode)
 
     def test_c_app_held_other_and_unknown_holders_are_skipped(self):
         self.setup_chats()
