@@ -114,15 +114,21 @@ class BridgeGateTests(RegistryBase):
         self.server = FakeServer(str(self.codex_home), status="notLoaded", source="appServer")
 
     def send(self):
+        self.app_wakes = []
+
+        def fake_wake(thread_id, **kwargs):
+            self.app_wakes.append(thread_id)
+            return {"status": "skipped", "reason": "app-not-running", "opened": False}
         return bridge_codex.send_and_wake(THREAD, "hello", "mid-1", client=self.server,
-                                          codex_home=str(self.codex_home))
+                                          codex_home=str(self.codex_home), app_wake=fake_wake)
 
     def assert_not_resumed(self, result):
+        # Plan 123 P1b: never resumed on the daemon; the app wake (a fake here) is the only follow-up.
         self.assertEqual("queued", result["status"])
         self.assertNotIn("thread/resume", self.server.methods())
         self.assertNotIn("turn/start", self.server.methods())
+        self.assertEqual([THREAD], self.app_wakes)
         self.assertEqual("skipped", result["wake"]["status"])
-        self.assertIn("never resumed on the daemon", result["wake"]["reason"])
         self.assertIn("not reopened", result["note"])
 
     def test_daemon_record_is_woken(self):
@@ -183,6 +189,9 @@ class FakeDelivery:
         self.calls.append(method)
         if method == "thread/loaded/list":
             return {"data": []}
+        if method == "thread/queue/add":
+            return {"queuedSubmission": {"id": "q-1", "clientUserMessageId": params["clientUserMessageId"],
+                                         "input": params["input"]}}
         self.thread["status"] = {"type": "idle"}
         return {"thread": self.thread}
 
@@ -208,10 +217,13 @@ class DeliveryGateTests(unittest.TestCase):
     def test_only_daemon_records_resume_a_not_loaded_chat(self):
         for host in (None, "unset", "none", "unknown", "desktop"):
             client = FakeDelivery("notLoaded")
+            Path(self.receipt).unlink(missing_ok=True)
             result = self.run_delivery(client, app_host=host)
-            self.assertEqual("deferred", result["status"], host)
-            self.assertEqual([], client.calls, host)
-            self.assertFalse(Path(self.receipt).exists(), host)
+            # Plan 123 P1b: queued in the chat's own queue, never resumed or turn-started on the daemon.
+            self.assertEqual("queued-app", result["status"], host)
+            self.assertEqual(["thread/queue/add"], client.calls, host)
+            self.assertEqual("queued", json.loads(Path(self.receipt).read_text())["outcome"], host)
+        Path(self.receipt).unlink(missing_ok=True)
         client = FakeDelivery("notLoaded")
         self.assertEqual("accepted", self.run_delivery(client, app_host="daemon")["status"])
         self.assertEqual(["thread/resume", "turn/start"], client.calls)
@@ -224,8 +236,10 @@ class DeliveryGateTests(unittest.TestCase):
         self.assertEqual([], client.calls)
 
     def test_deferred_messages_are_plain_language(self):
+        result = self.run_delivery(FakeDelivery("notLoaded"), app_host="unset", dry_run=True)
+        self.assertEqual("deferred", result["status"])
         result = self.run_delivery(FakeDelivery("notLoaded"), app_host="unset")
-        self.assertIn("stays queued until the chat is opened in the app", result["reason"])
+        self.assertIn("queued in the desktop app chat", result["reason"])
 
 
 def lsof_runner(holders, commands):

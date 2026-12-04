@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import time
 from contextlib import contextmanager
 import sys
 import app_host as app_host_registry
@@ -98,6 +99,7 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
     marker = f'[cctrl-delivery:{attempt_id}]'
     receipt = {'thread_id': thread_id, 'attempt_id': attempt_id, 'body_sha256': hashlib.sha256(body.encode()).hexdigest()}
     submitted = False
+    extra = {}
     try:
         old = None
         if receipt_file and Path(receipt_file).exists():
@@ -145,7 +147,7 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
         thread = checked_thread(client.thread_read(thread_id, include_turns=False), thread_id, cwd)
         if old and old.get('outcome') == 'accepted' and isinstance(old.get('turn_id'), str) and old['turn_id']:
             return {'status': 'accepted', 'turn_id': old['turn_id'], 'reason': 'previous submission receipt confirmed'}
-        if old and old.get('outcome') in {'submitted', 'ambiguous', 'accepted'}:
+        if old and old.get('outcome') in {'submitted', 'ambiguous', 'accepted', 'queued'}:
             try:
                 history = checked_thread(client.thread_read(thread_id, include_turns=True), thread_id, cwd)
                 if marker_present(history, marker):
@@ -164,10 +166,30 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
             return {'status': 'verified' if kind in {'idle', 'notLoaded', 'active'} else 'failed', 'reason': 'exact thread and cwd checked'}
         if kind not in {'idle', 'notLoaded'}:
             return {'status': 'deferred', 'reason': f'thread status is {kind or "unknown"}'}
-        if app_host == 'desktop':
-            return {'status': 'deferred', 'reason': 'app-hosted: the message stays queued and is never sent by resuming the chat on the daemon'}
         if kind == 'notLoaded' and app_host != 'daemon':
-            return {'status': 'deferred', 'reason': 'app-hosted or untagged chat: not reopened on the daemon, the message stays queued until the chat is opened in the app'}
+            # Plan 123 P1b: a chat the daemon does not host (app-hosted, untagged, made in the app) is never
+            # resumed here. The message goes into the chat's own Codex queue; the caller then asks the running
+            # app, in the background, to take the chat. No thread/resume, no turn/start.
+            if dry_run:
+                return {'status': 'deferred', 'reason': 'dry run; ready to queue for the desktop app'}
+            if not receipt_file:
+                raise ValueError('receipt file required')
+            extra = {'app_queue': True, 'queued_at': time.time()}
+            # Persist the attempt before the only mutation; any failure after this point is ambiguous.
+            save_receipt(receipt_file, {**receipt, 'outcome': 'queued', **extra})
+            submitted = True
+            response = client.request('thread/queue/add', {
+                'threadId': thread_id, 'clientUserMessageId': attempt_id,
+                'input': [{'type': 'text', 'text': marker + '\n' + body}]})
+            item = response.get('queuedSubmission') if isinstance(response, dict) else None
+            if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id']:
+                raise ValueError('malformed thread/queue/add response')
+            save_receipt(receipt_file, {**receipt, 'outcome': 'queued', **extra, 'queued_submission_id': item['id']})
+            submitted = False
+            return {'status': 'queued-app', 'queued_submission_id': item['id'],
+                    'reason': 'queued in the desktop app chat; the app is asked to take it'}
+        if app_host == 'desktop':
+            return {'status': 'deferred', 'reason': 'app-hosted and loaded on the daemon: the message stays queued and is never sent by resuming the chat'}
         if any(isinstance(turn, dict) and turn.get('status') == 'inProgress' for turn in thread.get('turns', [])):
             return {'status': 'deferred', 'reason': 'thread has an active turn'}
         if dry_run:
@@ -191,7 +213,7 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
     except Exception as exc:
         if submitted:
             try:
-                save_receipt(receipt_file, {**receipt, 'outcome': 'ambiguous'})
+                save_receipt(receipt_file, {**receipt, 'outcome': 'ambiguous', **extra})
             except OSError:
                 pass
         result = {'status': 'ambiguous' if submitted else 'failed', 'reason': str(exc)}
@@ -239,7 +261,7 @@ def main():
             if error_detail(exc) is not None:
                 result['error'] = error_detail(exc)
     print(json.dumps(result))
-    return 0 if result['status'] in {'accepted', 'verified', 'deferred', 'ambiguous'} else 1
+    return 0 if result['status'] in {'accepted', 'verified', 'deferred', 'ambiguous', 'queued-app'} else 1
 
 if __name__ == '__main__':
     sys.exit(main())

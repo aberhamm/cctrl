@@ -163,7 +163,8 @@ def _request(connection: Any, method: str, params: dict[str, Any], timeout: floa
 STATE_NOTES = {
     "not_loaded_app": "queued; recipient idle and not loaded, runs when it is opened or woken",
     "busy": "queued; recipient busy, runs after its current turn",
-    "not_loaded_hosted_elsewhere": "queued; recipient is a desktop-app chat that cctrl does not host on its daemon, so it was not reopened here; it runs when the chat is opened in the app",
+    "not_loaded_hosted_elsewhere": "queued; recipient is a desktop-app chat that cctrl does not host on its daemon, so it was not reopened here",
+    "loaded_in_app": "queued; recipient is open in the desktop app, which runs it within seconds (or after its current turn)",
     "not_loaded_other": "queued; recipient is a CLI or tmux session that is not running, delivered when that session is resumed",
     "foreign_writer": "queued; recipient is held by another running Codex process (CLI or tmux session), which runs it when that session is idle",
     "archived": "queued; recipient thread is archived, it will not run until the thread is restored",
@@ -243,6 +244,7 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
                    "app_thread": source in APP_SOURCES, "foreign_writer": False}
             if state == "not_loaded":
                 locks = os.path.join(home, "thread-writer-locks") if home and os.path.isabs(home) else None
+                out["codex_home"] = home
                 if not locks or not os.path.isdir(locks):
                     # Cannot prove nobody else writes this thread (unknown home, or the
                     # lock folder is not where it is expected): fail closed.
@@ -255,6 +257,16 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
                 allowed, why = app_host.daemon_resume_allowed(thread_id)
                 out["daemon_resume"] = allowed
                 out["daemon_resume_reason"] = why
+                if (not allowed and out["foreign_writer"] and not out.get("lock_unchecked")
+                        and out["app_thread"] and locks):
+                    # Untagged or app-hosted chat with a lock: is the holder the desktop app, or a CLI or
+                    # tmux session? Only the app is a normal, healthy holder (it runs the queue itself).
+                    holder = app_host.classify_lock_holder(os.path.join(locks, thread_id + ".lock"),
+                                                           own_pids=(os.getpid(),))
+                    out["lock_holder"] = holder["status"]
+                    if holder["status"] == "app":
+                        out["loaded_in_app"] = True
+                        out["foreign_writer"] = False
             return out
         except Exception:
             return {"state": "unknown"}
@@ -271,7 +283,9 @@ def describe(facts: dict[str, Any]) -> dict[str, Any]:
     elif state == "busy":
         key = "busy"
     elif state == "not_loaded":
-        if facts.get("foreign_writer") and not facts.get("lock_unchecked"):
+        if facts.get("loaded_in_app"):
+            key = "loaded_in_app"
+        elif facts.get("foreign_writer") and not facts.get("lock_unchecked"):
             key = "foreign_writer"
         elif facts.get("app_thread") and facts.get("daemon_resume") is not True:
             key = "not_loaded_hosted_elsewhere"
@@ -351,9 +365,47 @@ def wake(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
     return {"status": result["status"], "reason": result.get("reason")} if result.get("reason") else {"status": result["status"]}
 
 
+# Worst case of one app wake: open (5 s), then up to 5 s waiting for the lock, plus process checks.
+APP_WAKE_BUDGET = 12.0
+
+
+def _app_wake(thread_id: str, facts: dict[str, Any], wake_skip: str | None, deadline: float,
+              wake_fn: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """The background app wake for a queued message to a chat the daemon does not host. Never raises."""
+    if facts.get("loaded_in_app"):
+        return {"status": "skipped", "reason": "already-open-in-app", "opened": False,
+                "detail": app_host.WAKE_REASONS["already-open-in-app"]}
+    if wake_skip:
+        return {"status": "skipped", "reason": "wake-disabled", "detail": wake_skip, "switched_off": True, "opened": False}
+    if deadline - _now() < APP_WAKE_BUDGET:
+        return {"status": "skipped", "reason": "timeout", "opened": False,
+                "detail": "no time left in this send for the wake; the stuck sweep retries it"}
+    try:
+        return wake_fn(thread_id, codex_home=facts.get("codex_home"),
+                       confirm_seconds=min(app_host.CONFIRM_SECONDS, max(deadline - _now() - 7.0, 0.0)))
+    except Exception as exc:
+        return {"status": "failed", "reason": str(exc), "opened": False}
+
+
+def _app_wake_note(wake: dict[str, Any]) -> str:
+    status, reason = wake.get("status"), wake.get("reason")
+    if status == "app-took-chat":
+        return "; the desktop app took the chat and runs the message now"
+    if status == "requested":
+        return "; asked the desktop app to open the chat in the background, it runs the message when it takes the chat"
+    if status == "app-launched-by-wake":
+        return "; the wake started the desktop app, which cctrl never does on purpose, so an alert went out"
+    if status == "failed":
+        return f"; the app wake failed ({reason}), the message stays queued and an alert goes out if it is still waiting"
+    if reason == "already-open-in-app":
+        return ""
+    waiting = " Do not resend; an alert goes out if it is still waiting."
+    return f"; not woken ({wake.get('detail') or reason}).{waiting}"
+
+
 def send_and_wake(thread_id: str, text: str, client_id: str, runtime: Runtime | None = None, *,
                   client: Any = None, wake_skip: str | None = None, receipt: bool = False,
-                  codex_home: str | None = None) -> dict[str, Any]:
+                  codex_home: str | None = None, app_wake: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Queue once and, for an idle unloaded app thread, wake it; all on one app-server connection.
 
     Order: read the recipient state (bounded), queue, then wake (bounded). The
@@ -385,8 +437,13 @@ def send_and_wake(thread_id: str, text: str, client_id: str, runtime: Runtime | 
             return result
         result = {**result, **describe(facts)}
         if (facts.get("state") == "not_loaded" and facts.get("app_thread")
-                and facts.get("daemon_resume") is not True and not facts.get("foreign_writer")):
-            result["wake"] = {"status": "skipped", "reason": facts.get("daemon_resume_reason") or app_host.NOT_RESUMED}
+                and facts.get("daemon_resume") is not True and not facts.get("foreign_writer")
+                and facts.get("archived") is not True):
+            # Not a chat cctrl hosts on the daemon (app-hosted, untagged or made in the app): never
+            # resumed here. The message is queued; ask the RUNNING app to take the chat in the background.
+            result["app_wake"] = True
+            result["wake"] = _app_wake(thread_id, facts, wake_skip, deadline, app_wake or app_host.wake_app)
+            result["note"] += _app_wake_note(result["wake"])
         elif wake_candidate(facts):
             if wake_skip:
                 result["wake"] = {"status": "skipped", "reason": wake_skip}
