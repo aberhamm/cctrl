@@ -8,7 +8,7 @@ allows-migrations: false
 needs-review: eng
 review-required: eng
 created: 2026-12-03
-approval: "Operator approval on record (plan-only grant): PLAN ONLY. No code, no installs, no restarts, no daemon or app changes. P0 probe approved separately (operator decision on record, 2026-12-04, one throwaway chat); a re-run needs its own yes; every install needs its own yes."
+approval: "Operator approval on record (plan-only grant): PLAN ONLY. No code, no installs, no restarts, no daemon or app changes. P0 probe approved separately (operator decisions on record, 2026-12-04, two throwaway chats) and completed; every install needs its own yes."
 approved-by: pending (Matthew)
 reviews: []
 related: 065, 067, 069, 082, 114
@@ -57,11 +57,15 @@ Live test on the always-on Mac, 2026-12-03, reported by the operator's infra ses
 6. Unverified: `codex://threads/new?prompt=...&path=...` created no chat (it probably only
    fills the composer). This plan does not rely on it.
 
-## P0 probe results (2026-12-04, partial)
+## P0 probe results (2026-12-04, complete)
 
 Run on the always-on Mac with the desktop app running: daemon codex 0.167.0, the app's
-bundled app-server codex 0.173.0-alpha.4.1. One throwaway chat in an empty temp dir.
-No restarts, no app launch or quit, no browser-gate change, no other chat touched.
+bundled app-server codex 0.173.0-alpha.4.1. Two runs, one throwaway chat each, each in
+an empty temp dir. No restarts, no app launch or quit, no browser-gate change, no other
+chat touched. The daemon was driven through this repo's adapter (`AppServerClient` over
+`codex app-server proxy`).
+
+Run 1 (empty chat):
 
 - **(c) Empty chat: no.** `thread/start` without a turn, then `thread/unsubscribe`:
   the daemon released the writer lock after 60 s. But the chat was never written to
@@ -69,23 +73,44 @@ No restarts, no app launch or quit, no browser-gate change, no other chat touche
   "thread not loaded"; `thread/queue/add`, `thread/queue/list`, `codex queue` (exit 1)
   and `thread/resume` all fail with "no rollout found"; the wake link returned 0 but the
   app took no lock within 30 s. `thread/archive` fails the same way; the chat left
-  nothing behind in any store. **Consequence:** the bootstrap turn is not a fallback; it
-  is required, and must run on the creating connection before `thread/unsubscribe`
-  (see start step 1).
-- **(e) Executables: yes, as a general fact.** The daemon runs from the user's Codex
-  package folder, outside the desktop app bundle. The desktop app's app-server is the
-  codex binary inside the bundle, and it holds writer locks (the daemon held none at
-  the time). So the bundle-path test in start step 5 is usable. Not yet seen: the lock
-  holder of a chat that was actually handed over.
-- **Source value.** A daemon-created chat reports `source: vscode` (not `appServer`),
-  with `originator: cctrl`. `vscode` is already in `APP_SOURCES`, so the gate analysis
-  below holds.
-- **(a), (b), (d): not run.** They need a chat with a rollout. The approved probe
-  allowed one chat, and it was the empty one. (f) was out of the approved scope.
+  nothing behind in any store. **Consequence:** the bootstrap turn is required, and must
+  run on the creating connection before `thread/unsubscribe` (start step 1).
 
-**To finish P0 (needs a new yes):** one throwaway chat created with a bootstrap turn,
-wait idle, unsubscribe, wait for the lock release, then (a), (b), (d), the per-chat part
-of (e), and (f); archive it with `thread/archive` afterwards.
+Run 2 (chat with a bootstrap turn): `thread/start`, then `turn/start` "reply with the
+word PONG" on the same connection; idle with the reply after about 4 s; the rollout file
+existed. Then `thread/unsubscribe`; the daemon released the lock 61 s later.
+
+- **(a) Daemon queue reaches the app: yes.** With the chat released (daemon `thread/read`:
+  `notLoaded`, no lock), daemon `thread/queue/add` returned a `queuedSubmission` and
+  `thread/queue/list` showed it. Nothing ran and no lock appeared until the wake. After
+  the wake the app ran exactly that item and the daemon's `thread/queue/list` was empty.
+  While the app held the chat, a second daemon `thread/queue/add` ran in the app on its
+  own within about 10 s, no wake. So the daemon's queue is the queue the app drains;
+  `codex queue` as a subprocess is not needed.
+- **(b) Daemon reads an app-held chat without loading it: yes.** While the app held the
+  lock: daemon `thread/read` (no turns) returned `notLoaded`; `thread/read` with turns
+  returned all turns, including the ones the app ran; `thread/queue/list` worked. The lock
+  holder did not change and the daemon held no lock for the chat afterwards.
+- **(d) `open -g` wakes: yes.** `open -g codex://threads/wake/<id>` returned 0 and the
+  app's app-server took the writer lock within 2 s, then ran the queued item. Whether `-g`
+  keeps focus was not shown: the desktop app was already the frontmost app before and
+  after.
+- **(e) Lock holder after the handover: the app.** `lsof` on the lock file: the holder is
+  the codex binary inside the desktop app bundle (the app's app-server process). The
+  daemon's PID differs and its binary lives in the user's Codex package folder, outside
+  the bundle. So start step 5's PID test and bundle-path test both work.
+- **(f) Wake link when the app already holds the chat: no-op.** `open -g` returned 0;
+  no new turn, rollout unchanged, same lock holder. The CLI-holder case was not run (it
+  needs a terminal CLI writer on the chat; out of this probe's limits).
+- **Archive of an app-held chat: refused.** Daemon `thread/archive` returns "thread
+  ... already has an active writer"; `codex archive <id>` (bundled CLI) exits 1
+  ("failed to archive session"). The app did not release the idle chat within 3 minutes.
+  So an app-hosted chat can only be archived from the desktop app, or (not tested) by the
+  daemon once the app has let go, e.g. after the app quits. Run 2's chat is left for
+  archiving in the app.
+- **Source value.** A daemon-created chat reports `source: vscode` (not `appServer`),
+  with `originator: cctrl`; the rollout's session metadata says the same after the app
+  ran turns in it. `vscode` is already in `APP_SOURCES`, so the gate analysis below holds.
 
 ## Where it fits today (file:line on main at 93be45d)
 
@@ -145,9 +170,9 @@ README table gets a note on that row, not a new row.
 - Per start only (operator decision on record): there is no config key to make
   app-hosted the default. Plain `--app-owned` and terminal workers (`cctrl start -d`)
   are never affected.
-- Executables: `codex.appHosted.queueExecutable` (default: the codex cctrl already
-  resolves, `CCTRL_CODEX_BIN`) and `codex.appHosted.openExecutable` (default `open`).
-  Tests override both.
+- Executable: `codex.appHosted.openExecutable` (default `open`); tests override it.
+  No queue executable: P0 showed the daemon's `thread/queue/add` reaches the queue the
+  app drains, so queueing stays on the daemon connection.
 
 ### Worker start (new step after `launch_report`)
 
@@ -157,20 +182,23 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
    `launch` adapter **without** `--message` in app-hosted mode, because `launch_report`
    runs `turn/start` whenever a message is given (`lib/codex_app_server.py:1141`), and the
    first message must not run in the daemon: it would run without the browser. P0 showed
-   an empty chat is never persisted and cannot be queued, woken or resumed after
-   unsubscribe. So the `handoff` step always `turn/start`s a fixed, harmless bootstrap
-   line on the creating connection and waits for idle (`thread/read`, bounded 60 s)
-   before step 2. Bootstrap failure or timeout: result `handoff: bootstrap-failed`, the
+   an empty chat is never persisted and cannot be queued, woken, resumed or archived
+   after unsubscribe. So the `handoff` step always `turn/start`s a fixed, harmless
+   bootstrap line on the creating connection (mandatory, not a fallback) and waits for
+   `turn/completed` plus idle (`thread/read`, bounded 60 s; P0: about 4 s) and for the
+   rollout path to exist before step 2. Bootstrap failure or timeout: result `handoff: bootstrap-failed`, the
    chat stays daemon-hosted (`app_host: daemon`), nothing is queued.
 2. **Release**: `thread/unsubscribe` on the same connection. Poll for the lock file
    `<codexHome>/thread-writer-locks/<id>.lock` to disappear, every 2 s, up to 120 s
-   (reported: about 60 s). Timeout: result `handoff: release-timeout`; the chat stays a
+   (P0: 61 s). Timeout: result `handoff: release-timeout`; the chat stays a
    normal daemon-hosted app-owned task (`app_host: daemon`), the first message is not
    queued, and the output says so. No retry.
-3. **Queue** the first message: `codex queue --thread <id> --message <text>`, never with
-   `--resume`. With no `-m`, queue nothing.
-4. **Wake**: `open -g codex://threads/wake/<id>` (`-g` keeps focus; P0 checks it still
-   wakes), only when the desktop app process is running. If it is not running, cctrl does
+3. **Queue** the first message with daemon `thread/queue/add` (reuse
+   `bridge_codex.enqueue`, with a client message id), never `thread/resume`. P0: the
+   item stays queued, nothing runs and no lock is taken until the wake. With no `-m`,
+   queue nothing.
+4. **Wake**: `open -g codex://threads/wake/<id>` (P0: wakes; the app took the lock
+   within 2 s; whether `-g` keeps focus is unproven), only when the desktop app process is running. If it is not running, cctrl does
    not launch it (operator decision on record): result `handoff: app-not-running`, the
    first message stays queued, the record gets `app_host: desktop`, and the output says
    the message runs when the chat is opened in the app. cctrl starts nothing and keeps
@@ -181,8 +209,8 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
    - the lock file exists again;
    - its `lsof` holder PID differs from the daemon's PID and from the `app-server proxy`
      child cctrl started, and the holder's executable is inside the desktop app bundle
-     (P0 must show the daemon's binary is outside the bundle; if it is not, the PID test
-     alone decides and the bundle test is dropped);
+     (P0: the daemon's binary is outside the bundle and the app's holder is inside it,
+     so both tests apply);
    - no live cctrl tmux owner and no argv match exist. Those checks are the shell
      functions `_codex_thread_has_live_tmux_owner` (`cctrl:17520`) and
      `_codex_thread_has_live_process` (`cctrl:17511`), so the shell runs them after the
@@ -209,16 +237,15 @@ output says: do not re-run `start` (that makes a second worker); run
 
 1. Read state through the daemon with `thread/read` (no turns, no resume) for archived
    and `notLoaded`, exactly as `probe` does today.
-2. Queue once. P0 decides the call: if the daemon's `thread/queue/add` lands in the same
-   queue the app drains, reuse `bridge_codex.enqueue` (keeps the existing ambiguous-result
-   handling and client ids). Otherwise run `codex queue --thread <id> --message`
-   (no `--resume`) as a subprocess with a 10 s limit; a timeout or a non-zero exit after
-   the process started is ambiguous and never retried.
+2. Queue once with `bridge_codex.enqueue` (daemon `thread/queue/add`; keeps the existing
+   ambiguous-result handling and client ids). P0 showed it lands in the queue the app
+   drains, and an app-held chat runs it within about 10 s with no wake.
 3. Wake only if the chat is **not** loaded in the app and wake is allowed
    (`--no-wake` and `messaging.codex.wakeOnSend` still apply):
    - "Loaded in the app" uses the same test as start step 5 (lock exists, holder PID is
      not the daemon's, holder is the desktop app). Loaded: no wake; the app runs the
-     queue itself (reported item 4).
+     queue itself (P0 confirmed). A wake would be a harmless no-op (P0 (f)), but is
+     skipped anyway.
    - Lock held by anything else (a CLI or tmux writer): no wake, note `foreign_writer`.
    - No lock and the desktop app process is running: `open -g codex://threads/wake/<id>`.
    - No lock and the app is not running: no wake, never launch the app (operator
@@ -274,7 +301,9 @@ by anything other than the desktop app still fails. This fixes all four callers:
 **Not guarded, out of scope.** `cctrl start -r <id> --agent codex` (terminal resume would
 take the chat as a CLI writer) and `cctrl session archive` on an app-hosted id are not
 refused today (the same gap exists for `--app-owned`). P5 lists them as unsupported
-actions in the README note.
+actions in the README note. P0 showed archive fails safely while the app holds the chat:
+daemon `thread/archive` returns "already has an active writer" and `codex archive` exits
+1. The README note says to archive app-hosted chats in the desktop app.
 
 ### Status and output: rollout jsonl
 
@@ -305,9 +334,9 @@ Derived facts: `busy` (last turn started, not completed), `idle`, last agent mes
   lock test. Existing `app-owned` stays for daemon-hosted ones.
 - Snapshot restore already skips app-owned records (`cctrl:23836`). Restore must also not
   send wake links at boot; queued items wait until the chat is opened or the next send.
-- `cctrl bridge status` stale items (`lib/native_bridge.py:1433`): if P0 shows the daemon
-  can read an app-held chat's queue, nothing changes. Otherwise app-hosted recipients
-  count as `unchecked`, never as stuck. The "never resend" note stays.
+- `cctrl bridge status` stale items (`lib/native_bridge.py:1433`): no change. P0 showed
+  the daemon's `thread/queue/list` reads an app-held chat's queue without loading it.
+  The "never resend" note stays.
 - `session attach` on an app-hosted chat prints the app-opening hint, as for app-owned.
 - The archive/unarchive recovery recipe (`README.md:493`) must say it does not apply to
   app-hosted chats.
@@ -324,7 +353,7 @@ failure with the message left queued.
 
 ## Phases
 
-- **P0 live probe (operator-run, needs its own yes).** On the always-on Mac, with a
+- **P0 live probe (done 2026-12-04, see P0 probe results).** On the always-on Mac, with a
   throwaway chat: (a) does daemon `thread/queue/add` reach the queue the app drains;
   (b) can the daemon `thread/queue/list` and `thread/read` an app-held chat without
   loading it; (c) can an empty chat (no turn) be unsubscribed, queued and woken;
@@ -340,8 +369,8 @@ failure with the message left queued.
 - **P2 start flow.** `--app-hosted`, adapter `handoff` with the bootstrap turn,
   `thread/unsubscribe`, lock polling, queue, wake (only when the app runs), confirm,
   `session wake-app`.
-- **P3 later messages.** Bridge and mailbox routing for app-hosted recipients; stale
-  report change if P0 needs it.
+- **P3 later messages.** Bridge and mailbox routing for app-hosted recipients (queue via
+  the daemon; no stale-report change needed).
 - **P4 status.** Rollout reader, `session ls` state, attach hint.
 - **P5 docs.** README table note (with unsupported actions: terminal resume, archive),
   `--app-hosted` section, recovery recipe caveat, help and completions. Stale since
@@ -355,9 +384,12 @@ Matthew's yes.
 
 ## Tests (no live app, no live daemon, no real `open`)
 
-- Fake `codex queue` and fake `open` executables on PATH (via the two config keys) that
-  record their argv and can be told to fail, hang or succeed; assert `--resume` never
-  appears and `open` gets only `codex://threads/wake/<id>`.
+- A fake `open` executable (via the config key) that records its argv and can be told
+  to fail, hang or succeed; assert `open` gets only `codex://threads/wake/<id>`.
+- The handoff against a fake app-server client: bootstrap `turn/start` is sent before
+  `thread/unsubscribe` on the same connection; a missing `turn/completed` gives
+  `bootstrap-failed` with no unsubscribe and no queue; the first message goes through
+  `thread/queue/add`, never `thread/resume`.
 - Fake app-server client (as in `tests/test_bridge_codex.py`) that records every method;
   assert `thread/resume` and `turn/start` are never sent for an `app_host: desktop`
   record, in `send_and_wake`, `wake`, and `codex_peer_delivery.deliver`, including the
@@ -389,7 +421,8 @@ without the P1 gate ignores `app_host` and would wake those chats on the daemon 
 app is closed. `messaging.codex.wakeOnSend: false` covers only the bridge
 (`lib/native_bridge.py:994-997`); the mailbox app delivery (`codex_peer_delivery.py:154-158`)
 has no switch. Before downgrading below P1: set `wakeOnSend: false`, and either archive
-the app-hosted chats or deregister them as app peers (`cctrl peer` registration) so no
+the app-hosted chats (in the desktop app; the daemon refuses while the app holds them)
+or deregister them as app peers (`cctrl peer` registration) so no
 mailbox delivery targets them.
 
 ## Open questions for Matthew
@@ -398,8 +431,8 @@ Decided (operator decision on record, 2026-12-04):
 
 - Q1 default: app-hosted stays per start; no default switch.
 - Q2 app not running: wait; cctrl never launches the desktop app (start or send).
-- Q5 P0: approved for one throwaway chat; ran partially (see P0 probe results). Finishing
-  it needs a new yes for one more throwaway chat with a bootstrap turn.
+- Q5 P0: approved, then one more throwaway chat approved; completed in two runs (see P0
+  probe results). Only the CLI-holder half of (f) was not run.
 - Q6 untagged chats: inverted gate; only records marked `app_host: daemon` may be
   resumed on the daemon; never reopen others.
 
