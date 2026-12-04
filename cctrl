@@ -10038,9 +10038,9 @@ _peer_app_owned_verify() {
         (.lifecycle_state != "archived" and .lifecycle_state != "closed")
     ' "$record" >/dev/null || return 1
     app_host="$(_peer_app_host_of_record "$record")"
-    # An app-hosted chat (app_host: desktop) is checked without the daemon
-    # loaded-thread test: the helper reads it (no turns, no resume) and passes
-    # when the app holds it or nobody does; a CLI or tmux holder fails.
+    # Any chat not tagged app_host: daemon (desktop, untagged, no record) is checked
+    # without the daemon loaded-thread test: the helper reads it (no turns, no resume)
+    # and passes when the app holds it or nobody does; a CLI or tmux holder fails.
     python3 "$SCRIPT_DIR/lib/codex_peer_delivery.py" --thread-id "$thread_id" \
         --expected-cwd "$cwd" --app-owned --verify-only --app-host "$app_host" >/dev/null
 }

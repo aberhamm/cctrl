@@ -235,6 +235,18 @@ class DeliveryGateTests(unittest.TestCase):
         self.assertIn("stays queued", result["reason"])
         self.assertEqual([], client.calls)
 
+    def test_idle_chat_not_tagged_daemon_never_gets_a_turn(self):
+        for host in (None, "unset", "none", "unknown", "desktop"):
+            client = FakeDelivery("idle")
+            Path(self.receipt).unlink(missing_ok=True)
+            result = self.run_delivery(client, app_host=host)
+            self.assertEqual("deferred", result["status"], host)
+            self.assertEqual([], client.calls, host)
+            self.assertFalse(Path(self.receipt).exists(), host)
+        client = FakeDelivery("idle")
+        self.assertEqual("accepted", self.run_delivery(client, app_host="daemon")["status"])
+        self.assertIn("turn/start", client.calls)
+
     def test_deferred_messages_are_plain_language(self):
         result = self.run_delivery(FakeDelivery("notLoaded"), app_host="unset", dry_run=True)
         self.assertEqual("deferred", result["status"])
@@ -292,6 +304,14 @@ class OwnershipCheckTests(unittest.TestCase):
         run = lsof_runner([555], {555: "/usr/local/bin/codex resume thread-a"})
         with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
             result = self.verify("desktop", run)
+        self.assertEqual("failed", result["status"])
+        self.assertIn("not the desktop app", result["reason"])
+
+    def test_bundled_cli_inside_the_app_is_not_the_app(self):
+        self.lock.write_text("")
+        cli = BUNDLE + "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex resume thread-a"
+        with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+            result = self.verify("desktop", lsof_runner([777], {777: cli}))
         self.assertEqual("failed", result["status"])
         self.assertIn("not the desktop app", result["reason"])
 

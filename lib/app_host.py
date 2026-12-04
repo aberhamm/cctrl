@@ -140,6 +140,9 @@ def _executable(pid: int, run: Runner) -> str | None:
     return line or None
 
 
+BUNDLED_CLI_DIR = "Contents/Resources/codex-cli/"
+
+
 def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
                          own_pids: tuple[int, ...] = (), app_bundle: str | None = None,
                          run: Runner | None = None, lsof: str = "lsof") -> dict[str, Any]:
@@ -172,7 +175,8 @@ def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
         command = _executable(pid, run)
         if command is None:
             return {"status": "unknown", "reason": "cannot read the lock holder's command", "pid": pid}
-        if not command.startswith(bundle):
+        if not command.startswith(bundle) or command.startswith(bundle + BUNDLED_CLI_DIR):
+            # The bundle also ships a runnable CLI; a CLI or tmux session started from it is not the app.
             return {"status": "other", "reason": "another Codex process (not the desktop app) holds the writer lock", "pid": pid}
     return {"status": "app", "reason": "the desktop app holds the writer lock", "pid": pids[0]}
 

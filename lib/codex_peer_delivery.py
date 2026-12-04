@@ -88,8 +88,9 @@ def _int_or_none(value):
 
 def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned, dry_run=False, verify_only=False, codex_home=None, app_host=None, lock_runner=None):
     # app_host is the cctrl record's value for this chat: only 'daemon' may be resumed on the
-    # daemon, 'desktop' also gets the desktop-app ownership check. None, 'unset', 'none' and
-    # 'unknown' all mean "never resume here" (fail closed).
+    # daemon. Every other value (desktop, unset, none, unknown, None) gets the desktop-app
+    # ownership check, is queued (notLoaded) or deferred (idle), and is never resumed or sent
+    # a turn here (fail closed).
     if not app_owned:
         return {'status': 'failed', 'reason': 'verified app ownership assertion required'}
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,160}', thread_id):
