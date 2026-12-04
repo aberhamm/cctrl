@@ -318,16 +318,43 @@ class OwnershipCheckTests(unittest.TestCase):
         self.assertEqual("failed", self.verify("desktop", lsof_runner(None, {}))["status"])
         self.assertEqual("failed", self.verify("desktop", lsof_runner([], {}))["status"])
 
-    def test_non_app_hosted_records_keep_the_daemon_loaded_check(self):
-        # Unchanged for daemon-hosted and untagged chats: a lock on a chat the daemon
-        # has not loaded still fails, and the app check is not used.
+    def test_every_chat_not_tagged_daemon_takes_the_app_lock_branch(self):
+        # unset (record without the field), none (no record), unknown and desktop all count as
+        # the app's to hold: the app holding the lock passes, no lock passes, a CLI holder fails.
+        app = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        cli = lsof_runner([555], {555: "/usr/local/bin/codex resume thread-a"})
+        for host in ("unset", "none", "desktop", "unknown", None):
+            self.lock.write_text("")
+            with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+                client = FakeDelivery("notLoaded")
+                self.assertEqual("verified", self.verify(host, app, client)["status"], host)
+                self.assertEqual([], client.calls, host)
+                failed = self.verify(host, cli)
+                self.assertEqual("failed", failed["status"], host)
+                self.assertIn("not the desktop app", failed["reason"], host)
+            self.lock.unlink()
+            self.assertEqual("verified", self.verify(host, None)["status"], host)
+
+    def test_delivery_to_an_app_held_untagged_chat_queues_it(self):
+        app = lsof_runner([777], {777: BUNDLE + "Contents/Resources/codex app-server"})
+        for host in ("unset", "none", "desktop"):
+            self.lock.write_text("")
+            receipt = Path(self.tmp.name) / (host + ".json")
+            client = FakeDelivery("notLoaded")
+            with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
+                result = codex_peer_delivery.deliver(
+                    client, thread_id="thread-a", cwd="/tmp/project", body="b", attempt_id="att-" + host,
+                    receipt_file=str(receipt), app_owned=True, codex_home=str(self.codex_home),
+                    app_host=host, lock_runner=app)
+            self.assertEqual("queued-app", result["status"], host)
+            self.assertEqual(["thread/queue/add"], client.calls, host)
+
+    def test_daemon_records_keep_the_daemon_loaded_check(self):
         self.lock.write_text("")
         run = lsof_runner([777], {777: BUNDLE + "x"})
-        for host in ("daemon", "unset", None):
-            client = FakeDelivery("notLoaded")
-            result = self.verify(host, run, client)
-            self.assertEqual("failed", result["status"], host)
-            self.assertIn("not loaded by connected desktop server", result["reason"])
+        result = self.verify("daemon", run, FakeDelivery("notLoaded"))
+        self.assertEqual("failed", result["status"])
+        self.assertIn("not loaded by connected desktop server", result["reason"])
 
 
 class ClassifyTests(unittest.TestCase):

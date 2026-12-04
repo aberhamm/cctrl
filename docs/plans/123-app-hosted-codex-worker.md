@@ -290,11 +290,14 @@ and for existing `--app-owned` records written before the field existed; P1 sets
 records are queue-only.
 
 **Mailbox ownership check.** `_peer_app_owned_verify` (`cctrl:10013-10025`) gets an
-app-hosted branch: for `app_host: desktop` it passes on the registry record, a daemon
+app-hosted branch: for every chat not tagged `app_host: daemon` (desktop, untagged, no
+record, unreadable record) it passes on the registry record, a daemon
 `thread/read` cwd match (no turns, no resume), and either "loaded in the app" (step 5
 test) or "no lock" (app closed, message waits in the queue). It never calls the
 `--verify-only` lock check that raises at `codex_peer_delivery.py:123-124`. A lock held
-by anything other than the desktop app still fails. This fixes all four callers: register
+by anything other than the desktop app still fails. Only `app_host: daemon` keeps the
+loaded-on-the-daemon lock check. The same rule decides the idle case in delivery: a chat
+not tagged daemon is never sent a turn by the daemon. This fixes all four callers: register
 (`cctrl:7899`), sender binding (`cctrl:10056`), reachability (`cctrl:11646`), delivery
 (`cctrl:12123`).
 

@@ -210,6 +210,43 @@ class WakeAppTests(WakeBase):
             app_host.main(["wake", THREAD])
         self.assertEqual("wake-disabled", json.loads(out[0])["reason"])
 
+    def test_missing_bundle_id_fails_without_opening(self):
+        Path(self.bundle, "Contents", "Info.plist").write_bytes(plistlib.dumps({"CFBundleName": "Desk"}))
+        system = self.system()
+        result = self.wake(system)
+        self.assertEqual("failed", result["status"])
+        self.assertIn("bundle id", result["reason"])
+        self.assertFalse(result["opened"])
+        self.assertEqual([], system.opens())
+        Path(self.bundle, "Contents", "Info.plist").unlink()
+        self.assertEqual("failed", self.wake(system)["status"])
+        self.assertEqual([], system.opens())
+
+    def test_unknown_lock_holder_never_opens(self):
+        self.lock()
+        for label, run_for in (("lsof missing", lambda real: self._lsof_raises(real)),
+                               ("lsof finds nobody", lambda real: self._lsof_empty(real))):
+            system = self.system()
+            result = self.wake(system, run=run_for(system.__call__))
+            self.assertEqual(("skipped", "holder-unknown", False), (result["status"], result["reason"], result["opened"]), label)
+            self.assertEqual([], system.opens(), label)
+
+    @staticmethod
+    def _lsof_raises(real):
+        def run(argv):
+            if argv[0] == "lsof":
+                raise OSError("lsof missing")
+            return real(argv)
+        return run
+
+    @staticmethod
+    def _lsof_empty(real):
+        def run(argv):
+            if argv[0] == "lsof":
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return real(argv)
+        return run
+
     def test_wake_never_uses_the_resume_path(self):
         src = Path(app_host.__file__).read_text()
         body = src[src.index("def wake_app"):src.index("def _update_receipt")]
@@ -305,7 +342,7 @@ PEERS = [
 ]
 
 
-class SweepTests(unittest.TestCase):
+class SweepBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -334,6 +371,9 @@ class SweepTests(unittest.TestCase):
     ID1 = "11111111-1111-4111-8111-111111111111"
     ID2 = "22222222-2222-4222-8222-222222222222"
 
+
+
+class SweepTests(SweepBase):
     def test_fresh_message_is_neither_retried_nor_alerted(self):
         self.row(self.ID1, age_min=0.5, wake={"status": "skipped", "reason": "app-not-running", "opened": False})
         out = self.sweep()
@@ -449,7 +489,7 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(app_wake_sweep.sweep_due(state, 1061.0))
 
 
-class StatusFieldTests(SweepTests):
+class StatusFieldTests(SweepBase):
     def test_bridge_status_shows_app_host_wake_and_alerted_at(self):
         self.row(self.ID1, age_min=11, wake={"status": "skipped", "reason": "app-not-running", "opened": False})
         self.sweep()
@@ -461,6 +501,118 @@ class StatusFieldTests(SweepTests):
         self.assertEqual("app", item["app_host"])
         self.assertEqual({"status": "skipped", "reason": "app-not-running", "count": 0}, item["wake"])
         self.assertIsNotNone(item["alerted_at"])
+
+
+LAUNCHED = {"status": "app-launched-by-wake", "reason": "launched", "detail": "d", "opened": True}
+
+
+class LaunchAlertTests(SweepBase):
+    """F1: a wake that started the app alerts at once on every path, once per message."""
+
+    def launch_mails(self):
+        return [m for m in self.mail.sent if m[1] == app_wake_sweep.LAUNCH_SUBJECT]
+
+    def test_sweep_retry_that_launches_the_app_alerts_at_once_and_only_once(self):
+        self.row(self.ID1, age_min=2, wake={"status": "skipped", "reason": "app-not-running", "opened": False})
+        self.sweep(result=LAUNCHED)  # 2 min old: far below the 10 min stuck threshold
+        self.assertEqual({"alice", "fm"}, {p for p, _, _ in self.launch_mails()})
+        self.assertNotIn("stuck-chat", {p for p, _, _ in self.launch_mails()})
+        self.assertTrue(self.store.has_event(self.ID1, "app-launched-alert"))
+        self.sweep(result=LAUNCHED)
+        self.sweep(result=LAUNCHED)
+        self.assertEqual(2, len(self.launch_mails()))
+
+    def test_nobody_told_means_the_launch_alert_is_retried(self):
+        self.row(self.ID1, age_min=2, wake={"status": "skipped", "reason": "app-not-running", "opened": False})
+        self.mail.fail = True
+        self.sweep(result=LAUNCHED)
+        self.assertFalse(self.store.has_event(self.ID1, "app-launched-alert"))
+        self.mail.fail = False
+        self.sweep(result=LAUNCHED)
+        self.assertTrue(self.store.has_event(self.ID1, "app-launched-alert"))
+
+    def receipt(self, **extra):
+        rdir = Path(self.tmp.name) / "app-delivery"
+        rdir.mkdir(exist_ok=True)
+        path = rdir / "a1.json"
+        path.write_text(json.dumps({"thread_id": THREAD, "attempt_id": "a1", "outcome": "queued", "app_queue": True,
+                                    "queued_at": time.time() - 120, "sender": "alice", "recipient": "stuck-chat",
+                                    "wake": {"status": "skipped", "reason": "app-not-running"}, "wake_count": 0, **extra}))
+        self.queued[THREAD] = {"a1"}
+        return rdir, path
+
+    def test_sweep_retry_of_a_mailbox_receipt_alerts_once(self):
+        rdir, path = self.receipt()
+        self.sweep(result=LAUNCHED, receipts_dir=str(rdir))
+        self.assertEqual({"alice", "fm"}, {p for p, _, _ in self.launch_mails()})
+        self.assertTrue(json.loads(path.read_text())["launch_alerted_at"])
+        self.sweep(result=LAUNCHED, receipts_dir=str(rdir))
+        self.assertEqual(2, len(self.launch_mails()))
+
+    def test_mailbox_wake_command_alerts_at_once_and_only_once(self):
+        import native_bridge
+        _, path = self.receipt()
+        peers = lambda: PEERS
+        with patch.object(app_host, "wake_on_send_enabled", return_value=True), \
+                patch.object(app_host, "wake_app", return_value=dict(LAUNCHED)), \
+                patch.object(native_bridge, "peers_json", peers), \
+                patch.object(native_bridge, "mailbox_alert", self.mail.send), \
+                patch.object(native_bridge, "peer_for_actor", lambda a: None), \
+                patch("builtins.print"):
+            app_host.main(["wake", THREAD, "--receipt", str(path), "--sender", "alice", "--recipient", "stuck-chat"])
+            app_host.main(["wake", THREAD, "--receipt", str(path), "--sender", "alice", "--recipient", "stuck-chat"])
+        self.assertEqual({"alice", "fm"}, {p for p, _, _ in self.launch_mails()})
+        self.assertEqual(2, len(self.launch_mails()))
+
+    def test_mailbox_wake_that_did_not_launch_the_app_sends_no_alert(self):
+        import native_bridge
+        _, path = self.receipt()
+        with patch.object(app_host, "wake_on_send_enabled", return_value=True), \
+                patch.object(app_host, "wake_app", return_value={"status": "requested", "opened": True}), \
+                patch.object(native_bridge, "peers_json", lambda: PEERS), \
+                patch.object(native_bridge, "mailbox_alert", self.mail.send), \
+                patch("builtins.print"):
+            app_host.main(["wake", THREAD, "--receipt", str(path), "--sender", "alice"])
+        self.assertEqual([], self.mail.sent)
+
+
+class DaemonRecordingTests(SweepBase):
+    """F2: Daemon.deliver_codex records the wake and sends the launch alert."""
+
+    def daemon(self):
+        d = bridge.Daemon.__new__(bridge.Daemon)
+        d.store, d.who = self.store, "codex:alice-thread"
+        return d
+
+    def deliver(self, wake):
+        mid = self.ID1
+        self.store.create("codex:alice-thread", "codex:" + THREAD, "body", message_id=mid)
+        result = {"status": "queued", "app_wake": True, "wake": wake}
+        with patch("bridge_codex.send_and_wake", return_value=result), \
+                patch.object(bridge, "peers_json", lambda: PEERS), \
+                patch.object(bridge, "mailbox_alert", self.mail.send), \
+                patch.object(bridge, "peer_for_actor", lambda a: "alice"):
+            self.daemon().deliver_codex(THREAD, "text", mid)
+            self.daemon().deliver_codex(THREAD, "text", mid)
+        return mid
+
+    def test_wake_is_recorded_so_the_sweep_can_see_the_message(self):
+        mid = self.deliver({"status": "skipped", "reason": "app-not-running", "opened": False})
+        self.assertEqual("app-not-running", app_wake_sweep.latest_app_wake(self.store, mid)["reason"])
+        self.assertEqual([], self.mail.sent)
+
+    def test_launch_by_the_wake_alerts_sender_and_fleet_manager_once(self):
+        mid = self.deliver(dict(LAUNCHED))
+        self.assertEqual({"alice", "fm"}, {p for p, _, _ in self.mail.sent})
+        self.assertEqual(2, len(self.mail.sent))
+        self.assertTrue(self.store.has_event(mid, "app-launched-alert"))
+
+    def test_chats_the_daemon_hosts_record_nothing(self):
+        mid = self.ID1
+        self.store.create("codex:alice-thread", "codex:" + THREAD, "body", message_id=mid)
+        with patch("bridge_codex.send_and_wake", return_value={"status": "queued", "wake": {"status": "woken"}}):
+            self.daemon().deliver_codex(THREAD, "text", mid)
+        self.assertFalse(self.store.has_event(mid, "app-wake"))
 
 
 if __name__ == "__main__":

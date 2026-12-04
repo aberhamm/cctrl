@@ -399,6 +399,17 @@ def _update_receipt(path: str, wake: dict[str, Any], sender: str | None, recipie
     os.replace(tmp, path)
 
 
+def _alert_launch(receipt_path: str) -> None:
+    """The wake launched the app: tell the sender and the fleet manager at once (never raises)."""
+    try:
+        import app_wake_sweep
+        import native_bridge
+        app_wake_sweep.alert_launch_receipt(
+            receipt_path, app_wake_sweep.Alerter(native_bridge.peers_json, native_bridge.mailbox_alert, native_bridge.peer_for_actor))
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Desktop-app helpers.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -419,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
             _update_receipt(args.receipt, result, args.sender, args.recipient)
         except (OSError, ValueError):
             result = {**result, "receipt_update": "failed"}
+        else:
+            if result.get("status") == "app-launched-by-wake":
+                _alert_launch(args.receipt)
     print(json.dumps(result))
     return 0
 

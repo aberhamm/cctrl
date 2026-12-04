@@ -110,9 +110,10 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
             if not isinstance(codex_home, str) or not os.path.isabs(codex_home):
                 raise ValueError('connected server returned invalid codexHome')
             lock = Path(codex_home) / 'thread-writer-locks' / (thread_id + '.lock')
-            if app_host == 'desktop':
-                # The desktop app hosts this chat, so it holds the lock and the daemon has not
-                # loaded it. Pass on "no lock" (app closed) or "the app holds it"; fail on
+            if app_host != 'daemon':
+                # Any chat the daemon does not host (desktop, untagged, no record) is the desktop app's
+                # to hold: it holds the lock and the daemon has not loaded it. Pass on "no lock" (app
+                # closed) or "the app holds it"; fail on
                 # anything else. Never the daemon loaded-thread check below.
                 own = tuple(pid for pid in (os.getpid(), _int_or_none(getattr(client, 'pid', None))) if pid is not None)
                 version = getattr(client, 'daemon_version', None)
@@ -188,7 +189,7 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
             submitted = False
             return {'status': 'queued-app', 'queued_submission_id': item['id'],
                     'reason': 'queued in the desktop app chat; the app is asked to take it'}
-        if app_host == 'desktop':
+        if app_host != 'daemon':
             return {'status': 'deferred', 'reason': 'app-hosted and loaded on the daemon: the message stays queued and is never sent by resuming the chat'}
         if any(isinstance(turn, dict) and turn.get('status') == 'inProgress' for turn in thread.get('turns', [])):
             return {'status': 'deferred', 'reason': 'thread has an active turn'}

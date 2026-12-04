@@ -100,7 +100,8 @@ def sweep_due(state_file: str, now: float, interval: float = SWEEP_INTERVAL) -> 
             except BlockingIOError:
                 return False
             try:
-                last = float(open(state_file, encoding="utf-8").read().strip() or 0)
+                with open(state_file, encoding="utf-8") as seen:
+                    last = float(seen.read().strip() or 0)
             except (OSError, ValueError):
                 last = 0.0
             if 0 <= now - last < interval:
@@ -181,6 +182,48 @@ class Alerter:
             if ok:
                 delivered.update(item["id"] for item in listed)
         return delivered
+
+
+LAUNCH_WHY = "the wake started the desktop app, which cctrl never does on purpose"
+LAUNCH_INTRO = ("The app wake launched the ChatGPT desktop app (it quit between cctrl's check and the wake). "
+                "The message is queued and will run.")
+
+
+def _launch_alert(alerter: Alerter, item: dict[str, Any]) -> bool:
+    item = {**item, "age_minutes": 0, "why": LAUNCH_WHY}
+    return item["id"] in alerter.alert([item], subject=LAUNCH_SUBJECT, intro=LAUNCH_INTRO)
+
+
+def alert_launch_ledger(store: Any, alerter: Alerter, mid: str, thread: str, sender_actor: str | None) -> bool:
+    """At-once alert that a wake launched the app: once per bridge message, recorded only when someone was told."""
+    try:
+        if store.has_event(mid, "app-launched-alert"):
+            return False
+        item = {"id": mid, "kind": "ledger", "thread": thread, "recipient": "codex:" + thread, "sender_actor": sender_actor}
+        if not _launch_alert(alerter, item):
+            return False
+        store.note_once(mid, "app-launched-alert", {"why": LAUNCH_WHY})
+        return True
+    except Exception:
+        return False
+
+
+def alert_launch_receipt(path: str, alerter: Alerter) -> bool:
+    """Same for a mailbox app-queue receipt: once per receipt (launch_alerted_at)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            receipt = json.load(handle)
+        if not isinstance(receipt, dict) or receipt.get("launch_alerted_at"):
+            return False
+        item = {"id": receipt["attempt_id"], "kind": "mailbox", "thread": receipt["thread_id"],
+                "recipient": receipt.get("recipient") or "codex:" + receipt["thread_id"],
+                "recipient_peer": receipt.get("recipient"), "sender_peer": receipt.get("sender")}
+        if not _launch_alert(alerter, item):
+            return False
+        _write_receipt(path, {**receipt, "launch_alerted_at": time.time()})
+        return True
+    except Exception:
+        return False
 
 
 def _ledger_items(store: Any, queued_ids: Callable[[str], set[str] | None], now: float) -> tuple[list[dict[str, Any]], int]:
@@ -273,6 +316,8 @@ def sweep(store: Any, *, now: float, queued_ids: Callable[[str], set[str] | None
                     changed = result.get("opened") or (result.get("status"), result.get("reason")) != (state.get("status"), state.get("reason"))
                     if changed:
                         state = record_wake(store, item["id"], result, state)
+                    if result.get("status") == "app-launched-by-wake":
+                        alert_launch_ledger(store, alerter, item["id"], item["thread"], item.get("sender_actor"))
                 else:
                     receipt = item["receipt"]
                     receipt["wake"] = {k: result[k] for k in ("status", "reason", "switched_off") if k in result}
@@ -280,6 +325,8 @@ def sweep(store: Any, *, now: float, queued_ids: Callable[[str], set[str] | None
                     receipt["wake_at"] = now
                     _write_receipt(item["path"], receipt)
                     state = {"count": receipt["wake_count"], **receipt["wake"]}
+                    if result.get("status") == "app-launched-by-wake":
+                        alert_launch_receipt(item["path"], alerter)
                 item["state"] = state
             item["why"] = why_text(state)
         due = [i for i in items if i["age_minutes"] >= alert_after_minutes]

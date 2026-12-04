@@ -1046,15 +1046,11 @@ class Daemon:
             try:
                 import app_wake_sweep
                 app_wake_sweep.record_wake(self.store, mid, result["wake"])
-                if result["wake"].get("status") == "app-launched-by-wake" and not self.store.has_event(mid, "app-launched-alert"):
-                    self.store.note(mid, "app-launched-alert", {"why": result["wake"].get("detail")})
+                if result["wake"].get("status") == "app-launched-by-wake":
                     row = self.store.get(mid, self.who)
-                    app_wake_sweep.Alerter(peers_json, mailbox_alert, peer_for_actor).alert(
-                        [{"id": mid, "kind": "ledger", "thread": thread_id, "recipient": "codex:" + thread_id,
-                          "sender_actor": row["sender"], "age_minutes": 0,
-                          "why": "the wake started the desktop app, which cctrl never does on purpose"}],
-                        subject=app_wake_sweep.LAUNCH_SUBJECT,
-                        intro="The app wake launched the ChatGPT desktop app (it quit between cctrl's check and the wake). The message is queued and will run.")
+                    app_wake_sweep.alert_launch_ledger(
+                        self.store, app_wake_sweep.Alerter(peers_json, mailbox_alert, peer_for_actor),
+                        mid, thread_id, row["sender"])
             except Exception as exc:
                 print(f"app wake bookkeeping failed: {exc}", file=sys.stderr, flush=True)
         return result
