@@ -305,6 +305,134 @@ actions in the README note. P0 showed archive fails safely while the app holds t
 daemon `thread/archive` returns "already has an active writer" and `codex archive` exits
 1. The README note says to archive app-hosted chats in the desktop app.
 
+### P1b: deliver without waiting for the user
+
+**What is wrong with P1 alone.** P1 makes every chat not marked `app_host: daemon` queue-only:
+`--app-owned` records written before the field (42 on the always-on Mac), released and
+launch-to-app chats, and chats made in the app. Mail to them sits in the Codex queue until
+Matthew happens to open the chat. He rejected installing P1 like that.
+
+**What P1b does.** Same queue, plus a background wake link to the desktop app, so the app
+takes the chat and runs the queue (P0 (d): lock within 2 s). The chat stays in the app;
+the daemon still never resumes it (Q6). If the app is not running, cctrl waits and never
+launches it (Q2), but it is never silent: the sender sees why at send time, and one alert
+goes out per message still stuck after N minutes.
+
+**Where it hooks in (main f7046f6).**
+- Bridge: `send_and_wake` `lib/bridge_codex.py:386-389` today writes `wake: skipped` for
+  a not-loaded app chat without the daemon tag. P1b calls the app wake there instead.
+  It is a new function, `app_host.wake_app(thread_id)` (`lib/app_host.py`), and shares no
+  code with the resume `wake()` (`:296-352`). `wake_candidate` (`:287-294`) is unchanged.
+- Bridge probe: `probe` `lib/bridge_codex.py:244-252` sets `foreign_writer` for any lock,
+  so an app-held chat is described as "held by a CLI or tmux session" (`describe`
+  `:266-284`). P1b runs `classify_lock_holder` (`lib/app_host.py:135-169`) when the
+  daemon tag is absent: `app` gives the new note `loaded_in_app` ("runs within seconds"),
+  and no wake. `other` and `unknown` keep today's notes.
+- Mailbox: `codex_peer_delivery.deliver` returns `deferred` for these chats
+  (`lib/codex_peer_delivery.py:167-170`), and the shell clears the attempt
+  (`cctrl:12185-12190`). The message then exists only in the cctrl mailbox. P1b changes
+  that branch. It queues marker plus body with daemon `thread/queue/add`, client id = the
+  attempt id, and writes the receipt with outcome `queued` before the call. It returns
+  status `queued-app`. The shell records it as a nudge with mode `app-queue` and runs
+  `app_host.py wake <id>`. No `thread/resume`, no `turn/start`.
+- `wakeOnSend` and `--no-wake` (`lib/native_bridge.py:111-114`, `:994-997`) switch off this
+  wake too. Without the wake, the message waits for the stuck alert below. Receipts
+  (ACK, reply) still only queue.
+
+**Order of checks in `wake_app` (each step can stop the wake; the result says which).**
+1. The message is already queued; the wake never changes the send result.
+2. Lock holder (`classify_lock_holder`): `app` → `skipped: already open in the app` (P0
+   (f): a wake would be a no-op, but is not sent); `other` → `skipped: foreign_writer`;
+   `unknown` → `skipped: holder unknown`.
+3. Cooldown: no second wake for the same chat within 60 s (one small state file per chat
+   in the cctrl data dir).
+4. App running: a process of this user whose executable is the bundle's main binary
+   (`<bundle>/Contents/MacOS/...`, bundle from `CCTRL_CODEX_APP_BUNDLE`, default
+   `lib/app_host.py:28`). Read-only `ps`. The main binary is what `open` would launch, so
+   it is the gate. A bundled app-server alone does not count. Not running →
+   `skipped: app-not-running`, or `skipped: no-gui-login` when the console user
+   (`stat -f %Su /dev/console`) is not this user, e.g. after a reboot before login.
+5. Re-check step 4 right before `open`, and keep the app's PID.
+6. `open -g -b <bundle id> codex://threads/wake/<id>`, 5 s timeout. The bundle id comes
+   from the bundle's `Info.plist`. `-b` pins the target app, so a scheme handler
+   registered to another app cannot be launched. A non-zero exit (no handler, or no
+   reachable GUI session) → `failed`, with the first stderr line; no retry here.
+7. After `open`: if the app's main PID changed or was missing, the wake launched the app
+   (the race between step 5 and 6). Report `app-launched-by-wake` and alert at once; Q2
+   was breached. The window is milliseconds, and LaunchServices has no "URL only if
+   running" flag, so it is accepted and made visible.
+
+**GUI session and context.** A cctrl session in tmux reports `launchctl managername` =
+`Background`, not `Aqua` (checked on the always-on Mac while writing this plan). The P0
+wake was sent from that kind of session (reported; the plan has not re-run it). So cctrl
+does not require `Aqua`: the gate is "app running for this user", and `open` errors are
+reported. `managername` and the console user go into the result as diagnostics only.
+Never `launchctl asuser` (needs root), never `osascript`, no other fallback that could
+start the app. From launchd or SSH with nobody logged in, the app cannot be running,
+so step 4 stops the wake before `open` is reached.
+
+**Confirm.** Inside the bridge send budget (`SEND_BUDGET` 35 s, `lib/bridge_codex.py:143`)
+poll `classify_lock_holder` every 0.5 s for up to 5 s: `app` → `wake: app-took-chat`.
+Otherwise → `wake: requested`, and the sweep below finishes the check. The queue drain
+(`queued_client_ids` `:411`) is the delivery proof, shown by `bridge status`. The lock
+holder only proves the chat changed hands.
+
+**Stuck sweep and alerts (never silent, never a loop).**
+- Who runs the sweep: every bridge `Daemon` loop (`lib/native_bridge.py:1364-1371`, next
+  to `confirm_pending`), once per 60 s, under one host-wide lock file so only one daemon
+  sweeps. It reads the bridge ledger rows and mailbox `app-queue` receipts for chats not
+  tagged daemon. A row is stuck when its client id is still in the queue
+  (`queued_client_ids`).
+- Retry: at most one more wake per message, and only when the app is now running and the
+  chat is not held (covers "app opened after the send"). Two wakes per message, ever.
+- Alert after `messaging.codex.appWakeAlertMinutes` (default: `queuedWarnMinutes`, 10;
+  `lib/native_bridge.py:116-119`). One alert per message, deduped with `note_once(mid,
+  "stuck-alert")` (`:681`) or a flag on the mailbox entry. Each sweep sends one mail
+  listing every newly stuck item. Recipients: the sender (bridge note plus peer mail) and
+  the peer with role fleet-manager, if one is registered (`lib/peer_seal.py:73`). The
+  text says why (app not running / no GUI login / wake failed / unconfirmed) and "do not
+  resend".
+- Loop guard: alerts go by mailbox only, are marked `kind: alert`, and never wake anyone
+  or get swept. A stuck alert to an app-hosted fleet manager therefore cannot raise
+  another alert.
+- `bridge status` (`stale_queued` `:1433-1478`) gains per item: `app_host`,
+  `wake` (last result and count), `alerted_at`. Mailbox `app-queue` items appear there
+  too.
+- With no bridge daemon running nothing sweeps; `bridge status` still shows the items
+  when read. Open question 8.
+
+**Legacy and untagged chats.** `unset` (the 42 old records) and `none` (chats made in
+the app) take the same path when the probe says app source and not loaded. Effect: the
+app takes over an old daemon-made chat on its first message. After that, daemon
+`turn/steer` no longer applies to it, and steer falls back to the queue
+(`lib/native_bridge.py:1078-1082`). CLI and tmux chats are not app sources and never
+reach `wake_app`.
+
+**Tests (fakes only).** Fake `open` (records argv; can fail, hang or succeed), fake `ps`
+for the app PID (absent, present, PID changes during `open`), fake console user, fake
+`lsof` via `classify_lock_holder`'s runner, and a fake clock. Cases:
+- app running → one `open -g -b` with only the wake URL;
+- app not running → no `open`, `app-not-running`;
+- console is another user or nobody → `no-gui-login`;
+- `open` fails, or no handler → `failed`;
+- holder is the app → no `open`;
+- holder is a CLI → `foreign_writer`;
+- cooldown → no second `open`;
+- PID change → `app-launched-by-wake` plus an immediate alert;
+- sweep: retry once only, one alert after N minutes, no alert for alerts, one sweeper
+  under the lock;
+- mailbox path: `queue/add`, never `thread/resume` or `turn/start`, for `desktop`,
+  `unset` and `none`;
+- `--no-wake` and `wakeOnSend: false`: no `open`, alert still fires.
+
+**Live check (needs its own grant; not run).** One throwaway chat with a bootstrap turn,
+released, app running with all its windows closed. Queue one item, then send the P1b wake.
+Record: exit code, lock holder within 10 s, queue drained, frontmost app before and after
+(`-g` focus), app PID unchanged. A second wake while held must cause no new turn. No-GUI
+case without logging Matthew out: run the `wake_app` decision with the console-user and
+process probes pointed at fakes, plus one real `open` of an unregistered scheme to
+capture the error text. Never SSH into the same Mac. Never quit or launch the app.
+
 ### Status and output: rollout jsonl
 
 Chosen: read the chat's rollout jsonl file (read-only), path taken once from the daemon's
@@ -347,9 +475,9 @@ Derived facts: `busy` (last turn started, not completed), `idle`, last agent mes
 checking the app process is up. cctrl never starts the app (not on start, send or
 `session wake-app`; operator decision on record), and never keeps it running, restarts
 it or watches it. Between the check and `open` the app could quit; then `open` would
-launch it, which is accepted as a narrow race. `open` needs the logged-in GUI
-session; over plain SSH with nobody logged in it fails, which is reported as a wake
-failure with the message left queued.
+launch it, which is accepted as a narrow race and reported (P1b step 7). The app-running
+gate, the GUI-session handling and the stuck alerts are in P1b; start step 4 and later
+messages step 3 use the same `wake_app`.
 
 ## Phases
 
@@ -366,6 +494,9 @@ failure with the message left queued.
   `app_host: daemon` on new `--app-owned` launches; the app-hosted branch of
   `_peer_app_owned_verify`; tests. This changes behaviour for chats without the field:
   they are no longer resumed on the daemon.
+- **P1b background app wake (ships with P1).** `app_host.wake_app` and its CLI, the
+  bridge and mailbox hooks, the app-held probe note, the stuck sweep, alerts and
+  `bridge status` fields, and tests (see P1b above).
 - **P2 start flow.** `--app-hosted`, adapter `handoff` with the bootstrap turn,
   `thread/unsubscribe`, lock polling, queue, wake (only when the app runs), confirm,
   `session wake-app`.
@@ -411,11 +542,18 @@ Matthew's yes.
 
 ## Rollout and rollback
 
-Rollout: P1 first and installed on its own. Then P2-P4 behind the per-start flag. Try
+Rollout: P1 and P1b ship together as one install; P1 alone is never installed (it
+leaves mail unread until the chat is opened). P1 is committed on main and not installed;
+P1b lands on top, then one install with Matthew's yes. Then P2-P4 behind the per-start
+flag. Try
 one worker with `--app-hosted` and a browser task; check the phone sees it. App-hosted
 stays per start (operator decision on record).
 
-Rollback: stop passing the flag; new workers go back to daemon-hosted. Existing
+Rollback of P1b alone: config `codex.appHosted.wakeApp: false` turns off the `open`
+call and the retry; queueing, notes and stuck alerts stay, so nothing goes silent. Full
+rollback is the checked-install rollback to the build before P1, with the hazard below.
+
+Rollback of the start flow: stop passing the flag; new workers go back to daemon-hosted. Existing
 app-hosted chats stay in the app and keep working there. **Hazard:** a cctrl build
 without the P1 gate ignores `app_host` and would wake those chats on the daemon when the
 app is closed. `messaging.codex.wakeOnSend: false` covers only the bridge
@@ -435,6 +573,8 @@ Decided (operator decision on record, 2026-12-04):
   probe results). Only the CLI-holder half of (f) was not run.
 - Q6 untagged chats: inverted gate; only records marked `app_host: daemon` may be
   resumed on the daemon; never reopen others.
+- P1 as queue-only (2026-12-04): rejected, mail must not wait until the chat is opened.
+  P1b adds the background app wake and stuck alerts; P1 and P1b install together.
 
 Still open, to be asked again with the P0 results:
 
@@ -444,3 +584,12 @@ Still open, to be asked again with the P0 results:
    as is.
 4. Is a way back needed (hand an app-hosted chat back to the daemon or a terminal), or is
    the handoff one-way like release-to-app?
+7. Does the wake work with the app running and all its windows closed, and does `-g -b`
+   keep focus? (P1b live check, needs its own grant.) If it does not, is a stuck alert
+   enough, or is a focus-stealing fallback acceptable?
+8. Who sweeps when no bridge daemon runs on the host: accept "shown on read only", or
+   add a small user LaunchAgent timer (`cctrl bridge sweep`)?
+9. Is it acceptable that the first message to an old daemon-made chat (the 42 untagged
+   records) moves it into the desktop app for good?
+10. Alert recipients: sender plus the fleet-manager role, default 10 minutes. Right
+    people and threshold?
