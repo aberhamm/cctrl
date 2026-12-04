@@ -219,6 +219,20 @@ jq '.registry_event_ids |= map(select(startswith("app-launch:") | not))' "$(recf
         self.assertNotIn("no allowlist", self.run_cmd("--apply", "--ids", self.ids_file("t-prov")).stderr)
         self.assertNotIn("no allowlist", self.run_cmd().stderr)
 
+    def test_empty_or_comment_only_ids_file_tags_nothing(self):
+        self.setup_chats()
+        self.assertEqual("tag", self.rows()["t-prov"]["decision"])
+        for lines in ((), ("# only a comment", "", "   ", "# another")):
+            path = Path(self.tmp.name) / "empty-ids.txt"
+            path.write_text("\n".join(lines) + ("\n" if lines else ""))
+            ids = str(path)
+            for row in self.rows("--ids", ids).values():
+                self.assertNotEqual("tag", row["decision"], (lines, row))
+            self.assertIn("Dry run: 0 of", self.run_cmd("--ids", ids).stdout)
+            self.assertIn("Tagged 0 of", self.run_cmd("--apply", "--ids", ids).stdout)
+            for thread in ("t-prov", "t-daemon"):
+                self.assertEqual("unset", self.host_value(thread), (lines, thread))
+
     def test_missing_ids_file_is_refused(self):
         result = self.sh("cmd_session tag-daemon-hosted --ids /nonexistent/ids.txt")
         self.assertEqual(64, result.returncode)
