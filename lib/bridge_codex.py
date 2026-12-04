@@ -267,6 +267,10 @@ def probe(thread_id: str, runtime: Runtime | None = None, *, client: Any = None,
                     if holder["status"] == "app":
                         out["loaded_in_app"] = True
                         out["foreign_writer"] = False
+                    elif holder["status"] == "none":
+                        # A stale lock file nobody holds: no other writer, so the chat is not blocked.
+                        # (Only reached for chats not tagged app_host: daemon; the daemon path is untouched.)
+                        out["foreign_writer"] = False
             return out
         except Exception:
             return {"state": "unknown"}

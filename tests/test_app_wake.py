@@ -345,6 +345,67 @@ class BridgeHookTests(WakeBase, RegistryBase):
         self.assertEqual([], self.wakes)
         self.assertIn("CLI or tmux", result["note"])
 
+    def test_stale_lock_nondaemon_chat_is_queued_then_woken_without_a_cli_claim(self):
+        for tag in ("unset", "none"):
+            self.wakes.clear()
+            if tag == "unset":
+                write_record(self.sessions, THREAD)
+            self.lock()
+            fake = self.system(holder=None)  # lock file on disk, no process holds it
+            with patch.object(app_host, "_run", fake), patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": self.bundle}):
+                result = self.send()
+            self.assertEqual("queued", result["status"], tag)
+            self.assertEqual([THREAD], self.wakes, tag)
+            self.assertTrue(result["app_wake"], tag)
+            self.assertNotIn("CLI or tmux", result["note"], tag)
+            self.assertNotIn("thread/resume", self.server.methods(), tag)
+            self.assertNotIn("turn/start", self.server.methods(), tag)
+
+    def test_stale_lock_daemon_chat_behaves_as_before(self):
+        write_record(self.sessions, THREAD, app_host="daemon")
+        self.lock()
+        fake = self.system(holder=None)
+        with patch.object(app_host, "_run", fake), patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": self.bundle}):
+            facts = bridge_codex.probe(THREAD, client=self.server, codex_home=str(self.codex_home))
+            result = self.send()
+        # The holder check is never run for a daemon-tagged chat: the lock still blocks the resume.
+        self.assertTrue(facts["foreign_writer"])
+        self.assertNotIn("lock_holder", facts)
+        self.assertEqual([], [c for c in fake.calls if c[0] == "lsof"])
+        self.assertEqual([], self.wakes)
+        self.assertNotIn("app_wake", result)
+        self.assertNotIn("thread/resume", self.server.methods())
+        self.assertIn("CLI or tmux", result["note"])
+
+    def test_idle_nondaemon_chat_with_stale_lock_is_never_given_a_turn(self):
+        self.lock()
+        self.server.status = "idle"
+        fake = self.system(holder=None)
+        with patch.object(app_host, "_run", fake), patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": self.bundle}):
+            result = self.send()
+        self.assertEqual("queued", result["status"])
+        self.assertEqual([], self.wakes)
+        self.assertNotIn("app_wake", result)
+        self.assertNotIn("turn/start", self.server.methods())
+        self.assertNotIn("thread/resume", self.server.methods())
+
+    def test_lsof_timeout_is_unknown_and_stderr_with_a_holder_still_classifies(self):
+        lock = self.codex_home / "thread-writer-locks" / (THREAD + ".lock")
+        lock.write_text("")
+
+        def timeout(argv):
+            raise subprocess.TimeoutExpired(argv, 5)
+        got = app_host.classify_lock_holder(str(lock), app_bundle=self.bundle, run=timeout)
+        self.assertEqual("unknown", got["status"])
+        inner = self.system(holder=555)
+
+        def noisy(argv):
+            if argv[0] == "lsof":
+                return SimpleNamespace(returncode=0, stdout="p555\n", stderr="lsof: WARNING: can't stat() fs\n")
+            return inner(argv)
+        got = app_host.classify_lock_holder(str(lock), app_bundle=self.bundle, run=noisy)
+        self.assertEqual("other", got["status"])
+
     def test_no_wake_switch_skips_the_call_but_stays_tracked(self):
         result = self.send(wake_skip="--no-wake")
         self.assertEqual([], self.wakes)
