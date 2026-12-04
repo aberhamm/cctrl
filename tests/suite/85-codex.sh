@@ -216,6 +216,11 @@ test_app_host_gate() {
     python3 "$ROOT/tests/test_codex_wake.py"
 }
 
+test_app_wake() {
+    local -x CCTRL_CODEX_OPEN_BIN=/usr/bin/false
+    python3 "$ROOT/tests/test_app_wake.py"
+}
+
 test_codex_app_server_adapter() {
     local -x CCTRL_CODEX_APP_SERVER_TRANSPORT=jsonl
     local fake_root="$TMPDIR/codex-app-server" fake="$TMPDIR/codex-app-server/codex"

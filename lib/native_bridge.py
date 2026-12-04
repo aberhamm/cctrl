@@ -235,6 +235,40 @@ class UnknownOutcome(RouteRefused):
     """The mailbox write may or may not have happened; the ledger row must stay routing."""
 
 
+def _paths():
+    import paths
+    return paths.resolve()
+
+
+def peers_json():
+    """Peer list from `cctrl peer ls --json` (live tmux peers carry role and orch_kind)."""
+    proc = _run_cctrl(["peer", "ls", "--json"])
+    value = json.loads(proc.stdout)
+    return value.get("peers") if proc.returncode == 0 and isinstance(value, dict) else []
+
+
+def mailbox_alert(peer, subject, body):
+    """Stuck alert: a plain mailbox note, never delivered into a pane or chat (--no-deliver), so it wakes nobody."""
+    proc = _run_cctrl(["peer", "send", peer, "--json", "--no-deliver", "--subject", subject, "--body-file", "-"], body)
+    try:
+        value = json.loads(proc.stdout)
+    except ValueError:
+        return False
+    return proc.returncode == 0 and isinstance(value, dict) and bool(value.get("id"))
+
+
+def peer_for_actor(actor_name):
+    """Mailbox peer of a bridge sender actor (claude:SESSION or codex:THREAD), or None."""
+    provider, _, session = actor_name.partition(":")
+    if provider == "claude":
+        try:
+            return backing_peer(session)
+        except RouteRefused:
+            return None
+    found = [p.get("name") for p in peers_json() if p.get("provider_task_id") == session]
+    return found[0] if len(found) == 1 else None
+
+
 def backing_peer(session_id):
     """The one mailbox peer backed by this Claude session, or RouteRefused."""
     hint = "The native bridge is the default path; this mailbox fallback needs a live Claude in a registered tmux peer pane."
@@ -758,6 +792,16 @@ class Store:
                             if key in detail:
                                 value[key] = detail[key]
                     break
+            wake_events = [e for e in value["events"] if e["kind"] == "app-wake" and e["detail"]]
+            if wake_events:
+                try:
+                    latest = json.loads(wake_events[-1]["detail"])
+                except ValueError:
+                    latest = {}
+                value["app_host"] = "app"
+                value["wake"] = {"status": latest.get("status"), "reason": latest.get("reason"), "count": latest.get("count", 0)}
+                alert = next((e for e in value["events"] if e["kind"] == "stuck-alert"), None)
+                value["alerted_at"] = alert["at"] if alert else None
             value["late_native_delivery"] = any(e["kind"] == "late-native-delivery-after-handled" for e in value["events"])
             value["late_native_delivery_possible"] = any(e["kind"] == "late-native-delivery-possible" for e in value["events"])
             return value
@@ -995,7 +1039,44 @@ class Daemon:
                 skip = "--no-wake"
             elif not wake_on_send_enabled():
                 skip = "messaging.codex.wakeOnSend is false"
-        return bridge_codex.send_and_wake(thread_id, text, mid, wake_skip=skip, receipt=receipt)
+        result = bridge_codex.send_and_wake(thread_id, text, mid, wake_skip=skip, receipt=receipt)
+        if result.get("app_wake") and isinstance(result.get("wake"), dict):
+            # A chat the daemon does not host: remember the wake so the stuck sweep can retry and alert.
+            # --no-wake and wakeOnSend only switch the wake off; the alerts still fire.
+            try:
+                import app_wake_sweep
+                app_wake_sweep.record_wake(self.store, mid, result["wake"])
+                if result["wake"].get("status") == "app-launched-by-wake" and not self.store.has_event(mid, "app-launched-alert"):
+                    self.store.note(mid, "app-launched-alert", {"why": result["wake"].get("detail")})
+                    row = self.store.get(mid, self.who)
+                    app_wake_sweep.Alerter(peers_json, mailbox_alert, peer_for_actor).alert(
+                        [{"id": mid, "kind": "ledger", "thread": thread_id, "recipient": "codex:" + thread_id,
+                          "sender_actor": row["sender"], "age_minutes": 0,
+                          "why": "the wake started the desktop app, which cctrl never does on purpose"}],
+                        subject=app_wake_sweep.LAUNCH_SUBJECT,
+                        intro="The app wake launched the ChatGPT desktop app (it quit between cctrl's check and the wake). The message is queued and will run.")
+            except Exception as exc:
+                print(f"app wake bookkeeping failed: {exc}", file=sys.stderr, flush=True)
+        return result
+
+    def sweep_app_wakes(self):
+        """Once per 60 s per host (one daemon wins the lock): retry and alert for mail stuck behind a closed app.
+
+        Only a running bridge daemon sweeps (plan 123 Q8); `bridge status` shows the same items when read.
+        """
+        import app_host
+        import app_wake_sweep
+        import bridge_codex
+        now = time.time()
+        paths_ = _paths()
+        if not app_wake_sweep.sweep_due(str(self.store.root / "app-wake-sweep"), now):
+            return None
+        return app_wake_sweep.sweep(
+            self.store, now=now, queued_ids=lambda thread: bridge_codex.queued_client_ids(thread),
+            wake=lambda thread: app_host.wake_app(thread, confirm_seconds=0.0),
+            alerter=app_wake_sweep.Alerter(peers_json, mailbox_alert, peer_for_actor),
+            alert_after_minutes=app_wake_sweep.alert_minutes(config_value, queued_warn_minutes),
+            receipts_dir=os.path.join(paths_["data_dir"], "app-delivery"))
 
     @staticmethod
     def outcome(result):
@@ -1368,6 +1449,10 @@ class Daemon:
                             self.confirm_pending()
                         except Exception as exc:
                             print(f"steer confirmation failed: {exc}", file=sys.stderr, flush=True)
+                    try:
+                        self.sweep_app_wakes()
+                    except Exception as exc:
+                        print(f"app wake sweep failed: {exc}", file=sys.stderr, flush=True)
                     # Only persisted means no submission began. Atomic claim
                     # recovers ingress interrupted before scheduling. Never
                     # replay submitting or ambiguous attempts after restart.
@@ -1467,9 +1552,36 @@ def stale_queued(store, who, now=None, runtime=None, client=None):
         for row in candidates:
             if row["id"] in queued:
                 note = store.get(row["id"], who).get("note")
-                items.append({"id": row["id"], "recipient": row["recipient"], "queued_at": row["created"],
-                              "age_minutes": round((now - row["created"]) / 60, 1),
-                              **({"note": note} if note else {})})
+                item = {"id": row["id"], "recipient": row["recipient"], "queued_at": row["created"],
+                        "age_minutes": round((now - row["created"]) / 60, 1),
+                        **({"note": note} if note else {})}
+                import app_wake_sweep
+                wake = app_wake_sweep.latest_app_wake(store, row["id"])
+                if wake is not None:
+                    item["app_host"] = "app"
+                    item["wake"] = {"status": wake.get("status"), "reason": wake.get("reason"), "count": wake.get("count", 0)}
+                    item["alerted_at"] = app_wake_sweep._alerted_at(store, row["id"])
+                items.append(item)
+    # Mailbox mail queued for a chat the daemon does not host (plan 123 P1b), read-only.
+    try:
+        import app_wake_sweep
+        receipts_dir = os.path.join(_paths()["data_dir"], "app-delivery")
+        by_thread = {}
+        for _, receipt in app_wake_sweep.receipt_files(receipts_dir, now, include_alerted=True):
+            if now - receipt["queued_at"] < minutes * 60:
+                continue
+            thread = receipt["thread_id"]
+            if thread not in by_thread:
+                by_thread[thread] = bridge_codex.queued_client_ids(thread, runtime, client=client)
+            if by_thread[thread] is not None and receipt["attempt_id"] in by_thread[thread]:
+                wake = receipt.get("wake") or {}
+                items.append({"id": receipt["attempt_id"], "recipient": receipt.get("recipient") or "codex:" + thread,
+                              "queued_at": receipt["queued_at"], "age_minutes": round((now - receipt["queued_at"]) / 60, 1),
+                              "via": "mailbox", "app_host": "app",
+                              "wake": {"status": wake.get("status"), "reason": wake.get("reason"), "count": receipt.get("wake_count", 0)},
+                              "alerted_at": receipt.get("alerted_at")})
+    except Exception:
+        pass
     items.sort(key=lambda i: i["queued_at"])
     return {"actor": who, "threshold_minutes": minutes, "still_queued": items, "unchecked": unchecked,
             "threads_not_checked": skipped,
