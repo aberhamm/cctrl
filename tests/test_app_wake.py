@@ -241,7 +241,7 @@ class WakeAppTests(WakeBase):
     def test_unknown_lock_holder_never_opens(self):
         self.lock()
         for label, run_for in (("lsof missing", lambda real: self._lsof_raises(real)),
-                               ("lsof finds nobody", lambda real: self._lsof_empty(real))):
+                               ("lsof errors", lambda real: self._lsof_error(real))):
             system = self.system()
             result = self.wake(system, run=run_for(system.__call__))
             self.assertEqual(("skipped", "holder-unknown", False), (result["status"], result["reason"], result["opened"]), label)
@@ -254,6 +254,23 @@ class WakeAppTests(WakeBase):
                 raise OSError("lsof missing")
             return real(argv)
         return run
+
+    @staticmethod
+    def _lsof_error(real):
+        def run(argv):
+            if argv[0] == "lsof":
+                return SimpleNamespace(returncode=1, stdout="", stderr="lsof: WARNING: can't stat() file system")
+            return real(argv)
+        return run
+
+    def test_unheld_lock_file_wakes_like_no_lock_file(self):
+        # A stale lock file (lsof ran cleanly, nobody holds it) is a free chat, not an unknown holder.
+        self.lock()
+        system = self.system()
+        result = self.wake(system, run=self._lsof_empty(system.__call__))
+        self.assertNotEqual("holder-unknown", result.get("reason"))
+        self.assertTrue(result["opened"], result)
+        self.assertEqual(1, len(system.opens()))
 
     @staticmethod
     def _lsof_empty(real):

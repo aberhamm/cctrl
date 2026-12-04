@@ -388,10 +388,10 @@ class OwnershipCheckTests(unittest.TestCase):
         with patch.dict(os.environ, {"CCTRL_CODEX_APP_BUNDLE": BUNDLE}):
             self.assertEqual("failed", self.verify("desktop", run, client)["status"])
 
-    def test_lsof_missing_or_empty_fails_closed(self):
+    def test_lsof_missing_fails_closed_but_a_clean_empty_run_is_free(self):
         self.lock.write_text("")
         self.assertEqual("failed", self.verify("desktop", lsof_runner(None, {}))["status"])
-        self.assertEqual("failed", self.verify("desktop", lsof_runner([], {}))["status"])
+        self.assertEqual("verified", self.verify("desktop", lsof_runner([], {}))["status"])
 
     def test_every_chat_not_tagged_daemon_takes_the_app_lock_branch(self):
         # unset (record without the field), none (no record), unknown and desktop all count as
@@ -424,6 +424,38 @@ class OwnershipCheckTests(unittest.TestCase):
             self.assertEqual("queued-app", result["status"], host)
             self.assertEqual(["thread/queue/add"], client.calls, host)
 
+    def deliver_with(self, host, run):
+        client = FakeDelivery("notLoaded")
+        result = codex_peer_delivery.deliver(
+            client, thread_id="thread-a", cwd="/tmp/project", body="b", attempt_id="att-" + host,
+            receipt_file=str(Path(self.tmp.name) / (host + ".json")), app_owned=True,
+            codex_home=str(self.codex_home), app_host=host, lock_runner=run)
+        return result, client
+
+    def test_unheld_lock_file_is_free_and_the_message_is_queued(self):
+        # Lock files stay on disk after the holder exits. lsof ran cleanly (exit 1, no output): free.
+        self.lock.write_text("")
+        clean = lambda command: SimpleNamespace(returncode=1, stdout="", stderr="")
+        for host in ("unset", "none", "desktop"):
+            result, client = self.deliver_with(host, clean)
+            self.assertEqual("queued-app", result["status"], host)
+            self.assertEqual(["thread/queue/add"], client.calls, host)
+        self.assertEqual("verified", self.verify("desktop", clean)["status"])
+
+    def test_lsof_errors_stay_unknown_and_delivery_fails(self):
+        self.lock.write_text("")
+        broken = {
+            "exit 1 with stderr": lambda c: SimpleNamespace(returncode=1, stdout="", stderr="lsof: WARNING: can't stat()"),
+            "exit 2": lambda c: SimpleNamespace(returncode=2, stdout="", stderr=""),
+            "exit 1 with unparsable output": lambda c: SimpleNamespace(returncode=1, stdout="garbage\n", stderr=""),
+            "lsof missing": lambda c: (_ for _ in ()).throw(OSError("no lsof")),
+        }
+        for name, run in broken.items():
+            self.assertEqual("unknown", app_host.classify_lock_holder(str(self.lock), run=run)["status"], name)
+            result, client = self.deliver_with("desktop", run)
+            self.assertEqual("failed", result["status"], name)
+            self.assertEqual([], client.calls, name)
+
     def test_daemon_records_keep_the_daemon_loaded_check(self):
         self.lock.write_text("")
         run = lsof_runner([777], {777: BUNDLE + "x"})
@@ -442,6 +474,8 @@ class ClassifyTests(unittest.TestCase):
             self.assertEqual("app", app_host.classify_lock_holder(lock, app_bundle=BUNDLE, run=run)["status"])
             run = lsof_runner([9, 10], {9: BUNDLE + "a", 10: "/usr/bin/codex"})
             self.assertEqual("other", app_host.classify_lock_holder(lock, app_bundle=BUNDLE, run=run)["status"])
+            run = lsof_runner([], {})
+            self.assertEqual("none", app_host.classify_lock_holder(lock, app_bundle=BUNDLE, run=run)["status"])
             run = lsof_runner([9], {})
             self.assertEqual("unknown", app_host.classify_lock_holder(lock, app_bundle=BUNDLE, run=run)["status"])
             # A path that merely starts with the bundle name is not inside it.

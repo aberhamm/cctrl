@@ -125,6 +125,10 @@ def lock_holders(lock_path: str, run: Runner | None = None, lsof: str = "lsof") 
     pids = [int(line[1:]) for line in (result.stdout or "").splitlines()
             if re.fullmatch(r"p\d+", line)]
     if result.returncode == 1 and not pids:
+        # lsof exits 1 both when no process has the file open and when it hit an error. Only
+        # a clean run (nothing on stdout, nothing on stderr) means "no holder".
+        if (result.stdout or "").strip() or (getattr(result, "stderr", None) or "").strip():
+            return None
         return []
     return pids
 
@@ -174,7 +178,8 @@ def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
                          run: Runner | None = None, lsof: str = "lsof") -> dict[str, Any]:
     """Who holds a chat's writer lock. status: none | app | other | unknown.
 
-    none: no lock file, nobody has the chat open.
+    none: no lock file, or a lock file no process holds (lsof ran cleanly and found
+        no holder); nobody has the chat open.
     app: every holder runs from inside the desktop app bundle AND its parent chain
         reaches the app's main process (the app starts its own app-server from the
         bundled CLI, so the path alone cannot tell the app from a bundled CLI run
@@ -190,8 +195,11 @@ def classify_lock_holder(lock_path: str, *, daemon_pid: int | None = None,
     if not bundle.endswith("/"):
         bundle += "/"
     pids = lock_holders(lock_path, run, lsof)
+    if pids is None:
+        return {"status": "unknown", "reason": "cannot tell who holds the writer lock (lsof failed or could not read)"}
     if not pids:
-        return {"status": "unknown", "reason": "cannot tell who holds the writer lock (lsof unavailable or empty)"}
+        # Lock files stay on disk after the holder exits; a clean lsof run with no holder is free.
+        return {"status": "none", "reason": "writer lock file exists but no process holds it"}
     for pid in pids:
         if daemon_pid is not None and pid == daemon_pid:
             return {"status": "other", "reason": "the shared daemon holds the writer lock", "pid": pid}
