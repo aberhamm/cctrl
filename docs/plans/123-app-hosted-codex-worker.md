@@ -587,6 +587,20 @@ Still open, to be asked again with the P0 results:
 7. Does the wake work with the app running and all its windows closed, and does `-g -b`
    keep focus? (P1b live check, needs its own grant.) If it does not, is a stuck alert
    enough, or is a focus-stealing fallback acceptable?
+   No-window probe results (2026-12-04, reported, one throwaway chat; the first two
+   bullets are what was seen, the rest are limits):
+   - The app had one window open, so the no-window case is untested.
+   - A wake sent from a `Background` session (the fleet's tmux shell) worked within 1 s
+     and drained the queue.
+   - A wake over SSH (also `Background`) was a no-op on a chat the app already held; an
+     SSH wake of an unheld chat could not be tested.
+   - The no-login case (nobody logged in to the desktop) is unverified; P1b stops it
+     before `open` by the app-running gate.
+   - The app never lets go of an idle chat it has taken, so a second wake is always a
+     no-op.
+   - Archiving a chat is refused while the app holds it (daemon and CLI both).
+   Still open: the window-closed case and whether `-g` keeps focus (the app was already
+   frontmost, so focus is unproven).
 8. Who sweeps when no bridge daemon runs on the host: accept "shown on read only", or
    add a small user LaunchAgent timer (`cctrl bridge sweep`)?
 9. Is it acceptable that the first message to an old daemon-made chat (the 42 untagged
