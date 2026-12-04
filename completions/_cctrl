@@ -333,6 +333,7 @@ _cctrl() {
                 local -a session_cmds=(
                     'ls:List sessions (dir, agent/shell, model, state)'
                     'recover-app-owned:Verify an App Server task and retry registry persistence'
+                    'tag-daemon-hosted:One-off: tag provable daemon-started Codex records app_host daemon (dry run unless --apply)'
                     'recover-terminal-identity:Prove or recover an exact provisional terminal receipt'
                     'attach:Reattach to a session'
                     'current:Show this process/session identity'

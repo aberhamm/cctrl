@@ -16667,7 +16667,7 @@ cmd_session() {
     shift 2>/dev/null || true
     case "$action" in
         -h|--help|help)
-            echo "Usage: cctrl session <ls | app-ls | recover-app-owned | archive | attest | mcp | reconcile-codex | release-to-app | doctor | backfill-ids | current | attach | say | prune | snapshot | restore | set-role | close | kill | stop-exact>"
+            echo "Usage: cctrl session <ls | app-ls | recover-app-owned | tag-daemon-hosted | archive | attest | mcp | reconcile-codex | release-to-app | doctor | backfill-ids | current | attach | say | prune | snapshot | restore | set-role | close | kill | stop-exact>"
             echo ""
             echo "  cctrl session ls               List sessions (dir, agent/shell, model, state, rc)"
             echo "    --json                       Machine-readable output"
@@ -16676,6 +16676,10 @@ cmd_session() {
             echo "    --json                       Machine-readable output"
             echo "  cctrl session recover-app-owned <provider-task-id>"
             echo "                                 Verify an exact App Server task and retry only its registry launch event"
+            echo "  cctrl session tag-daemon-hosted [--apply] [--json]"
+            echo "                                 One-off (plan 123 P1b): mark as app_host: daemon the Codex records cctrl"
+            echo "                                 provably started on the daemon. Dry run unless --apply. Skips chats"
+            echo "                                 released to the app, held by the app, or without an --app-owned receipt"
             echo "  cctrl session archive <name>   Archive a completed cctrl Codex task"
             echo "  cctrl session recover-terminal-identity --launch-id ID [--dry-run|--apply] [--json]"
             echo "                                 Prove/recover a provisional Codex terminal receipt"
@@ -16752,6 +16756,7 @@ cmd_session() {
         ls|list)   _session_list "$@" ;;
         app-ls|apps|app-list) _session_app_list "$@" ;;
         recover-app-owned) _session_recover_app_owned "$@" ;;
+        tag-daemon-hosted) _session_tag_daemon_hosted "$@" ;;
         archive) _session_archive_codex_task "$@" ;;
         attest) _session_attest "$@" ;;
         recover-terminal-identity) _session_recover_terminal_identity "$@" ;;
@@ -19253,6 +19258,81 @@ _session_recover_app_owned() {
         if (( rc == 0 )); then echo "Recovered app-owned task registry entry: $provider_task_id"; else echo "Could not recover app-owned task $provider_task_id: $(jq -r '.error' <<< "$out")" >&2; fi
     fi
     return "$rc"
+}
+
+_session_tag_daemon_hosted() {
+    # Plan 123 P1b one-off. Never contacts the daemon or the app and never runs open.
+    local apply=false json=false a host_id plan rows row id key digest event_file result status tagged=0 failed=0 total
+    for a in "$@"; do
+        case "$a" in
+            --apply) apply=true ;;
+            --dry-run) apply=false ;;
+            --json) json=true ;;
+            -h|--help|help)
+                echo "Usage: cctrl session tag-daemon-hosted [--apply] [--json]"
+                echo ""
+                echo "  After the P1 install, only a Codex record with app_host: daemon is resumed on the"
+                echo "  daemon. This tags the records cctrl provably started there: a cctrl --app-owned"
+                echo "  launch receipt, both app-register and app-launch events, no app_host yet, no"
+                echo "  release-to-app handoff, and a writer lock that is free or held by the daemon."
+                echo "  Every other record is skipped, with the reason."
+                echo ""
+                echo "    --apply   Write one app-host-tag event per selected record (default: dry run)"
+                echo "    --json    Machine-readable output"
+                return 0
+                ;;
+            *) echo "Unknown tag-daemon-hosted argument: $a" >&2; return 64 ;;
+        esac
+    done
+    host_id="$(_cctrl_host_id)" || return 1
+    plan="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id")" || return 1
+    if $apply; then
+        rows="$(jq -r '.[] | select(.decision == "tag") | .id' <<< "$plan")"
+        while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            # Fresh check right before the write: the lock holder or the record may have changed.
+            row="$(python3 "$SCRIPT_DIR/lib/app_host_tag.py" --sessions-dir "$SESSION_METADATA_DIR" --host-id "$host_id" --only "$id")" || { failed=$((failed + 1)); continue; }
+            if [[ "$(jq -r '.[0].decision // "skip"' <<< "$row")" != tag ]]; then
+                plan="$(jq -c --argjson row "$row" --arg id "$id" 'map(if .id == $id then ($row[0] // .) else . end)' <<< "$plan")"
+                continue
+            fi
+            key="$(jq -r '.[0].record_key' <<< "$row")"
+            digest="$(_task_registry_record_digest "$SESSION_METADATA_DIR/$key.json")" || { failed=$((failed + 1)); continue; }
+            event_file="$(mktemp "$SESSION_METADATA_DIR/.task-event.XXXXXX")" || { failed=$((failed + 1)); continue; }
+            jq -n --arg id "$id" --arg host "$host_id" --arg digest "$digest" --arg observed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '
+              {version:1,event_id:("app-host-tag:"+$host+":"+$id),event_type:"register",
+               provider:"codex",provider_task_id:$id,host_id:$host,
+               source:"cctrl-app-launch",source_instance_id:$id,source_sequence:null,source_cursor:null,
+               expected_record_digest:$digest,observed_at:$observed,
+               payload:{authority_class:"authoritative",
+                 record:{schema_version:2,provider:"codex",provider_task_id:$id,host_id:$host},
+                 set:{app_host:"daemon"}}}
+            ' > "$event_file" || { rm -f "$event_file"; failed=$((failed + 1)); continue; }
+            result="$(_task_registry_apply_event "$key" "$event_file")" || result=""
+            rm -f "$event_file"
+            status="$(jq -r '.status // empty' <<< "$result" 2>/dev/null)"
+            case "$status" in
+                applied|duplicate) tagged=$((tagged + 1))
+                    plan="$(jq -c --arg id "$id" --arg s "$status" 'map(if .id == $id then . + {written: ($s == "applied")} else . end)' <<< "$plan")" ;;
+                *) failed=$((failed + 1))
+                    plan="$(jq -c --arg id "$id" 'map(if .id == $id then . + {decision:"failed",reason:"registry write failed"} else . end)' <<< "$plan")" ;;
+            esac
+        done <<< "$rows"
+    fi
+    total="$(jq 'length' <<< "$plan")"
+    if $json; then
+        jq --argjson apply "$apply" '{schema_version:1, mode:(if $apply then "apply" else "dry-run" end),
+            tag:(map(select(.decision == "tag" or .written != null)) | length), skip:(map(select(.decision == "skip")) | length), candidates:.}' <<< "$plan"
+    else
+        jq -r '.[] | [.short_id, .label, .cwd, (if .written == true then "tagged" else .decision end), .reason] | @tsv' <<< "$plan" \
+            | while IFS=$'\t' read -r a b c d e; do printf '%-13s  %-30s  %-26s  %-6s  %s\n' "$a" "$b" "$c" "$d" "$e"; done
+        if $apply; then
+            echo "Tagged $tagged of $total Codex records as app_host: daemon; $failed failed."
+        else
+            echo "Dry run: $(jq '[.[] | select(.decision == "tag")] | length' <<< "$plan") of $total Codex records would be tagged. Re-run with --apply to write."
+        fi
+    fi
+    (( failed == 0 ))
 }
 
 _session_app_list() {
