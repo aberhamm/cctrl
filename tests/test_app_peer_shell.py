@@ -372,6 +372,42 @@ _peer_cmd_deliver b --json > "$PEER_DATA_DIR/out" 2>"$PEER_DATA_DIR/err" || true
 exit 0
 """, {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP})
 
+    # Reverify C3 (mutant W14): a send with delivery to an app peer on another host is forwarded
+    # there; it never falls through to a local send and local delivery.
+    def test_deliver_send_to_a_remote_app_peer_is_forwarded_to_its_host(self):
+        self.run_raw(REMOTE_B + r"""
+_peer_cmd_send b --deliver --from user --json -- hi > "$PEER_DATA_DIR/out" 2>"$PEER_DATA_DIR/err" || true
+grep -q '^remote b hi elsewhere' "$PEER_DATA_DIR/remote-log" 2>/dev/null \
+    || { echo "not forwarded to the remote host: $(cat "$PEER_DATA_DIR/remote-log" 2>&1)" >&2; exit 71; }
+[[ ! -s "$PEER_DATA_DIR/helper-args" ]] || { echo "local helper ran" >&2; exit 72; }
+[[ ! -s "$PEER_DATA_DIR/wake-args" ]] || { echo "local wake ran" >&2; exit 73; }
+[[ ! -s "$MESSAGES_FILE" ]] || { echo "queued in the local mailbox: $(cat "$MESSAGES_FILE")" >&2; exit 74; }
+exit 0
+""", {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP})
+
+    # Reverify C2 (mutant W12): say_peer from a Codex chat that is not registered and whose
+    # identity cannot be resolved is refused with missing-identity; it never falls back to
+    # sending as user, and the helper never runs. (With a clean environment an unregistered
+    # Codex chat gets an environment-claimed external identity instead; the refusal covers the
+    # cases where that fails: a stale inherited Claude id, or thread/session ids that disagree.)
+    def test_say_peer_from_an_unregistered_codex_chat_is_missing_identity(self):
+        for case, ids in (('inherited-claude-id', 'CLAUDE_CODE_SESSION_ID=claude-stale CODEX_SESSION_ID='),
+                          ('ids-disagree', 'CLAUDE_CODE_SESSION_ID= CODEX_SESSION_ID=thread-other')):
+            got = self.run_code(r"""
+unset CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID
+rc=0; env_ids=($IDS)
+for kv in "${env_ids[@]}"; do [[ -z "${kv#*=}" ]] || export "$kv"; done
+CODEX_THREAD_ID=thread-unregistered _peer_cmd_say b --json -- hi > "$PEER_DATA_DIR/out" 2>/dev/null || rc=$?
+unset CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID
+msgs=0; [[ -s "$MESSAGES_FILE" ]] && msgs="$(grep -c . "$MESSAGES_FILE")"
+jq -nc --argjson rc "$rc" --rawfile out "$PEER_DATA_DIR/out" --argjson msgs "$msgs" \
+   --arg helper "$(cat "$PEER_DATA_DIR/helper-args" 2>/dev/null)" \
+   '{rc:$rc, out:$out, msgs:$msgs, helper:$helper}'
+""", {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP, 'CCTRL_SAY_REQUIRE_DOORBELL': '1', 'IDS': ids})
+            self.assertEqual(66, got['rc'], case + ': ' + got['out'])
+            self.assertIn('missing-identity', got['out'], case)
+            self.assertEqual((0, ''), (got['msgs'], got['helper']), case)
+
     # P3 verify F2 (mutant V3): the app-direct branch skips only the doorbell, never the sender check.
     def test_sender_check_is_enforced_on_the_app_direct_path(self):
         got = self.run_code(ENFORCE_BELL + r"""
@@ -429,16 +465,28 @@ exit 0
         got = self.run_code(r"""
 e="$(jq -nc '{error: ([range(0;20)] | map({key: ("k\(.)"), value: ("y" * 3000)}) | from_entries)}')"
 o="$(_peer_app_error_from "$e")"
-n="$(jq -nc '{error: {code: 7, phase: "p", data: {blob: [range(0;10) | "z" * 3000]}}}')"
-jq -nc --arg o "$o" --arg n "$(_peer_app_error_from "$n")" '{o:$o, n:$n}'
+# Reverify C1 (mutant W3): the nested object would fit (its string is cut to 500), so a cap
+# that kept nested values would keep it here; it must still be dropped.
+n="$(jq -nc '{error: {code: 7, phase: "p", data: {blob: ("z" * 3000)}, a: ("y" * 3000), b: ("y" * 3000), c: ("y" * 3000)}}')"
+# Reverify C1 (cap order): long fields before code/phase/method never push them out, and a
+# server truncated:false never hides the cut.
+r="$(jq -nc '{error: {truncated: false, a: ("y" * 3000), b: ("y" * 3000), c: ("y" * 3000), d: ("y" * 3000),
+                      code: 7, phase: ("p" * 400), method: "thread/start"}}')"
+jq -nc --arg o "$o" --arg n "$(_peer_app_error_from "$n")" --arg r "$(_peer_app_error_from "$r")" '{o:$o, n:$n, r:$r}'
 """, {})
         capped = json.loads(got['o'])
         self.assertLessEqual(len(got['o']), 2000)
         self.assertTrue(capped['truncated'])
         self.assertTrue(capped['k0'].endswith('...[truncated]'))
         nested = json.loads(got['n'])
+        self.assertLessEqual(len(got['n']), 2000)
         self.assertEqual((7, 'p', True), (nested['code'], nested['phase'], nested['truncated']))
         self.assertNotIn('data', nested)
+        self.assertEqual({'a', 'b', 'c'}, {'a', 'b', 'c'} & set(nested))
+        ordered = json.loads(got['r'])
+        self.assertLessEqual(len(got['r']), 2000)
+        self.assertEqual((7, 'p' * 400, 'thread/start', True),
+                         (ordered['code'], ordered['phase'], ordered['method'], ordered['truncated']))
 
 
 if __name__=='__main__': unittest.main()

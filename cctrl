@@ -10262,14 +10262,27 @@ _peer_app_owned_verify() {
 # Archive fix (b): the helper's structured error (phase names the RPC method) for the result JSON.
 # Plan 123 F6: the server's error detail is bounded, so a huge reply cannot bloat the JSON.
 # Each string is cut to 500 chars. Over 2000 chars in all, only the top-level scalar fields
-# stay, added in order while the whole object stays within 2000 chars (a real total cap).
-_PEER_APP_ERROR_CAP='walk(if type == "string" and length > 500 then .[0:500] + "...[truncated]" else . end)
+# stay, added while the whole object stays within 2000 chars (a real total cap): code, phase
+# and method first, so they are never dropped, then the rest in order; truncated is set last.
+# jq 1.5: no walk (1.6+), so the string cut is a recursive def. The def goes at the start of
+# the program: "$_PEER_APP_ERROR_CAP_DEF ... | $_PEER_APP_ERROR_CAP".
+_PEER_APP_ERROR_CAP_DEF='def _peer_cap_str:
+    if type == "string" then (if length > 500 then .[0:500] + "...[truncated]" else . end)
+    elif type == "object" then with_entries(.value |= _peer_cap_str)
+    elif type == "array" then map(_peer_cap_str)
+    else . end;
+'
+_PEER_APP_ERROR_CAP='_peer_cap_str
     | if (tojson | length) > 2000 then
-        reduce (to_entries[] | select(.value | type != "object" and type != "array")) as $e ({truncated: true};
-            if ((. + {($e.key): $e.value}) | tojson | length) <= 2000 then . + {($e.key): $e.value} else . end)
+        ([to_entries[] | select(.key == "code" or .key == "phase" or .key == "method")]
+         + [to_entries[] | select(.key != "code" and .key != "phase" and .key != "method" and .key != "truncated")]) as $es
+        | reduce ($es[] | select(.value | type != "object" and type != "array")) as $e ({};
+            if ((. + {($e.key): $e.value} + {truncated: true}) | tojson | length) <= 2000
+            then . + {($e.key): $e.value} else . end)
+        | . + {truncated: true}
       else . end'
 _peer_app_error_from() {
-    jq -c "if (.error | type) == \"object\" then .error
+    jq -c "$_PEER_APP_ERROR_CAP_DEF if (.error | type) == \"object\" then .error
            elif (.reason // \"\") != \"\" then {reason: .reason}
            else empty end | $_PEER_APP_ERROR_CAP" <<< "$1" 2>/dev/null || true
 }
@@ -12406,7 +12419,7 @@ _peer_app_deliver_locked() {
     case "$status" in accepted|queued-app|deferred|ambiguous|failed) ;; *) status=ambiguous ;; esac
     PEER_DELIVER_REASON="$(jq -r '.reason // empty' <<< "$out" 2>/dev/null || true)"
     # Archive fix (b): keep the helper's real error (its phase names the RPC method).
-    PEER_DELIVER_ERROR="$(jq -c ".error // empty | select(type == \"object\") | $_PEER_APP_ERROR_CAP" <<< "$out" 2>/dev/null || true)"
+    PEER_DELIVER_ERROR="$(jq -c "$_PEER_APP_ERROR_CAP_DEF .error // empty | select(type == \"object\") | $_PEER_APP_ERROR_CAP" <<< "$out" 2>/dev/null || true)"
     # Open question 6: an unknown archive state fails open, but the result says so.
     PEER_DELIVER_ARCHIVE_STATE="$(jq -r '.archive_state // empty | select(. == "unknown")' <<< "$out" 2>/dev/null || true)"
     if [[ "$(jq -r '.archived // false' <<< "$out" 2>/dev/null)" == true ]]; then
