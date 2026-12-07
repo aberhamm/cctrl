@@ -236,7 +236,20 @@ WAKE_REASONS = {
     "app-not-running": "the ChatGPT desktop app is not running; cctrl never starts it, so the message waits",
     "no-gui-login": "nobody is logged in to the desktop on this Mac, so the app cannot be running; the message waits",
     "wake-disabled": "the app wake is switched off (codex.appHosted.wakeApp is false)",
+    "archived": "the chat is archived; cctrl never wakes the app for an archived chat",
 }
+
+
+def thread_archived(thread_id: str, codex_home: str | None) -> bool | None:
+    """Archived state from the Codex state db (read-only), else the rollout path. None is unknown.
+
+    Imported lazily: bridge_codex imports this module.
+    """
+    try:
+        import bridge_codex
+        return bridge_codex._archived(thread_id, None, codex_home)
+    except Exception:
+        return None
 
 
 def config_value(*path: str, default: Any = None) -> Any:
@@ -349,7 +362,8 @@ def wake_app(thread_id: str, *, codex_home: str | None = None, run: Runner | Non
     The message is already queued before this runs; the result never changes the send.
     Shares no code with thread/resume. Each step can stop the wake, and the result
     says which (status skipped, reason a token from WAKE_REASONS):
-      1. wake switched off (codex.appHosted.wakeApp false)
+      1. wake switched off (codex.appHosted.wakeApp false), or the chat is archived
+         (state db; an unknown archive state does not stop the wake)
       2. lock holder: the app already has the chat, another process has it, or unknown
       3. cooldown: no second wake for this chat within 60 s
       4. the app's main binary is running for this user (else app-not-running, or
@@ -370,6 +384,8 @@ def wake_app(thread_id: str, *, codex_home: str | None = None, run: Runner | Non
         if (wake_app_enabled() if enabled is None else enabled) is False:
             return _skip("wake-disabled", switched_off=True)
         home = codex_home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+        if thread_archived(thread_id, home) is True:
+            return _skip("archived")
         lock = os.path.join(home, "thread-writer-locks", thread_id + ".lock")
         holder = classify_lock_holder(lock, daemon_pid=daemon_pid, own_pids=(os.getpid(),), app_bundle=app_bundle, run=run)
         if holder["status"] == "app":

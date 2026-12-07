@@ -3658,7 +3658,7 @@ _start_requests_app_owned() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --) return 1 ;;
-            --app-owned) return 0 ;;
+            --app-owned|--app-hosted) return 0 ;;
             --agent|--profile|--model|--reasoning-effort|--permission-mode|--sandbox|-s|--ask-for-approval|-a|--remote|--remote-auth-token-env|--name|-n|--peer|--purpose|--message|--prompt|-m|-c|--config|--role|--orch-kind|--succeeds|--mcp)
                 (( $# >= 2 )) || return 1
                 shift 2
@@ -3697,7 +3697,10 @@ _task_find_app_owned_receipt() {
 }
 
 _task_register_app_owned_launch() {
-    local provider_task_id="$1" cwd="$2" host_id record_file record_key now base_event launch_event result digest expected
+    # app_host (plan 123): daemon for a chat that stays on the shared daemon, desktop for an
+    # --app-hosted chat handed to the desktop app (the daemon then never resumes it).
+    local provider_task_id="$1" cwd="$2" app_host="${3:-daemon}" host_id record_file record_key now base_event launch_event result digest expected
+    [[ "$app_host" == daemon || "$app_host" == desktop ]] || return 1
     host_id="$(_cctrl_host_id)" || return 1
     record_file="$(_task_record_file codex "$host_id" "$provider_task_id")" || return 1
     record_key="${record_file##*/}"; record_key="${record_key%.json}"
@@ -3710,7 +3713,7 @@ _task_register_app_owned_launch() {
     else
         expected="$TASK_REGISTRY_ABSENT_DIGEST"
     fi
-    jq -n --arg provider_task_id "$provider_task_id" --arg host_id "$host_id" --arg observed "$now" --arg cwd "$cwd" --arg expected "$expected" '
+    jq -n --arg provider_task_id "$provider_task_id" --arg host_id "$host_id" --arg observed "$now" --arg cwd "$cwd" --arg expected "$expected" --arg app_host "$app_host" '
       {version:1,event_id:("app-register:"+$host_id+":"+$provider_task_id),event_type:"register",
        provider:"codex",provider_task_id:$provider_task_id,host_id:$host_id,
        source:"cctrl-app-launch",source_instance_id:$provider_task_id,source_sequence:null,source_cursor:null,
@@ -3722,7 +3725,7 @@ _task_register_app_owned_launch() {
          lineage:{forked_from_id:null,parent_thread_id:null,derived_root_id:null,derived_root_basis:null},
          ownership_evidence:[],cwd:$cwd,agent:"codex",conversation_id:$provider_task_id,
          control_surface:"unknown",cctrl_managed:true,
-         app_host:"daemon"
+         app_host:$app_host
        }}}
     ' > "$base_event" || { rm -f "$base_event" "$launch_event"; return 1; }
     result="$(_task_registry_apply_event "$record_key" "$base_event")" || { rm -f "$base_event" "$launch_event"; return 1; }
@@ -3740,6 +3743,60 @@ _task_register_app_owned_launch() {
     result="$(_task_registry_apply_event "$record_key" "$launch_event")" || { rm -f "$base_event" "$launch_event"; return 1; }
     rm -f "$base_event" "$launch_event"
     case "$(jq -r '.status' <<< "$result")" in applied|duplicate) return 0 ;; *) return 1 ;; esac
+}
+
+# Plan 123 P2: change app_host on an existing record (supported register event with
+# payload.set, like tag-daemon-hosted). Idempotent per value.
+_task_set_app_host() {
+    local provider_task_id="$1" app_host="$2" host_id record_file record_key digest event_file result
+    [[ "$app_host" == daemon || "$app_host" == desktop ]] || return 1
+    host_id="$(_cctrl_host_id)" || return 1
+    record_file="$(_task_record_file codex "$host_id" "$provider_task_id")" || return 1
+    [[ -f "$record_file" && ! -L "$record_file" ]] || return 1
+    [[ "$(jq -r '.app_host // empty' "$record_file" 2>/dev/null)" == "$app_host" ]] && return 0
+    record_key="${record_file##*/}"; record_key="${record_key%.json}"
+    digest="$(_task_registry_record_digest "$record_file")" || return 1
+    event_file="$(mktemp "$SESSION_METADATA_DIR/.task-event.XXXXXX")" || return 1
+    jq -n --arg id "$provider_task_id" --arg host "$host_id" --arg digest "$digest" --arg value "$app_host" \
+        --arg observed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" --arg stamp "$(date -u +%s)" '
+      {version:1,event_id:("app-host-set:"+$host+":"+$id+":"+$value+":"+$stamp),event_type:"register",
+       provider:"codex",provider_task_id:$id,host_id:$host,
+       source:"cctrl-app-launch",source_instance_id:$id,source_sequence:null,source_cursor:null,
+       expected_record_digest:$digest,observed_at:$observed,
+       payload:{authority_class:"authoritative",
+         record:{schema_version:2,provider:"codex",provider_task_id:$id,host_id:$host},
+         set:{app_host:$value}}}
+    ' > "$event_file" || { rm -f "$event_file"; return 1; }
+    result="$(_task_registry_apply_event "$record_key" "$event_file")" || result=""
+    rm -f "$event_file"
+    case "$(jq -r '.status // empty' <<< "$result" 2>/dev/null)" in applied|duplicate) return 0 ;; *) return 1 ;; esac
+}
+
+# Archive fix (d), Matthew 2026-12-04: delivery found the chat archived in the Codex
+# state db, so the registry lifecycle reads archived too. One observe event through the
+# supported writer, no owner fields; the fixed event id makes a repeat a duplicate, and
+# a record that already reads archived is left alone. No record: nothing to mark.
+_task_mark_codex_archived() {
+    local provider_task_id="$1" reason="${2:-the Codex state db marks the chat archived}" host_id record_file record_key event_file result
+    [[ "$provider_task_id" =~ ^[A-Za-z0-9_-]{1,160}$ ]] || return 1
+    host_id="$(_cctrl_host_id)" || return 1
+    record_file="$(_task_record_file codex "$host_id" "$provider_task_id")" || return 1
+    [[ -f "$record_file" && ! -L "$record_file" ]] || return 0
+    [[ "$(jq -r '.lifecycle_state // empty' "$record_file" 2>/dev/null)" == archived ]] && return 0
+    record_key="${record_file##*/}"; record_key="${record_key%.json}"
+    event_file="$(mktemp "$SESSION_METADATA_DIR/.task-event.XXXXXX")" || return 1
+    jq -n --arg id "$provider_task_id" --arg host "$host_id" --arg reason "$reason" \
+        --arg observed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '
+      {version:1,event_id:("codex-archived:"+$host+":"+$id),event_type:"observe",
+       provider:"codex",provider_task_id:$id,host_id:$host,
+       source:"cctrl-peer-delivery",source_instance_id:$id,source_sequence:null,source_cursor:null,
+       expected_record_digest:null,observed_at:$observed,
+       payload:{authority_class:"authoritative",lifecycle_state:"archived",
+         lifecycle_event:"codex-archived-observed",reason:$reason}}
+    ' > "$event_file" || { rm -f "$event_file"; return 1; }
+    result="$(_task_registry_apply_event "$record_key" "$event_file")" || result=""
+    rm -f "$event_file"
+    case "$(jq -r '.status // empty' <<< "$result" 2>/dev/null)" in applied|duplicate) return 0 ;; *) return 1 ;; esac
 }
 
 _app_owned_target_dir() {
@@ -3764,10 +3821,12 @@ _launch_app_owned_codex() {
     local json=false profile="" profile_explicit=false target="" message="" message_set=false
     local cli_model="" cli_effort="" cli_sandbox="" cli_approval="" yolo=false yolo_explicit=false
     local agent="${CCTRL_AGENT:-codex}" arg pf="" profile_model="" profile_effort="" profile_sandbox="" profile_approval=""
+    local app_hosted=false
     while [[ $# -gt 0 ]]; do
         arg="$1"
         case "$arg" in
             --app-owned|--no-input) shift ;;
+            --app-hosted) app_hosted=true; shift ;;
             --mcp)
                 [[ $# -ge 2 ]] || { echo "--mcp needs a value" >&2; return 64; }
                 # Plan 106 P2: lean MCP is for terminal-owned launches only.
@@ -3848,7 +3907,11 @@ _launch_app_owned_codex() {
     _cctrl_data_mkdir "$receipt_dir" || return 1
     chmod 700 "$receipt_dir" 2>/dev/null || return 1
     receipt_file="$(umask 077; mktemp "$receipt_dir/receipt.XXXXXX")" || return 1
-    local -a adapter=(python3 "$SCRIPT_DIR/lib/codex_app_server.py" launch --cwd "$cwd" --receipt-file "$receipt_file")
+    # Plan 123 P2: --app-hosted creates the chat in the daemon and hands it to the desktop
+    # app on the same connection (bootstrap turn, unsubscribe, queue, wake); never resumes.
+    local adapter_cmd=launch
+    $app_hosted && adapter_cmd=handoff
+    local -a adapter=(python3 "$SCRIPT_DIR/lib/codex_app_server.py" "$adapter_cmd" --cwd "$cwd" --receipt-file "$receipt_file")
     [[ -n "$model" ]] && adapter+=(--model "$model")
     [[ -n "$effort" ]] && adapter+=(--reasoning-effort "$effort")
     [[ -n "$sandbox" ]] && adapter+=(--sandbox "$sandbox")
@@ -3865,8 +3928,45 @@ _launch_app_owned_codex() {
     if [[ -z "$provider_task_id" || "$(jq -r '.launch_receipt_persisted // false' <<< "$adapter_out" 2>/dev/null)" != true ]]; then
         rm -f "$receipt_file"
     fi
+    local handoff="" app_host_value=daemon handoff_reason="" next_step=""
+    if $app_hosted; then
+        handoff="$(jq -r '.handoff // empty' <<< "$adapter_out" 2>/dev/null || true)"
+        app_host_value="$(jq -r '.app_host // empty' <<< "$adapter_out" 2>/dev/null || true)"
+        case "$handoff" in
+            confirmed|unconfirmed|app-not-running|bootstrap-failed|release-timeout|not-requested|archived|foreign-writer) ;;
+            *) handoff=unconfirmed; handoff_reason="the adapter reported no handoff result" ;;
+        esac
+        # Fail closed: anything but an explicit daemon keeps the daemon from resuming the chat.
+        [[ "$app_host_value" == daemon ]] || app_host_value=desktop
+        if [[ "$handoff" == confirmed && -n "$provider_task_id" ]]; then
+            # The lock says the app holds the chat; also make sure no cctrl tmux session or
+            # Codex process names it (a second writer the lock check could miss).
+            if _codex_thread_has_live_tmux_owner "$provider_task_id"; then
+                handoff=unconfirmed; handoff_reason="a cctrl tmux session also owns this chat"
+            elif _codex_thread_has_live_process "$provider_task_id"; then
+                handoff=unconfirmed; handoff_reason="a Codex process names this chat in its arguments"
+            fi
+        fi
+        [[ -n "$handoff_reason" ]] || handoff_reason="$(jq -r '.reason // empty' <<< "$adapter_out" 2>/dev/null || true)"
+        case "$handoff" in
+            unconfirmed) next_step="Do not re-run start. Run: cctrl session wake-app $provider_task_id" ;;
+            app-not-running) next_step="Open the ChatGPT desktop app, then run: cctrl session wake-app $provider_task_id" ;;
+            release-timeout|bootstrap-failed) next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls" ;;
+        esac
+    fi
     if [[ -n "$provider_task_id" ]]; then
-        if _task_register_app_owned_launch "$provider_task_id" "$cwd"; then persisted=true; else persisted=false; (( rc == 0 )) && rc=74; fi
+        if _task_register_app_owned_launch "$provider_task_id" "$cwd" "$app_host_value"; then persisted=true; else persisted=false; (( rc == 0 )) && rc=74; fi
+        # An existing record (re-registration) keeps its old app_host; set it explicitly.
+        if [[ "$persisted" == true ]] && $app_hosted && ! _task_set_app_host "$provider_task_id" "$app_host_value"; then
+            persisted=false; (( rc == 0 )) && rc=74
+        fi
+    fi
+    if $app_hosted && (( rc == 0 )); then
+        case "$handoff" in
+            confirmed) ;;
+            archived|foreign-writer) rc=65 ;;
+            *) rc=75 ;;
+        esac
     fi
     if [[ "$persisted" == false ]]; then
         if [[ "$host_label" == local ]]; then recovery="cctrl session recover-app-owned $provider_task_id"; else recovery="cctrl --host $host_label session recover-app-owned $provider_task_id"; fi
@@ -3881,8 +3981,17 @@ _launch_app_owned_codex() {
       . + {partial:$partial,host_id:$host_id,host:$host,owner:$owner,runtime:$runtime,registry_persisted:(if $persisted=="true" then true elif $persisted=="false" then false else "unknown" end),
            recovery_command:(if $recovery=="" then null else $recovery end),open_hint:$hint,error:(if (.errors|length)>0 then .errors[0].reason else null end)}
     ' --arg owner "$owner" --arg runtime "$runtime" <<< "$adapter_out")"
+    if $app_hosted; then
+        result="$(jq -c --arg handoff "$handoff" --arg app_host "$app_host_value" --arg reason "$handoff_reason" --arg next "$next_step" '
+          . + {app_hosted:true,handoff:$handoff,app_host:$app_host,
+               handoff_reason:(if $reason=="" then null else $reason end),
+               next_step:(if $next=="" then null else $next end),
+               wake:(.wake // null),queue:(.queue // null),confirm:(.confirm // null)}
+        ' <<< "$result")"
+    fi
     if $json; then printf '%s\n' "$result" | jq .; else
-        jq -r '"Task creation: \(.task_creation_outcome)\nTask id: \(.provider_task_id // "unknown")\nHost: \(.host)\nOwner/runtime: \(.owner)/\(.runtime)\nFirst turn: \(.turn_outcome)\nRegistry persisted: \(.registry_persisted)\n\(.open_hint)" + (if .recovery_command then "\nRecovery: \(.recovery_command)" else "" end)' <<< "$result"
+        jq -r '"Task creation: \(.task_creation_outcome)\nTask id: \(.provider_task_id // "unknown")\nHost: \(.host)\nOwner/runtime: \(.owner)/\(.runtime)\nFirst turn: \(.turn_outcome)\nRegistry persisted: \(.registry_persisted)\n\(.open_hint)" + (if .recovery_command then "\nRecovery: \(.recovery_command)" else "" end)
+          + (if .app_hosted then "\nHandoff to the desktop app: \(.handoff) (app_host: \(.app_host))" + (if .handoff_reason then "\nReason: \(.handoff_reason)" else "" end) + (if .next_step then "\nNext: \(.next_step)" else "" end) else "" end)' <<< "$result"
     fi
     return "$rc"
 }
@@ -10028,10 +10137,22 @@ _peer_app_host_for_thread() {
 }
 
 _peer_app_owned_verify() {
+    # Extra arguments go to the helper (archive fix (c): --dry-run in place of --verify-only).
+    # PEER_APP_VERIFY_OUT holds the helper's JSON (archive fix (b): callers show its real error);
+    # PEER_APP_VERIFY_ARCHIVED is true when the record or the Codex state db says archived.
     local thread_id="$1" cwd="$2" record host_id app_host
+    shift 2
+    local -a mode=(--verify-only)
+    (( $# )) && mode=("$@")
+    PEER_APP_VERIFY_OUT=""; PEER_APP_VERIFY_ARCHIVED=false
     host_id="$(_cctrl_host_id)" || return 1
     record="$(_task_record_file codex "$host_id" "$thread_id")" || return 1
     [[ -f "$record" ]] || return 1
+    if [[ "$(jq -r '.lifecycle_state // empty' "$record" 2>/dev/null)" == archived ]]; then
+        PEER_APP_VERIFY_ARCHIVED=true
+        PEER_APP_VERIFY_OUT='{"status":"failed","reason":"thread is archived","archived":true,"source":"cctrl registry"}'
+        return 1
+    fi
     jq -e --arg id "$thread_id" --arg cwd "$cwd" '
         .provider_task_id == $id and .control_owner == "app" and
         .execution_runtime == "app-server" and .cwd == $cwd and
@@ -10041,8 +10162,18 @@ _peer_app_owned_verify() {
     # Any chat not tagged app_host: daemon (desktop, untagged, no record) is checked
     # without the daemon loaded-thread test: the helper reads it (no turns, no resume)
     # and passes when the app holds it or nobody does; a CLI or tmux holder fails.
-    python3 "$SCRIPT_DIR/lib/codex_peer_delivery.py" --thread-id "$thread_id" \
-        --expected-cwd "$cwd" --app-owned --verify-only --app-host "$app_host" >/dev/null
+    local rc=0
+    PEER_APP_VERIFY_OUT="$(python3 "$SCRIPT_DIR/lib/codex_peer_delivery.py" --thread-id "$thread_id" \
+        --expected-cwd "$cwd" --app-owned "${mode[@]}" --app-host "$app_host")" || rc=$?
+    [[ "$(jq -r '.archived // false' <<< "$PEER_APP_VERIFY_OUT" 2>/dev/null)" == true ]] && PEER_APP_VERIFY_ARCHIVED=true
+    return "$rc"
+}
+
+# Archive fix (b): the helper's structured error (phase names the RPC method) for the result JSON.
+_peer_app_error_from() {
+    jq -c 'if (.error | type) == "object" then .error
+           elif (.reason // "") != "" then {reason: .reason}
+           else empty end' <<< "$1" 2>/dev/null || true
 }
 
 _peer_sender_binding_mismatch() {
@@ -12083,6 +12214,7 @@ _peer_delivery_result_json() {
       --arg socket_skipped "${PEER_SOCKET_SKIP_REASON:-}" \
       --arg ring_rings "${PEER_DELIVER_RING_RINGS:-}" \
       --arg ring_max "${PEER_DELIVER_RING_MAX:-}" \
+      --arg error "${PEER_DELIVER_ERROR:-}" \
       '{
         peer: $peer,
         status: $status,
@@ -12096,7 +12228,8 @@ _peer_delivery_result_json() {
       + (if $nudge != "" then {nudge: $nudge} else {} end)
       + (if $message_id != "" then {message_id: $message_id} else {} end)
       + (if $socket_skipped != "" then {socket_skipped_reason: $socket_skipped} else {} end)
-      + (if $ring_max != "" then {ring_cap: {rings_last_hour: ($ring_rings | tonumber), max_rings_per_hour: ($ring_max | tonumber)}} else {} end)'
+      + (if $ring_max != "" then {ring_cap: {rings_last_hour: ($ring_rings | tonumber), max_rings_per_hour: ($ring_max | tonumber)}} else {} end)
+      + (if $error != "" then {error: (try ($error | fromjson) catch {reason: $error})} else {} end)'
 }
 
 _peer_print_delivery_human() {
@@ -12143,6 +12276,12 @@ _peer_app_deliver_locked() {
     PEER_DELIVER_TARGET="$thread"
     if ! _peer_app_owned_verify "$thread" "$cwd"; then
         PEER_DELIVER_STATUS=failed; PEER_DELIVER_REASON=app-ownership-unverified
+        PEER_DELIVER_ERROR="$(_peer_app_error_from "$PEER_APP_VERIFY_OUT")"
+        if [[ "$PEER_APP_VERIFY_ARCHIVED" == true ]]; then
+            # Archive fix (a)/(d): say so plainly and record it, never resume or queue.
+            PEER_DELIVER_REASON="thread is archived"
+            _task_mark_codex_archived "$thread" "peer delivery found the chat archived" || true
+        fi
         _peer_delivery_result_json; return 1
     fi
     # Reuse a durable in-flight attempt after an uncertain request. The helper
@@ -12166,6 +12305,11 @@ _peer_app_deliver_locked() {
     status="$(jq -r '.status // "ambiguous"' <<< "$out" 2>/dev/null || true)"
     case "$status" in accepted|queued-app|deferred|ambiguous|failed) ;; *) status=ambiguous ;; esac
     PEER_DELIVER_REASON="$(jq -r '.reason // empty' <<< "$out" 2>/dev/null || true)"
+    # Archive fix (b): keep the helper's real error (its phase names the RPC method).
+    PEER_DELIVER_ERROR="$(jq -c '.error // empty | select(type == "object")' <<< "$out" 2>/dev/null || true)"
+    if [[ "$(jq -r '.archived // false' <<< "$out" 2>/dev/null)" == true ]]; then
+        _task_mark_codex_archived "$thread" "peer delivery found the chat archived" || true
+    fi
     now="$(_peer_now_utc)"
     if [[ "$status" == accepted || "$status" == queued-app ]]; then
         # queued-app (plan 123 P1b): the nudge was put in the chat's own Codex queue because the daemon does
@@ -12224,6 +12368,7 @@ _peer_deliver_one_locked() {
     PEER_DELIVER_TARGET=""
     PEER_DELIVER_REASON=""
     PEER_DELIVER_NUDGE=""
+    PEER_DELIVER_ERROR=""
     PEER_DELIVER_MESSAGE_ID="$inline_id"
     PEER_DELIVER_DRY_RUN="$dry_run"
     PEER_DELIVER_INLINE=false
@@ -12389,6 +12534,19 @@ _peer_deliver_one_locked() {
     fi
 
     if [[ "$dry_run" == "true" ]]; then
+        if jq -e '(.capabilities // []) | index("app-server") != null' <<< "$peer_json" >/dev/null; then
+            # Archive fix (c): run the helper's own checks (owner, archived, lock) in dry-run mode.
+            # It never connects to write and nothing is recorded.
+            PEER_DELIVER_TARGET="$(jq -r '.provider_task_id // empty' <<< "$peer_json")"
+            if ! _peer_app_owned_verify "$PEER_DELIVER_TARGET" "$(jq -r '.dir // empty' <<< "$peer_json")" --dry-run; then
+                PEER_DELIVER_STATUS=failed; PEER_DELIVER_REASON=app-ownership-unverified
+                [[ "$PEER_APP_VERIFY_ARCHIVED" == true ]] && PEER_DELIVER_REASON="thread is archived"
+                PEER_DELIVER_ERROR="$(_peer_app_error_from "$PEER_APP_VERIFY_OUT")"
+                _peer_delivery_result_json
+                return 1
+            fi
+            PEER_DELIVER_REASON="$(jq -r '.reason // empty' <<< "$PEER_APP_VERIFY_OUT" 2>/dev/null || true)"
+        fi
         PEER_DELIVER_STATUS="dry-run"
         PEER_DELIVER_SUBMITTED="$submit"
         _peer_delivery_result_json
@@ -16667,7 +16825,7 @@ cmd_session() {
     shift 2>/dev/null || true
     case "$action" in
         -h|--help|help)
-            echo "Usage: cctrl session <ls | app-ls | recover-app-owned | tag-daemon-hosted | archive | attest | mcp | reconcile-codex | release-to-app | doctor | backfill-ids | current | attach | say | prune | snapshot | restore | set-role | close | kill | stop-exact>"
+            echo "Usage: cctrl session <ls | app-ls | recover-app-owned | tag-daemon-hosted | wake-app | archive | attest | mcp | reconcile-codex | release-to-app | doctor | backfill-ids | current | attach | say | prune | snapshot | restore | set-role | close | kill | stop-exact>"
             echo ""
             echo "  cctrl session ls               List sessions (dir, agent/shell, model, state, rc)"
             echo "    --json                       Machine-readable output"
@@ -16680,6 +16838,9 @@ cmd_session() {
             echo "                                 One-off (plan 123 P1b): mark as app_host: daemon the Codex records cctrl"
             echo "                                 provably started on the daemon. Dry run unless --apply. Skips chats"
             echo "                                 released to the app, held by the app, or without an --app-owned receipt"
+            echo "  cctrl session wake-app <provider-task-id> [--json]"
+            echo "                                 Wake the running desktop app for an --app-hosted chat and confirm it"
+            echo "                                 took the chat. Never launches the app, never resumes on the daemon"
             echo "  cctrl session archive <name>   Archive a completed cctrl Codex task"
             echo "  cctrl session recover-terminal-identity --launch-id ID [--dry-run|--apply] [--json]"
             echo "                                 Prove/recover a provisional Codex terminal receipt"
@@ -16757,6 +16918,7 @@ cmd_session() {
         app-ls|apps|app-list) _session_app_list "$@" ;;
         recover-app-owned) _session_recover_app_owned "$@" ;;
         tag-daemon-hosted) _session_tag_daemon_hosted "$@" ;;
+        wake-app) _session_wake_app "$@" ;;
         archive) _session_archive_codex_task "$@" ;;
         attest) _session_attest "$@" ;;
         recover-terminal-identity) _session_recover_terminal_identity "$@" ;;
@@ -19222,6 +19384,56 @@ cmd_task() {
     esac
 }
 
+_session_wake_app() {
+    # Plan 123 P2 steps 4 and 5 for an existing app-hosted chat: wake the RUNNING desktop
+    # app and confirm it took the chat. Never launches the app; never runs thread/resume.
+    local provider_task_id="" json=false out rc=0 handoff reason
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json=true ;;
+            -h|--help|help)
+                echo "Usage: cctrl session wake-app <provider-task-id> [--json]"
+                echo "  Wake the running desktop app for an app-hosted Codex chat and confirm it took the chat."
+                echo "  Exit 0 only when confirmed. Archived chats are refused. The app is never launched."
+                return 0 ;;
+            -*) echo "Unknown wake-app argument: $1" >&2; return 64 ;;
+            *) [[ -z "$provider_task_id" ]] || { echo "wake-app takes one provider task id" >&2; return 64; }; provider_task_id="$1" ;;
+        esac
+        shift
+    done
+    [[ "$provider_task_id" =~ ^[A-Za-z0-9_-]{1,160}$ ]] || { echo "Usage: cctrl session wake-app <provider-task-id> [--json]" >&2; return 64; }
+    out="$(python3 "$SCRIPT_DIR/lib/codex_handoff.py" wake-app "$provider_task_id")" || rc=$?
+    jq -e 'type == "object"' <<< "$out" >/dev/null 2>&1 || out="$(jq -nc --arg id "$provider_task_id" '{schema_version:1,provider_task_id:$id,handoff:"unconfirmed",reason:"the wake helper produced no result"}')"
+    handoff="$(jq -r '.handoff // "unconfirmed"' <<< "$out")"
+    if [[ "$handoff" == confirmed ]]; then
+        if _codex_thread_has_live_tmux_owner "$provider_task_id"; then
+            handoff=unconfirmed; out="$(jq -c '. + {handoff:"unconfirmed",reason:"a cctrl tmux session also owns this chat"}' <<< "$out")"
+        elif _codex_thread_has_live_process "$provider_task_id"; then
+            handoff=unconfirmed; out="$(jq -c '. + {handoff:"unconfirmed",reason:"a Codex process names this chat in its arguments"}' <<< "$out")"
+        fi
+    fi
+    case "$handoff" in
+        archived) _task_mark_codex_archived "$provider_task_id" "wake-app found the chat archived in the Codex state db" || true ;;
+        confirmed|unconfirmed|app-not-running|foreign-writer)
+            # The chat belongs to the desktop app from here: the daemon never resumes it.
+            if _task_set_app_host "$provider_task_id" desktop; then
+                out="$(jq -c '. + {app_host:"desktop"}' <<< "$out")"
+            else
+                out="$(jq -c '. + {app_host:null,registry_note:"no cctrl record for this chat, or the registry write failed"}' <<< "$out")"
+            fi ;;
+    esac
+    case "$handoff" in
+        confirmed) rc=0 ;;
+        archived|foreign-writer) rc=65 ;;
+        *) rc=75 ;;
+    esac
+    if $json; then printf '%s\n' "$out" | jq .; else
+        reason="$(jq -r '.reason // empty' <<< "$out")"
+        echo "Wake desktop app for $provider_task_id: $handoff${reason:+ ($reason)}"
+    fi
+    return "$rc"
+}
+
 _session_recover_app_owned() {
     local provider_task_id="${1:-}" json=false out rc=0 cwd="" receipt=""
     [[ -n "$provider_task_id" ]] || { echo "Usage: cctrl session recover-app-owned <provider-task-id> [--json]" >&2; return 64; }
@@ -19241,7 +19453,10 @@ _session_recover_app_owned() {
         out="$(python3 "$SCRIPT_DIR/lib/codex_app_server.py" recover "$provider_task_id" --expected-cwd "$cwd")" || rc=$?
     fi
     if (( rc == 0 )) && [[ "$(jq -r '.verified // false' <<< "$out" 2>/dev/null)" == true ]]; then
-        if ! _task_register_app_owned_launch "$provider_task_id" "$cwd"; then
+        # Plan 123 P2: a chat started with --app-hosted belongs to the desktop app.
+        local recovered_host=daemon
+        [[ "$(jq -r '.app_hosted // false' "$receipt" 2>/dev/null)" == true ]] && recovered_host=desktop
+        if ! _task_register_app_owned_launch "$provider_task_id" "$cwd" "$recovered_host"; then
             rc=74
             out="$(jq -c '. + {registry_persisted:false,error:"registry persistence failed"}' <<< "$out")"
         else
@@ -25607,6 +25822,8 @@ cmd_help() {
     echo "    --agent claude|codex      Select runtime (default: $(_default_agent_label))"
     echo "    --profile NAME            Use a profile's model + env for this launch only"
     echo "    --app-owned              Create a Codex task through App Server and exit (no tmux writer)"
+    echo "    --app-hosted             Like --app-owned, then hand the chat to the running desktop app"
+    echo "                             (bootstrap turn, release, queue -m, wake; never launches the app)"
     echo "    --reasoning-effort LEVEL Codex effort: none|minimal|low|medium|high|xhigh|max|ultra"
     echo "    --foreground, --no-tmux   Launch directly without tmux"
     echo "    -d, --detach              Start a detached tmux session and return"
@@ -25632,6 +25849,9 @@ cmd_help() {
     echo "                              Extra flags are appended to the selected agent"
     echo "  cctrl start -d <dir|@name>  Detached session; reattach after SSH disconnect"
     echo "  cctrl start --agent codex --app-owned [dir|@name] [-m TEXT] [--json]"
+    echo "  cctrl start --agent codex --app-hosted [dir|@name] [-m TEXT] [--json]"
+    echo "                              Exit 0 only when the desktop app took the chat. Otherwise do not"
+    echo "                              re-run start: run cctrl session wake-app <id>"
     echo "  cctrl launch-to-app <dir|@name> [start options]"
     echo "                              Bootstrap in an exact cctrl/Codex terminal owner,"
     echo "                              then verify and release the same provider task to app"

@@ -1,5 +1,6 @@
 import json
 import io
+import sqlite3
 from contextlib import redirect_stdout
 import os
 from pathlib import Path
@@ -49,9 +50,40 @@ class DeliveryTests(unittest.TestCase):
         self.client.thread['status']={'type':'active','activeFlags':['waitingOnApproval','waitingOnUserInput']}
         self.assertEqual('deferred', self.run_delivery()['status'])
         self.client.thread['status']={'type':'idle'}
-        self.client.thread['archived']=True
-        self.assertEqual('failed', self.run_delivery()['status'])
+        # The Codex Thread object has no archived field: the rollout path is the fallback source.
+        self.client.thread['path']='/codex/archived_sessions/2026/rollout-thread.jsonl'
+        result=self.run_delivery()
+        self.assertEqual(('failed','thread is archived',True), (result['status'],result['reason'],result['archived']))
         self.assertEqual([],self.client.calls)
+        self.assertFalse(self.receipt.exists())
+    def state_db(self, archived):
+        con=sqlite3.connect(Path(self.tmp.name)/'state_5.sqlite')
+        con.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)')
+        con.execute('INSERT INTO threads (id, archived) VALUES (?, ?)', ('thread', int(archived)))
+        con.commit(); con.close()
+    def test_state_db_archived_refused_before_any_read_or_mutation(self):
+        # Archive fix (a): the state db says archived, so nothing is read, resumed or queued, in any mode.
+        self.state_db(True)
+        reads=[]
+        original=self.client.thread_read
+        self.client.thread_read=lambda *a,**k: (reads.append(a), original(*a,**k))[1]
+        for kind in ('notLoaded','idle'):
+            self.client.thread['status']={'type':kind}
+            for mode in ({}, {'dry_run':True}, {'verify_only':True}, {'app_host':'desktop'}):
+                result=self.run_delivery(codex_home=self.tmp.name, **mode)
+                self.assertEqual(('failed','thread is archived'), (result['status'],result['reason']), mode)
+        self.assertEqual([], self.client.calls)
+        self.assertEqual([], reads)
+        self.assertFalse(self.receipt.exists())
+    def test_state_db_not_archived_delivers(self):
+        self.state_db(False)
+        self.client.thread['status']={'type':'notLoaded'}
+        self.assertEqual('accepted', self.run_delivery(codex_home=self.tmp.name)['status'])
+    def test_old_dead_archived_field_is_not_the_check(self):
+        # The removed check read thread['archived'], a field Codex never sends; the state db decides.
+        self.state_db(False)
+        self.client.thread['archived']=True
+        self.assertEqual('accepted', self.run_delivery(codex_home=self.tmp.name)['status'])
     def test_dry_run_does_not_resume_or_write(self):
         self.client.thread['status']={'type':'notLoaded'}
         self.assertEqual('deferred',self.run_delivery(dry_run=True)['status'])
@@ -166,6 +198,65 @@ class CleanupTests(unittest.TestCase):
             result=json.loads(output.getvalue())
             self.assertEqual(outcome,result['status'])
             self.assertEqual('overall-operation',result['cleanup_error']['phase'])
+
+class MainDryRunTests(unittest.TestCase):
+    """Archive fix (c): --dry-run runs the helper's own checks without body or receipt files."""
+    class Client:
+        home='/tmp/codex'
+        def __init__(self,*args,**kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self,*args): return False
+        def initialize(self): return {'codexHome':self.home,'userAgent':'codex/1.2.3'}
+    def run_main(self, deliver_result):
+        args=['helper','--thread-id','thread','--expected-cwd','/tmp/project','--dry-run','--app-owned','--app-host','desktop']
+        output=io.StringIO()
+        seen={}
+        def fake_deliver(client, **kwargs):
+            seen.update(kwargs); return deliver_result
+        with patch.object(sys,'argv',args), patch('codex_peer_delivery.discover_runtime',return_value=Runtime('/fake','fake','1.2.3')), \
+             patch('codex_peer_delivery.AppServerClient',self.Client), patch('codex_peer_delivery.deliver',fake_deliver), redirect_stdout(output):
+            code=main()
+        return code, json.loads(output.getvalue()), seen
+    def test_dry_run_needs_no_body_or_receipt_and_reports_dry_run(self):
+        code,result,seen=self.run_main({'status':'deferred','reason':'dry run; ready to queue for the desktop app'})
+        self.assertEqual((0,'dry-run'),(code,result['status']))
+        self.assertTrue(seen['dry_run'])
+        self.assertIsNone(seen['receipt_file'])
+    def test_dry_run_archived_says_archived(self):
+        code,result,_=self.run_main({'status':'failed','reason':'thread is archived','archived':True})
+        self.assertEqual((1,'failed','thread is archived'),(code,result['status'],result['reason']))
+    def test_dry_run_against_state_db_archived(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            con=sqlite3.connect(Path(tmp)/'state_5.sqlite')
+            con.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)')
+            con.execute("INSERT INTO threads VALUES ('thread', 1)"); con.commit(); con.close()
+            class Client(self.Client):
+                home=tmp
+                def thread_read(self,*a,**k): raise AssertionError('no read after archived')
+                def request(self,*a,**k): raise AssertionError('no request after archived')
+            args=['helper','--thread-id','thread','--expected-cwd','/tmp/project','--dry-run','--app-owned','--app-host','desktop']
+            output=io.StringIO()
+            with patch.object(sys,'argv',args), patch('codex_peer_delivery.discover_runtime',return_value=Runtime('/fake','fake','1.2.3')), \
+                 patch('codex_peer_delivery.AppServerClient',Client), redirect_stdout(output):
+                self.assertEqual(1,main())
+            self.assertEqual('thread is archived', json.loads(output.getvalue())['reason'])
+
+class RequestPhaseTests(unittest.TestCase):
+    """Archive fix (b): the error phase and reason name the RPC method."""
+    def test_rpc_error_names_method(self):
+        import codex_app_server as cas
+        client=cas.AppServerClient.__new__(cas.AppServerClient)
+        client._next_id=1
+        def send(message, **kw): client.sent=kw['phase']
+        def wait(request_id, **kw):
+            raise cas.AdapterError(cas.EXIT_SERVER_ERROR, kw['phase'], 'x', details={'code':-32600,'message':'thread not found'})
+        client._send=send; client._wait_for_response=wait
+        client.timeouts=cas.Timeouts()
+        client.initialized=True
+        with self.assertRaises(cas.AdapterError) as caught:
+            client.request('thread/resume', {'threadId':'t'})
+        self.assertEqual('request:thread/resume', caught.exception.phase)
+        self.assertEqual('request:thread/resume', client.sent)
 
 class RuntimeTests(unittest.TestCase):
     def test_managed_current_precedes_path(self):

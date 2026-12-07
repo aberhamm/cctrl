@@ -64,9 +64,28 @@ def checked_thread(response, thread_id, cwd):
         raise ValueError('thread/read returned a different or malformed thread')
     if not isinstance(thread.get('cwd'), str) or os.path.realpath(thread['cwd']) != os.path.realpath(cwd):
         raise ValueError('thread cwd does not match registered peer')
-    if thread.get('archived') is True:
-        raise ValueError('thread is archived')
+    # The Codex Thread object has no `archived` field; the archive check is archived_state().
     return thread
+
+
+ARCHIVED_REASON = 'thread is archived'
+
+
+def archived_state(thread_id, path, codex_home):
+    """True / False / None (unknown) from the Codex state db (read-only), else the rollout path.
+
+    Archive fix (a), Matthew 2026-12-04: the same source bridge_codex uses. Imported
+    lazily: bridge_codex imports codex_app_server and app_host.
+    """
+    try:
+        import bridge_codex
+        return bridge_codex._archived(thread_id, path, codex_home)
+    except Exception:
+        return None
+
+
+def archived_result():
+    return {'status': 'failed', 'reason': ARCHIVED_REASON, 'archived': True}
 
 
 def marker_present(value, marker):
@@ -110,6 +129,10 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
         if codex_home is not None:
             if not isinstance(codex_home, str) or not os.path.isabs(codex_home):
                 raise ValueError('connected server returned invalid codexHome')
+            # Archive fix (a): an archived chat is refused before any lock check, read,
+            # resume or queue, in every mode (delivery, dry run, verify).
+            if archived_state(thread_id, None, codex_home) is True:
+                return archived_result()
             lock = Path(codex_home) / 'thread-writer-locks' / (thread_id + '.lock')
             if app_host != 'daemon':
                 # Any chat the daemon does not host (desktop, untagged, no record) is the desktop app's
@@ -147,6 +170,9 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
                 if not found:
                     raise ValueError('writer lock belongs to a thread not loaded by connected desktop server')
         thread = checked_thread(client.thread_read(thread_id, include_turns=False), thread_id, cwd)
+        # Second look with the rollout path thread/read reports (covers a state db that cannot be read).
+        if archived_state(thread_id, thread.get('path'), codex_home) is True:
+            return archived_result()
         if old and old.get('outcome') == 'accepted' and isinstance(old.get('turn_id'), str) and old['turn_id']:
             return {'status': 'accepted', 'turn_id': old['turn_id'], 'reason': 'previous submission receipt confirmed'}
         if old and old.get('outcome') in {'submitted', 'ambiguous', 'accepted', 'queued'}:
@@ -240,7 +266,7 @@ def main():
     result = None
     try:
         with operation_deadline(args.overall_timeout):
-            if not args.verify_only and (not args.body_file or not args.receipt_file):
+            if not args.verify_only and not args.dry_run and (not args.body_file or not args.receipt_file):
                 raise ValueError('--body-file and --receipt-file required for delivery')
             body = Path(args.body_file).read_text() if args.body_file else ''
             host_value = args.app_host or app_host_registry.read_app_host(args.thread_id)[0]
@@ -262,8 +288,11 @@ def main():
             result = {'status': 'failed', 'reason': str(exc)}
             if error_detail(exc) is not None:
                 result['error'] = error_detail(exc)
+    if args.dry_run and result.get('status') == 'deferred' and str(result.get('reason', '')).startswith('dry run'):
+        # Archive fix (c): a dry run that passed every check (owner, archived, lock) says so.
+        result = {**result, 'status': 'dry-run'}
     print(json.dumps(result))
-    return 0 if result['status'] in {'accepted', 'verified', 'deferred', 'ambiguous', 'queued-app'} else 1
+    return 0 if result['status'] in {'accepted', 'verified', 'deferred', 'ambiguous', 'queued-app', 'dry-run'} else 1
 
 if __name__ == '__main__':
     sys.exit(main())

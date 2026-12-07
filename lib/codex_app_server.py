@@ -678,10 +678,14 @@ class AppServerClient:
                 )
             if "error" in message:
                 error = message["error"]
+                method = phase.split(":", 1)[1] if phase.startswith("request:") else None
+                message_text = error.get("message") if isinstance(error, dict) else None
                 raise AdapterError(
                     EXIT_SERVER_ERROR,
                     phase,
-                    "App Server returned a JSON-RPC error",
+                    "App Server returned a JSON-RPC error"
+                    + (f" for {method}" if method else "")
+                    + (f": {message_text}" if isinstance(message_text, str) and message_text else ""),
                     details=error,
                 )
             return message.get("result")
@@ -704,15 +708,18 @@ class AppServerClient:
         if duration <= 0:
             raise AdapterError(EXIT_USAGE, "usage", "request timeout must be positive")
         deadline = time.monotonic() + duration
+        # The phase names the RPC method, so an error says which call failed
+        # (for example "request:thread/resume"), not just "request".
+        phase = f"request:{method}"
         self._send(
             {"id": request_id, "method": method, "params": dict(params or {})},
             deadline=deadline,
-            phase="request",
+            phase=phase,
             timeout_exit=EXIT_REQUEST_TIMEOUT,
         )
         return self._wait_for_response(
             request_id,
-            phase="request",
+            phase=phase,
             deadline=deadline,
             timeout_exit=EXIT_REQUEST_TIMEOUT,
         )
@@ -1076,7 +1083,7 @@ def _thread_cwd(value: Any) -> str | None:
     return next((item for item in candidates if isinstance(item, str) and item), None)
 
 
-def _write_launch_receipt(path: str, provider_task_id: str, cwd: str) -> None:
+def _write_launch_receipt(path: str, provider_task_id: str, cwd: str, *, app_hosted: bool = False) -> None:
     """Atomically persist the cctrl provenance needed for safe recovery."""
 
     target = Path(path)
@@ -1089,6 +1096,9 @@ def _write_launch_receipt(path: str, provider_task_id: str, cwd: str) -> None:
         "cwd": cwd,
         "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
+    if app_hosted:
+        # Plan 123 P2: recovery must never tag this chat app_host: daemon.
+        payload["app_hosted"] = True
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         os.fchmod(descriptor, 0o600)
@@ -1120,12 +1130,21 @@ def launch_report(
     approval_policy: str | None,
     message: str | None,
     receipt_file: str,
+    after_create: Callable[[Any, str], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Create one durable App Server thread and optionally start one turn.
 
     Requests are intentionally never retried.  Once a mutating request has
     been written, any transport/protocol failure is reported as ambiguous.
+
+    after_create (plan 123 P2, app-hosted start): called on the SAME connection
+    right after the thread exists and its receipt is persisted, with the
+    initialized client and the thread id; its dict is merged into the report.
+    It needs the experimental queue methods and a turn/start (the bootstrap
+    turn), and is never combined with message.
     """
+    if after_create is not None and message is not None:
+        raise ValueError("after_create and message are exclusive")
 
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -1138,7 +1157,7 @@ def launch_report(
     capabilities, capability_rc = capability_report(
         executable_override=executable_override, timeouts=timeouts
     )
-    required = ["thread/start"] + (["turn/start"] if message is not None else [])
+    required = ["thread/start"] + (["turn/start"] if message is not None or after_create is not None else [])
     unsupported = [method for method in required if not _method_supported(capabilities, method)]
     if capability_rc != 0 or unsupported:
         report["errors"] = list(capabilities.get("errors", []))
@@ -1160,7 +1179,7 @@ def launch_report(
             socket_path=os.environ.get("CCTRL_CODEX_APP_SERVER_SOCKET") or None,
             timeouts=timeouts,
         ) as client:
-            client.initialize()
+            client.initialize(experimental=after_create is not None)
             params: dict[str, Any] = {"cwd": cwd, "ephemeral": False}
             if model is not None:
                 params["model"] = model
@@ -1189,7 +1208,7 @@ def launch_report(
             report["task_creation_outcome"] = "created"
             report["provider_task_id"] = provider_task_id
             try:
-                _write_launch_receipt(receipt_file, provider_task_id, cwd)
+                _write_launch_receipt(receipt_file, provider_task_id, cwd, app_hosted=after_create is not None)
                 report["launch_receipt_persisted"] = True
             except Exception as exc:
                 report["errors"].append(
@@ -1215,6 +1234,8 @@ def launch_report(
                     report["turn_outcome"] = "unknown"
                     report["errors"].append(exc.as_dict())
                     return report, exc.exit_code
+            if after_create is not None:
+                report.update(after_create(client, provider_task_id))
         return report, 0
     except AdapterError as exc:
         report["errors"].append(exc.as_dict())
@@ -1372,13 +1393,27 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--message")
     launch.add_argument("--receipt-file", required=True, help=argparse.SUPPRESS)
     launch.add_argument("--codex", help=argparse.SUPPRESS)
+    handoff = subparsers.add_parser(
+        "handoff",
+        help="create one task in the daemon and hand it to the desktop app",
+        description="Plan 123 P2: create a durable task, run the bootstrap turn, release it, queue the first "
+        "message and wake the running desktop app, all on one connection. Never resumes.",
+    )
+    handoff.add_argument("--cwd", required=True)
+    handoff.add_argument("--model")
+    handoff.add_argument("--reasoning-effort")
+    handoff.add_argument("--sandbox", choices=("read-only", "workspace-write", "danger-full-access"))
+    handoff.add_argument("--approval-policy", choices=("untrusted", "on-request", "never"))
+    handoff.add_argument("--message")
+    handoff.add_argument("--receipt-file", required=True, help=argparse.SUPPRESS)
+    handoff.add_argument("--codex", help=argparse.SUPPRESS)
     recover = subparsers.add_parser(
         "recover", help="verify an app-owned task by exact provider id", description="Verify an exact App Server task before registry recovery."
     )
     recover.add_argument("provider_task_id")
     recover.add_argument("--expected-cwd", required=True, help=argparse.SUPPRESS)
     recover.add_argument("--codex", help=argparse.SUPPRESS)
-    for command in (launch, recover):
+    for command in (launch, handoff, recover):
         command.add_argument("--connect-timeout", type=_positive_float, default=os.environ.get("CCTRL_CODEX_CONNECT_TIMEOUT", "3"))
         command.add_argument("--handshake-timeout", type=_positive_float, default=os.environ.get("CCTRL_CODEX_HANDSHAKE_TIMEOUT", "5"))
         command.add_argument("--request-timeout", type=_positive_float, default=os.environ.get("CCTRL_CODEX_REQUEST_TIMEOUT", "15"))
@@ -1391,7 +1426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(raw_argv)
     except AdapterError as exc:
-        if raw_argv[:1] == ["launch"]:
+        if raw_argv[:1] in (["launch"], ["handoff"]):
             report = {
                 "schema_version": 1,
                 "task_creation_outcome": "not-attempted",
@@ -1454,14 +1489,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             for error in report["errors"]:
                 print(f"Error [{error['phase']}]: {error['reason']}", file=sys.stderr)
         return exit_code
-    if args.command in {"launch", "recover"}:
+    if args.command in {"launch", "handoff", "recover"}:
         timeouts = Timeouts(
             connect=args.connect_timeout,
             handshake=args.handshake_timeout,
             request=args.request_timeout,
             inactivity=args.inactivity_timeout,
         )
-        if args.command == "launch":
+        if args.command == "handoff":
+            import codex_handoff
+
+            report, exit_code = codex_handoff.handoff_report(
+                executable_override=args.codex or os.environ.get("CCTRL_CODEX_BIN") or None,
+                timeouts=timeouts,
+                cwd=args.cwd,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                sandbox=args.sandbox,
+                approval_policy=args.approval_policy,
+                message=args.message,
+                receipt_file=args.receipt_file,
+            )
+        elif args.command == "launch":
             report, exit_code = launch_report(
                 executable_override=args.codex or os.environ.get("CCTRL_CODEX_BIN") or None,
                 timeouts=timeouts,

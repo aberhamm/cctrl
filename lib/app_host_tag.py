@@ -52,6 +52,20 @@ def has_receipt(sessions_dir: str, thread_id: str) -> bool:
     return any(valid_receipt(path, thread_id) for path in sorted(glob.glob(os.path.join(receipts, "receipt.*"))))
 
 
+def app_hosted_receipt(sessions_dir: str, thread_id: str) -> bool:
+    """A `cctrl start --app-hosted` receipt (plan 123 P2): that chat belongs to the desktop app."""
+    receipts = os.path.join(sessions_dir, RECEIPT_DIR)
+    for path in sorted(glob.glob(os.path.join(receipts, "receipt.*"))):
+        if valid_receipt(path, thread_id):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    if json.load(handle).get("app_hosted") is True:
+                        return True
+            except (OSError, ValueError, AttributeError):
+                continue
+    return False
+
+
 def daemon_pids(run: app_host.Runner | None = None) -> list[int]:
     """PIDs of the shared daemon (read-only `ps`): commands run from an app-server-daemon package."""
     run = run or app_host._run
@@ -95,6 +109,8 @@ def decide(record: dict[str, Any], host_id: str, sessions_dir: str, codex_home: 
         return "skip", "release-to-app or launch-to-app handoff on the record"
     if not has_receipt(sessions_dir, thread_id):
         return "skip", "no cctrl --app-owned launch receipt"
+    if app_hosted_receipt(sessions_dir, thread_id):
+        return "skip", "started with --app-hosted: the chat belongs to the desktop app"
     missing = [prefix for prefix in ("app-register:", "app-launch:")
                if f"{prefix}{host_id}:{thread_id}" not in events]
     if missing:
