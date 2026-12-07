@@ -1973,9 +1973,12 @@ always submitted). One exception (plan 123 P3): `peer send`, `peer reply` and
 `peer deliver <peer>` to a local Codex app-server peer try delivery at once with
 no doorbell entry: a chat the daemon hosts (`app_host: daemon`) gets a turn
 directly, any other chat is queued and the running desktop app is woken (never
-launched, never resumed on the daemon). The sender check still applies, an
-archived chat is refused with `thread is archived`, and `peer deliver --all` and
-`peer watch` stay doorbell-gated.
+launched, never resumed on the daemon). This delivery ignores the doorbell
+entirely, so a doorbell switched off (`enabled: false`) does not stop it. MCP
+`say_peer` to such a peer is a send with delivery and delivers the same way as
+`send_message`; it is not doorbell-gated. The sender check (`enforce`) still
+applies to all of these, an archived chat is refused with `thread is archived`,
+and `peer deliver --all` and `peer watch` stay doorbell-gated.
 
 cctrl's raw socket frame claims no permission class, so a session in bypass
 mode would hold it behind an approval dialog. Since plan 114 the socket is used
@@ -2310,7 +2313,9 @@ Do not replay accepted, held or ambiguous native sends. Existing mailbox work st
 
 `say_peer` remains an explicit live-tmux operation with `to`, `body`, optional
 `submit` (default true), and `force_busy`. It preserves the existing readiness
-and push-eligibility guards. Use native routing or the durable fallback for
+and push-eligibility guards. To a Codex app-server peer it is a send with
+delivery instead (plan 123 P3): no doorbell entry is needed, and the sender
+check still applies. Use native routing or the durable fallback for
 ordinary agent messaging.
 
 `peer_overview` is the orientation entry point: one call returns your identity,

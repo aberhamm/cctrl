@@ -8488,6 +8488,8 @@ _peer_cmd_say() {
     local app_peer
     app_peer="$(_peer_resolve_json "$identity" 2>/dev/null || true)"
     if [[ -n "$app_peer" ]] && jq -e '(.capabilities // []) | index("app-server") != null' <<< "$app_peer" >/dev/null; then
+        # Plan 123 P3: this is a send with delivery, so MCP say_peer to an app peer delivers like
+        # send_message without a doorbell entry; the sender check in the push gate still applies.
         local queue_only=false flag app_sender="${CCTRL_PEER:-}"
         [[ -n "$app_sender" ]] || app_sender="$(_peer_self_identity 2>/dev/null || true)"
         if [[ -z "$app_sender" ]]; then
@@ -10258,10 +10260,14 @@ _peer_app_owned_verify() {
 }
 
 # Archive fix (b): the helper's structured error (phase names the RPC method) for the result JSON.
-# Plan 123 F6: the server's error detail is bounded (each string 500 chars; over 2000
-# chars in all, only the top-level scalar fields stay), so a huge reply cannot bloat the JSON.
+# Plan 123 F6: the server's error detail is bounded, so a huge reply cannot bloat the JSON.
+# Each string is cut to 500 chars. Over 2000 chars in all, only the top-level scalar fields
+# stay, added in order while the whole object stays within 2000 chars (a real total cap).
 _PEER_APP_ERROR_CAP='walk(if type == "string" and length > 500 then .[0:500] + "...[truncated]" else . end)
-    | if (tojson | length) > 2000 then (with_entries(select(.value | type != "object" and type != "array")) + {truncated: true}) else . end'
+    | if (tojson | length) > 2000 then
+        reduce (to_entries[] | select(.value | type != "object" and type != "array")) as $e ({truncated: true};
+            if ((. + {($e.key): $e.value}) | tojson | length) <= 2000 then . + {($e.key): $e.value} else . end)
+      else . end'
 _peer_app_error_from() {
     jq -c "if (.error | type) == \"object\" then .error
            elif (.reason // \"\") != \"\" then {reason: .reason}

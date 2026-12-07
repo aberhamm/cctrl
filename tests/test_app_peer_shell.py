@@ -244,19 +244,33 @@ APP_NOT_RUNNING = ('{"status":"skipped","reason":"app-not-running","detail":"the
                    'cctrl never starts it, so the message waits","opened":false}')
 
 
+REMOTE_B = r"""
+tmp="$(jq 'if has("peers") then .peers.b.host="elsewhere" else .b.host="elsewhere" end' "$PEERS_FILE")" && printf '%s' "$tmp" > "$PEERS_FILE"
+_peer_resolve_json b | jq -e '.host=="elsewhere"' >/dev/null || { echo "host not set" >&2; exit 50; }
+_peer_send_and_deliver_remote_checked() { echo "remote $*" >> "$PEER_DATA_DIR/remote-log"; PEER_SD_OUTCOME=sent-and-queued; PEER_SD_RC=0; return 0; }
+_peer_send_and_deliver_remote() { echo "remote-raw $*" >> "$PEER_DATA_DIR/remote-log"; return 0; }
+"""
+ENFORCE_BELL = r"""printf '%s' '{"enabled":false,"attestation":"enforce"}' > "$PEER_DATA_DIR/doorbell.json"
+"""
+
+
 class PlainSendToAppPeerTests(unittest.TestCase):
-    def run_code(self, code, env):
+    def run_raw(self, code, env, prelude=P3_PRELUDE):
         with tempfile.TemporaryDirectory(prefix='cctrl-app-p3-') as scratch:
             e = dict(os.environ, CCTRL_NO_MAIN='1', CCTRL_DATA_DIR=scratch,
                      CCTRL_SESSION_METADATA_DIR=scratch + '/sessions', CCTRL_CODEX_OPEN_BIN='/usr/bin/false',
                      WAKE_REQUESTED='{"status":"requested","opened":true}')
-            for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CCTRL_PEER'):
+            for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CCTRL_PEER',
+                        'PEER_PUSH_APP_DIRECT', 'CCTRL_SAY_REQUIRE_DOORBELL'):
                 e.pop(key, None)
             e.update(env)
-            result = subprocess.run(['bash', '-c', 'source "$1"; SCRIPT_DIR="$2"; ' + P3_PRELUDE + code,
+            result = subprocess.run(['bash', '-c', 'source "$1"; SCRIPT_DIR="$2"; ' + prelude + code,
                                      'test', str(ROOT / 'cctrl'), str(ROOT)], env=e, text=True, capture_output=True)
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
-        return json.loads(result.stdout)
+        return result
+
+    def run_code(self, code, env):
+        return json.loads(self.run_raw(code, env).stdout)
 
     def send(self, env, extra='', args='b --json'):
         got = self.run_code(extra + SEND_TAIL, {**env, 'SEND_ARGS': args})
@@ -336,6 +350,95 @@ class PlainSendToAppPeerTests(unittest.TestCase):
         self.assertEqual(('queued-only', 'recipient-not-doorbell-enabled'), (got['all'], got['all_reason']))
         self.assertEqual('nudged', got['one'])
         self.assertEqual(1, got['helper'].count('codex_peer_delivery.py'))
+
+
+    # P3 verify F1 (mutant M3/V1): an app peer on another host is never delivered locally.
+    def test_plain_send_to_a_remote_app_peer_runs_no_local_helper_and_is_not_promoted(self):
+        self.run_raw(REMOTE_B + r"""
+_peer_cmd_send b --from user --json -- hi > "$PEER_DATA_DIR/out" 2>"$PEER_DATA_DIR/err" || true
+[[ ! -s "$PEER_DATA_DIR/helper-args" ]] || { echo "local helper ran" >&2; exit 61; }
+[[ ! -s "$PEER_DATA_DIR/wake-args" ]] || { echo "local wake ran" >&2; exit 62; }
+[[ ! -s "$PEER_DATA_DIR/remote-log" ]] || { echo "plain send was promoted to a remote deliver" >&2; exit 63; }
+_peer_doorbell_send_defaults_deliver b && { echo "remote app peer defaults to deliver" >&2; exit 64; }
+exit 0
+""", {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP})
+
+    def test_named_deliver_to_a_remote_app_peer_runs_no_local_helper(self):
+        self.run_raw(REMOTE_B + r"""
+_peer_cmd_send b --no-deliver --from user --json -- hi >/dev/null 2>&1 || exit 60
+_peer_cmd_deliver b --json > "$PEER_DATA_DIR/out" 2>"$PEER_DATA_DIR/err" || true
+[[ ! -s "$PEER_DATA_DIR/helper-args" ]] || { echo "local helper ran: $(cat "$PEER_DATA_DIR/out")" >&2; exit 61; }
+[[ ! -s "$PEER_DATA_DIR/wake-args" ]] || { echo "local wake ran" >&2; exit 62; }
+exit 0
+""", {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP})
+
+    # P3 verify F2 (mutant V3): the app-direct branch skips only the doorbell, never the sender check.
+    def test_sender_check_is_enforced_on_the_app_direct_path(self):
+        got = self.run_code(ENFORCE_BELL + r"""
+_peer_cmd_send b --from user --json -- hi > "$PEER_DATA_DIR/out" 2>/dev/null || true
+_peer_cmd_send b --no-deliver --from user --json -- hi2 >/dev/null 2>&1 || true
+_peer_cmd_deliver b --json > "$PEER_DATA_DIR/out2" 2>/dev/null || true
+jq -nc --slurpfile send "$PEER_DATA_DIR/out" --slurpfile one "$PEER_DATA_DIR/out2" \
+   --arg helper "$(cat "$PEER_DATA_DIR/helper-args" 2>/dev/null)" \
+   '{send:$send[0].delivered, status:$one[0].results[0].status, reason:$one[0].results[0].reason, helper:$helper}'
+""", {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP})
+        self.assertEqual('queued-only', got['status'])
+        self.assertTrue(got['reason'].startswith('sender-'), got['reason'])
+        self.assertFalse(got['send'])
+        self.assertEqual('', got['helper'])
+
+    # P3 verify F4: MCP say_peer to an app peer is a send with delivery (no doorbell needed),
+    # and it still goes through the sender check.
+    def test_say_peer_to_an_app_peer_delivers_and_keeps_the_sender_check(self):
+        env = {'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP, 'CCTRL_SAY_REQUIRE_DOORBELL': '1'}
+        say = r"""
+_peer_cmd_say b --json -- hi > "$PEER_DATA_DIR/out" 2>/dev/null || true
+jq -nc --arg helper "$(cat "$PEER_DATA_DIR/helper-args" 2>/dev/null)" --slurpfile msgs "$MESSAGES_FILE" \
+   '{helper:$helper, msgs:($msgs | length)}'
+"""
+        open_got = self.run_code(say, env)
+        self.assertEqual(1, open_got['msgs'])
+        self.assertIn('codex_peer_delivery.py', open_got['helper'])
+        enforced = self.run_code(ENFORCE_BELL + say, env)
+        self.assertEqual(1, enforced['msgs'])
+        self.assertEqual('', enforced['helper'])
+
+    # P3 verify N1 (mutant V2): only an app-server peer is app-direct, even with a chat id.
+    def test_a_tmux_peer_with_a_chat_id_is_not_app_direct(self):
+        self.run_raw(r"""
+t='{"name":"t","agent":"codex","capabilities":["tmux"],"host":"local","tmux_session":"TMUX--t","provider_task_id":"thread-t"}'
+_peer_app_direct_recipient "$t" && { echo "tmux peer counted as app-direct" >&2; exit 81; }
+PEER_PUSH_APP_DIRECT=1
+_peer_push_allowed "$t" "[]" && { echo "tmux peer passed the push gate without a doorbell" >&2; exit 82; }
+[[ "$PEER_PUSH_REASON" == recipient-not-doorbell-enabled ]] || { echo "reason: $PEER_PUSH_REASON" >&2; exit 83; }
+a='{"name":"a","capabilities":["app-server"],"host":"local"}'
+_peer_app_direct_recipient "$a" && { echo "app peer with no chat id counted" >&2; exit 84; }
+exit 0
+""", {}, prelude='_peer_init\n')
+
+    # P3 verify N4 (mutant V7): the wake detail in the delivery reason is cut to 200 characters.
+    def test_wake_detail_in_the_reason_is_capped(self):
+        wake = json.dumps({'status': 'skipped', 'reason': 'app-not-running', 'detail': 'x' * 5000})
+        got = self.send({'FAKE_APP_HOST': 'desktop', 'FAKE_DELIVERY': QUEUED_APP, 'FAKE_WAKE': wake})
+        reason = got['json']['delivery_reason']
+        self.assertIn('x' * 200, reason)
+        self.assertNotIn('x' * 201, reason)
+
+    # P3 verify N3 (mutant V9): the verify-path error is capped too, and the cap is a real total.
+    def test_verify_error_is_capped_to_2000_chars_in_all(self):
+        got = self.run_code(r"""
+e="$(jq -nc '{error: ([range(0;20)] | map({key: ("k\(.)"), value: ("y" * 3000)}) | from_entries)}')"
+o="$(_peer_app_error_from "$e")"
+n="$(jq -nc '{error: {code: 7, phase: "p", data: {blob: [range(0;10) | "z" * 3000]}}}')"
+jq -nc --arg o "$o" --arg n "$(_peer_app_error_from "$n")" '{o:$o, n:$n}'
+""", {})
+        capped = json.loads(got['o'])
+        self.assertLessEqual(len(got['o']), 2000)
+        self.assertTrue(capped['truncated'])
+        self.assertTrue(capped['k0'].endswith('...[truncated]'))
+        nested = json.loads(got['n'])
+        self.assertEqual((7, 'p', True), (nested['code'], nested['phase'], nested['truncated']))
+        self.assertNotIn('data', nested)
 
 
 if __name__=='__main__': unittest.main()

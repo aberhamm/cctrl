@@ -432,6 +432,29 @@ class BridgeHookTests(WakeBase, RegistryBase):
             for path in self.sessions.glob("task-*.json"):
                 path.unlink()
 
+    def test_archived_idle_or_busy_non_daemon_chat_is_refused_by_the_registry_fallback(self):
+        # P3 verify F3: the probe sets daemon_resume only for notLoaded chats. For a chat that is
+        # idle or busy on the daemon the registry decides; a desktop or unrecorded chat is refused.
+        self.archive()
+        for status in ("idle", "active"):
+            for tag in ("desktop", "unset", "none"):
+                self.server = FakeServer(str(self.codex_home), status=status, source="appServer")
+                if tag == "unset":
+                    write_record(self.sessions, THREAD)
+                elif tag == "desktop":
+                    write_record(self.sessions, THREAD, app_host="desktop")
+                result = self.send()
+                self.assertEqual(("failed", True), (result["status"], result.get("archived")), (status, tag))
+                self.assertNotIn("thread/queue/add", self.server.methods(), (status, tag))
+                for path in self.sessions.glob("task-*.json"):
+                    path.unlink()
+            # A daemon-hosted chat in the same state keeps the old path (queued).
+            self.server = FakeServer(str(self.codex_home), status=status, source="appServer")
+            write_record(self.sessions, THREAD, app_host="daemon")
+            self.assertEqual("queued", self.send()["status"], status)
+            for path in self.sessions.glob("task-*.json"):
+                path.unlink()
+
     def test_archived_daemon_chat_keeps_the_old_path(self):
         self.archive()
         write_record(self.sessions, THREAD, app_host="daemon")
