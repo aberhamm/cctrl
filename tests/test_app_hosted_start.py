@@ -214,6 +214,13 @@ class HandoffTests(WakeBase):
         client.run = run
         self.assertEqual("confirmed", self.handoff(client, message="x")["handoff"])
 
+    def test_app_that_never_takes_the_chat_without_a_message_is_unconfirmed(self):
+        system = self.system()
+        client = FakeClient(system, self.codex_home, app_takes=False)
+        result = self.handoff(client)
+        self.assertEqual("unconfirmed", result["handoff"])
+        self.assertEqual("none", result["confirm"]["holder"])
+
     def test_app_holding_the_lock_without_draining_our_message_is_unconfirmed(self):
         system = self.system()
         client = FakeClient(system, self.codex_home)
@@ -550,10 +557,11 @@ jq -c '{state:.lifecycle_state, owner:.control_owner, runtime:.execution_runtime
         code = '''
 _task_register_app_owned_launch thread-a /tmp desktop || exit 40
 rec="$(_task_record_file codex "$host_id" thread-a)"
-_task_mark_codex_archived thread-a || exit 41
-# Force the writer past its "already archived" shortcut: the reducer itself must call it a duplicate.
+_task_mark_codex_archived thread-a "first sighting" || exit 41
+# Force the writer past its "already archived" shortcut: the reducer itself must call a
+# later sighting (other reason) a duplicate.
 jq '.lifecycle_state="active"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
-_task_mark_codex_archived thread-a || exit 42
+_task_mark_codex_archived thread-a "second sighting" || exit 42
 jq -r '.lifecycle_state' "$rec"
 '''
         result = shell(code)
