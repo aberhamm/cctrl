@@ -1969,7 +1969,13 @@ cctrl peer deliver --all --json          # nudge every queued tmux-capable peer
 `{status:"queued-only", reason:"recipient-not-doorbell-enabled"}`, exit 0, with
 no nudge recorded; `--dry-run`, `--force-busy`, `--no-submit` and `--inline`
 never bypass it. `--no-submit` never uses the Claude socket (a socket frame is
-always submitted).
+always submitted). One exception (plan 123 P3): `peer send`, `peer reply` and
+`peer deliver <peer>` to a local Codex app-server peer try delivery at once with
+no doorbell entry: a chat the daemon hosts (`app_host: daemon`) gets a turn
+directly, any other chat is queued and the running desktop app is woken (never
+launched, never resumed on the daemon). The sender check still applies, an
+archived chat is refused with `thread is archived`, and `peer deliver --all` and
+`peer watch` stay doorbell-gated.
 
 cctrl's raw socket frame claims no permission class, so a session in bypass
 mode would hold it behind an approval dialog. Since plan 114 the socket is used

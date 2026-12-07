@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import native_bridge as bridge
 import bridge_codex
+import app_host
 
 
 class LedgerTests(unittest.TestCase):
@@ -2054,6 +2055,16 @@ class SteerDaemonTests(unittest.TestCase):
         patcher = patch.object(bridge_codex, "_with_client", lambda action, runtime, client: action(object()))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Plan 123 P3: the steer gate reads the recipient's app_host; never the live registry here.
+        self.app_host_value = "none"
+        self.app_host_reads = []
+
+        def read_app_host(thread_id, **kwargs):
+            self.app_host_reads.append(thread_id)
+            return self.app_host_value, "fake"
+        patcher = patch.object(app_host, "read_app_host", read_app_host)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.assertTrue(forbidden)
 
     def tearDown(self):
@@ -2300,6 +2311,30 @@ class SteerDaemonTests(unittest.TestCase):
     def test_a_protocol_4_endpoint_accepts_a_steer_send(self):
         row = self.live_row("codex:me", bridge.DAEMON_PROTOCOL, list(bridge.DAEMON_CAPABILITIES))
         self.assertIsNone(bridge.check_daemon(row, "send_steer"))
+
+    # ---- Plan 123 P3: an app-hosted recipient is never steered ----
+    def test_app_hosted_recipient_is_refused_up_front_and_queued(self):
+        self.allow()
+        self.app_host_value = "desktop"
+        row = self.steer_send()
+        self.assertEqual(("queued", "app-hosted"), (row["status"], row["steer"]["outcome"]))
+        self.assertIn("app-hosted chat", row["steer"]["reason"])
+        self.assertEqual([], self.steers)
+        self.assertEqual(1, len(self.queues))
+        self.assertIn("receiver", self.app_host_reads)
+
+    def test_app_hosted_refusal_comes_before_the_policy_check(self):
+        self.app_host_value = "desktop"  # steering not allowed either: the app-host reason wins
+        self.assertEqual("app-hosted", self.steer_send()["steer"]["outcome"])
+
+    def test_daemon_and_untagged_recipients_are_still_steered(self):
+        self.allow()
+        for value in ("daemon", "unset", "none"):
+            self.app_host_value = value
+            row = self.steer_send(mid=None, body=value)
+            self.assertEqual("steered", row["status"], value)
+            with self.store.db() as db:  # clear the rate cap between pairs
+                db.execute("DELETE FROM messages")
 
     # ---- A6 native 9: steer_from ----
     def test_a_sender_missing_from_steer_from_is_declined_and_a_listed_one_is_steered(self):

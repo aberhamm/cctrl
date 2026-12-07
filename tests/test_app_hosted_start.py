@@ -555,6 +555,17 @@ echo "rc=$rc"
         self.assertEqual("daemon", got["rec"]["app_host"])
         self.assertIn("stayed on the daemon", got["out"]["next_step"])
 
+    def test_bootstrap_failed_next_step_follows_the_real_app_host(self):
+        # Verify3 N2: an error after the release is bootstrap-failed with app_host: desktop.
+        got = self.start("bootstrap-failed", app_host="daemon")
+        self.assertEqual((75, "daemon"), (got["rc"], got["rec"]["app_host"]))
+        self.assertIn("stayed on the daemon", got["out"]["next_step"])
+        got = self.start("bootstrap-failed", app_host="desktop")
+        self.assertEqual((75, "desktop"), (got["rc"], got["rec"]["app_host"]))
+        self.assertNotIn("stayed on the daemon", got["out"]["next_step"])
+        self.assertIn("app_host: desktop", got["out"]["next_step"])
+        self.assertIn("cctrl session wake-app thread-new", got["out"]["next_step"])
+
     def test_refusals_exit_65(self):
         for handoff in ("archived", "foreign-writer"):
             got = self.start(handoff)
@@ -593,21 +604,24 @@ jq -r .app_host "$(_task_record_file codex "$host_id" thread-old)"
 WAKE_FAKE = r'''
 python3() {
     case "$*" in *codex_handoff.py\ wake-app*) ;; *) command python3 "$@"; return ;; esac
+    printf 'ran\n' >> "$TEST_SCRATCH/wake-helper-ran"
     jq -nc --arg h "$FAKE_HANDOFF" '{schema_version:1,provider_task_id:"thread-a",handoff:$h,reason:"fake"}'
     [[ "$FAKE_HANDOFF" == confirmed ]]
 }
-_task_register_app_owned_launch thread-a /tmp daemon || exit 40
+# An app-hosted chat (P2 start records desktop); F5 tests pass FAKE_APP_HOST=daemon.
+_task_register_app_owned_launch thread-a /tmp "${FAKE_APP_HOST:-desktop}" || exit 40
 rec="$(_task_record_file codex "$host_id" thread-a)"
 '''
 
 
 class WakeAppShellTests(unittest.TestCase):
-    def run_wake(self, handoff, extra=""):
+    def run_wake(self, handoff, extra="", app_host="desktop"):
         code = WAKE_FAKE + extra + '''
 rc=0; out="$(_session_wake_app thread-a --json)" || rc=$?
-jq -nc --argjson out "$out" --argjson rc "$rc" --slurpfile rec "$rec" '{out:$out, rc:$rc, rec:$rec[0]}'
+ran=no; [[ -s "$TEST_SCRATCH/wake-helper-ran" ]] && ran=yes
+jq -nc --argjson out "$out" --argjson rc "$rc" --slurpfile rec "$rec" --arg ran "$ran" '{out:$out, rc:$rc, rec:$rec[0], helper_ran:$ran}'
 '''
-        result = shell(code, {"FAKE_HANDOFF": handoff})
+        result = shell(code, {"FAKE_HANDOFF": handoff, "FAKE_APP_HOST": app_host})
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
 
@@ -624,7 +638,34 @@ jq -nc --argjson out "$out" --argjson rc "$rc" --slurpfile rec "$rec" '{out:$out
         got = self.run_wake("archived")
         self.assertEqual(65, got["rc"])
         self.assertEqual("archived", got["rec"]["lifecycle_state"])
-        self.assertEqual("daemon", got["rec"]["app_host"])
+        self.assertEqual("desktop", got["rec"]["app_host"])
+
+    def test_daemon_hosted_chat_is_refused_before_any_wake(self):
+        # P2 verify F5: wake-app only wakes app-hosted chats; a daemon-tagged one is refused
+        # (65), the helper never runs, and the record keeps app_host: daemon.
+        for handoff in ("confirmed", "unconfirmed"):
+            got = self.run_wake(handoff, app_host="daemon")
+            self.assertEqual((65, "not-app-hosted"), (got["rc"], got["out"]["handoff"]), handoff)
+            self.assertEqual("no", got["helper_ran"], handoff)
+            self.assertEqual("daemon", got["rec"]["app_host"], handoff)
+
+    def test_daemon_hosted_refusal_human_output(self):
+        code = WAKE_FAKE + '''
+rc=0; _session_wake_app thread-a 2>&1 || rc=$?
+echo "rc=$rc"
+'''
+        result = shell(code, {"FAKE_HANDOFF": "confirmed", "FAKE_APP_HOST": "daemon"})
+        self.assertIn("not-app-hosted", result.stdout, result.stderr)
+        self.assertIn("rc=65", result.stdout)
+
+    def test_untagged_chat_keeps_the_p2_behaviour(self):
+        code = WAKE_FAKE + '''
+jq 'del(.app_host)' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+rc=0; out="$(_session_wake_app thread-a --json)" || rc=$?
+echo "rc=$rc handoff=$(jq -r .handoff <<< "$out")"
+'''
+        result = shell(code, {"FAKE_HANDOFF": "confirmed"})
+        self.assertEqual("rc=0 handoff=confirmed\n", result.stdout, result.stderr)
 
     def test_live_tmux_owner_downgrades(self):
         got = self.run_wake("confirmed", "FAKE_TMUX_OWNER=thread-a\n")
@@ -738,6 +779,21 @@ echo "$(jq -c . <<< "$out") unchanged=$same"
         result = shell(code)
         self.assertEqual('{"status":"guard-refused","lifecycle_state":"active"} unchanged=yes\n',
                          result.stdout, result.stderr)
+
+    def test_guard_refused_mark_that_would_still_write_fails(self):
+        # Verify3 N1 (mutant V3): the lock saw a state that still needs the write, so the
+        # caller must hear "not marked" (rc 1), never a silent success.
+        code = '''
+_task_register_app_owned_launch thread-a /tmp desktop || exit 40
+rec="$(_task_record_file codex "$host_id" thread-a)"
+before="$(cat "$rec")"
+_task_registry_apply_event() { printf '%s' '{"status":"guard-refused","lifecycle_state":"active"}'; }
+rc=0; _task_mark_codex_archived thread-a "race" || rc=$?
+same=no; [[ "$(cat "$rec")" == "$before" ]] && same=yes
+echo "rc=$rc unchanged=$same"
+'''
+        result = shell(code)
+        self.assertEqual("rc=1 unchanged=yes\n", result.stdout, result.stderr)
 
     def test_no_record_is_a_no_op(self):
         result = shell('_task_mark_codex_archived thread-zzz && ls "$CCTRL_SESSION_METADATA_DIR" | grep -c task- || true')
@@ -1002,6 +1058,52 @@ _peer_app_deliver_locked "$p" "$m" body '' || true
         self.assertEqual("failed", got["status"])
         self.assertEqual("request:thread/queue/add", got["error"]["phase"])
         self.assertIn("thread/queue/add", got["reason"])
+
+    def test_server_error_detail_is_bounded(self):
+        # P2 verify F6: a huge JSON-RPC error object cannot bloat the `peer deliver` JSON.
+        code = DELIVERY_PRELUDE + '''
+python3() {
+    case "$*" in *codex_peer_delivery.py*) ;; *) command python3 "$@"; return ;; esac
+    case "$*" in *--verify-only*) printf '%s' '{"status":"verified"}'; return 0 ;; esac
+    command python3 -c 'import json; print(json.dumps({"status":"failed","reason":"boom","error":{"code":72,
+        "phase":"request:thread/queue/add","reason":"r"*5000,"details":{"data":"d"*50000,"more":["x"*900]*40}}}))'
+    return 1
+}
+_peer_app_deliver_locked "$p" "$m" body '' || true
+'''
+        result = shell(code)
+        got = json.loads(result.stdout)
+        self.assertLess(len(result.stdout), 3000, result.stderr)
+        self.assertEqual(("failed", "request:thread/queue/add", 72),
+                         (got["status"], got["error"]["phase"], got["error"]["code"]))
+        self.assertTrue(got["error"]["truncated"])
+        self.assertNotIn("details", got["error"])
+        self.assertTrue(got["error"]["reason"].endswith("...[truncated]"))
+
+    def test_small_server_error_is_kept_whole(self):
+        code = DELIVERY_PRELUDE + '''
+_peer_app_deliver_locked "$p" "$m" body '' || true
+'''
+        got = json.loads(shell(code).stdout)
+        self.assertEqual({"code": 72, "phase": "request:thread/queue/add", "reason": "boom"}, got["error"])
+
+    def test_app_wake_detail_reaches_the_reason(self):
+        code = DELIVERY_PRELUDE + '''
+python3() {
+    case "$*" in
+        *codex_peer_delivery.py*--verify-only*) printf '%s' '{"status":"verified"}' ;;
+        *codex_peer_delivery.py*) printf '%s' '{"status":"queued-app","reason":"queued"}' ;;
+        *app_host.py\\ wake*) printf '%s' '{"status":"skipped","reason":"app-not-running","detail":"the ChatGPT desktop app is not running; cctrl never starts it, so the message waits"}' ;;
+        *) command python3 "$@" ;;
+    esac
+}
+_peer_app_deliver_locked "$p" "$m" body '' || true
+'''
+        result = shell(code)
+        got = json.loads(result.stdout)
+        self.assertEqual("nudged", got["status"], result.stderr)
+        self.assertEqual("queued for the desktop app; wake skipped: app-not-running (the ChatGPT desktop app is not running;"
+                         " cctrl never starts it, so the message waits)", got["reason"])
 
     def test_dry_run_runs_the_helper_checks_and_says_archived(self):
         code = DELIVERY_PRELUDE + '''

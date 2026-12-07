@@ -473,8 +473,10 @@ Mailbox delivery to an app-owned Codex chat (`peer deliver`, and `cctrl session
 wake-app`) can find the chat archived. cctrl then records that in its own task
 registry: one `observe` event sets the record's lifecycle to `archived`. While
 the record says archived, every gate that checks app ownership (delivery,
-`--dry-run`, register, sender binding, reachability) refuses with
-`thread is archived` and never calls the app server.
+`--dry-run`, register, sender binding, reachability) refuses and never calls the
+app server. Delivery and `--dry-run` report the reason as `thread is archived`;
+register prints the generic "Exact app ownership could not be verified". A plain
+`peer send` to such a chat stays queued and its notice says the chat is archived.
 
 - **Unarchive re-check.** When the record says archived, the gate reads the
   `archived` column of the Codex state database (read-only, no rollout-path

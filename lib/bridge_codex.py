@@ -436,6 +436,14 @@ def send_and_wake(thread_id: str, text: str, client_id: str, runtime: Runtime | 
                               timeout=PROBE_TIMEOUT, deadline=deadline)
             except Exception:
                 facts = {"state": "unknown"}
+            if facts.get("archived") is True and (
+                    facts["daemon_resume"] if "daemon_resume" in facts
+                    else app_host.daemon_resume_allowed(thread_id)[0]) is not True:
+                # Plan 123 P3: a chat the daemon does not host that is known archived gets nothing
+                # queued (the app would never run it). Daemon-tagged chats keep the old path.
+                return {"status": "failed", "classification": "definitive", "archived": True,
+                        "reason": "recipient thread is archived; nothing was queued",
+                        "note": "the recipient Codex chat is archived; cctrl never delivers to an archived chat"}
         result = enqueue(thread_id, text, client_id, client=connection)
         if receipt or result.get("status") != "queued":
             return result

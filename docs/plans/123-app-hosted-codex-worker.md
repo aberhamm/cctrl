@@ -226,7 +226,9 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
 
 The other timeouts do not give `unconfirmed`: a bootstrap that does not finish in
 time is `bootstrap-failed`, and a daemon that does not release the chat in time is
-`release-timeout`; both keep `app_host: daemon`.
+`release-timeout`; both keep `app_host: daemon`. The one exception is an error after the
+release, which is also `bootstrap-failed` but records `app_host: desktop` (the daemon has
+let go, so it must not resume the chat).
 
 The `--json` result gains `handoff`, `app_host`, and the wake/queue sub-results.
 The `handoff` values:
@@ -237,12 +239,12 @@ The `handoff` values:
 | `confirmed-bootstrap-unqueued` | the app holds the chat, but the first message failed to queue or its queue state is unclear; `queue_note` says which | desktop | 75 |
 | `unconfirmed` | the confirm step timed out, the wake failed or is switched off, or a cctrl tmux session or Codex process also names the chat | desktop | 75 |
 | `app-not-running` | the desktop app is not running; nothing was woken | desktop | 75 |
-| `archived` | the chat is archived; nothing was queued or woken | desktop | 65 |
+| `archived` | the chat is archived. Found before the queue step: nothing was queued or woken. Found on the wake path: the first message may already be queued | desktop | 65 |
 | `foreign-writer` | another Codex process holds the chat | desktop | 65 |
-| `bootstrap-failed` | the bootstrap turn failed or timed out, or the handoff failed before the release | daemon | 75 |
+| `bootstrap-failed` | the bootstrap turn failed or timed out, or the handoff failed before the release (`app_host: daemon`); an error after the release gives `app_host: desktop` | daemon, or desktop after the release | 75 |
 | `release-timeout` | the daemon did not release the chat in time | daemon | 75 |
 | `release-failed` | `thread/unsubscribe` returned an error (`release_error`) | daemon | 75 |
-| `not-requested` | no chat was created | none | non-zero |
+| `not-requested` | no chat was created | the JSON says `daemon`; no registry record is written | non-zero |
 
 A failed registry write exits 74 instead. Exit code is 0 only for
 `confirmed`. A non-zero `unconfirmed` still wrote a record and created a chat, so the
@@ -523,7 +525,12 @@ messages step 3 use the same `wake_app`.
   `thread/unsubscribe`, lock polling, queue, wake (only when the app runs), confirm,
   `session wake-app`.
 - **P3 later messages.** Bridge and mailbox routing for app-hosted recipients (queue via
-  the daemon; no stale-report change needed).
+  the daemon; no stale-report change needed). Built: a plain `peer send`/`reply` and
+  `peer deliver <peer>` to a local app-server peer try delivery at once with no doorbell
+  entry (`--all` and watch stay gated); the bridge refuses a known-archived chat it does
+  not host before queueing; `--steer` to `app_host: desktop` is refused as `app-hosted`
+  and queued; `session wake-app` refuses `app_host: daemon` (exit 65). Nothing retries a
+  deferred daemon-hosted recipient on its own (open question).
 - **P4 status.** Rollout reader, `session ls` state, attach hint.
 - **P5 docs.** README table note (with unsupported actions: terminal resume, archive),
   `--app-hosted` section, recovery recipe caveat, help and completions. Stale since

@@ -4020,7 +4020,14 @@ _launch_app_owned_codex() {
             unconfirmed) next_step="Do not re-run start. Run: cctrl session wake-app $provider_task_id" ;;
             app-not-running) next_step="Open the ChatGPT desktop app, then run: cctrl session wake-app $provider_task_id" ;;
             confirmed-bootstrap-unqueued) next_step="Do not re-run start. The chat is in the desktop app without its first message: check it in the app, then send the task there if it is missing" ;;
-            release-timeout|release-failed|bootstrap-failed) next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls" ;;
+            release-timeout|release-failed) next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls" ;;
+            bootstrap-failed)
+                # Verify3 N2: an error after the release is also bootstrap-failed, with app_host: desktop.
+                if [[ "$app_host_value" == daemon ]]; then
+                    next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls"
+                else
+                    next_step="The daemon released the chat but the handoff did not finish (app_host: desktop; the daemon never resumes it). Do not re-run start. Run: cctrl session wake-app $provider_task_id"
+                fi ;;
         esac
     fi
     if [[ -n "$provider_task_id" ]]; then
@@ -10251,10 +10258,14 @@ _peer_app_owned_verify() {
 }
 
 # Archive fix (b): the helper's structured error (phase names the RPC method) for the result JSON.
+# Plan 123 F6: the server's error detail is bounded (each string 500 chars; over 2000
+# chars in all, only the top-level scalar fields stay), so a huge reply cannot bloat the JSON.
+_PEER_APP_ERROR_CAP='walk(if type == "string" and length > 500 then .[0:500] + "...[truncated]" else . end)
+    | if (tojson | length) > 2000 then (with_entries(select(.value | type != "object" and type != "array")) + {truncated: true}) else . end'
 _peer_app_error_from() {
-    jq -c 'if (.error | type) == "object" then .error
-           elif (.reason // "") != "" then {reason: .reason}
-           else empty end' <<< "$1" 2>/dev/null || true
+    jq -c "if (.error | type) == \"object\" then .error
+           elif (.reason // \"\") != \"\" then {reason: .reason}
+           else empty end | $_PEER_APP_ERROR_CAP" <<< "$1" 2>/dev/null || true
 }
 
 _peer_sender_binding_mismatch() {
@@ -12389,7 +12400,7 @@ _peer_app_deliver_locked() {
     case "$status" in accepted|queued-app|deferred|ambiguous|failed) ;; *) status=ambiguous ;; esac
     PEER_DELIVER_REASON="$(jq -r '.reason // empty' <<< "$out" 2>/dev/null || true)"
     # Archive fix (b): keep the helper's real error (its phase names the RPC method).
-    PEER_DELIVER_ERROR="$(jq -c '.error // empty | select(type == "object")' <<< "$out" 2>/dev/null || true)"
+    PEER_DELIVER_ERROR="$(jq -c ".error // empty | select(type == \"object\") | $_PEER_APP_ERROR_CAP" <<< "$out" 2>/dev/null || true)"
     # Open question 6: an unknown archive state fails open, but the result says so.
     PEER_DELIVER_ARCHIVE_STATE="$(jq -r '.archive_state // empty | select(. == "unknown")' <<< "$out" 2>/dev/null || true)"
     if [[ "$(jq -r '.archived // false' <<< "$out" 2>/dev/null)" == true ]]; then
@@ -12418,7 +12429,10 @@ _peer_app_deliver_locked() {
             # Background wake of the RUNNING app (never launches it). Its result is written into the receipt
             # for the stuck sweep; nothing here can fail the delivery.
             wake_out="$(python3 "$SCRIPT_DIR/lib/app_host.py" wake "$thread" --receipt "$receipt" --sender "$wake_sender" --recipient "$PEER_DELIVER_PEER" 2>/dev/null || true)"
-            wake_note="$(jq -r 'if .status == "skipped" or .status == "failed" then "wake " + .status + ": " + (.reason // "") else "wake " + (.status // "unknown") end' <<< "$wake_out" 2>/dev/null || true)"
+            # Plan 123 P3: the reason code plus its plain-language detail (bounded), e.g. app-not-running.
+            wake_note="$(jq -r 'if .status == "skipped" or .status == "failed" then "wake " + .status + ": " + (.reason // "")
+                + (if ((.detail // "") | type) == "string" and (.detail // "") != "" and .detail != .reason then " (" + (.detail | .[0:200]) + ")" else "" end)
+                else "wake " + (.status // "unknown") end' <<< "$wake_out" 2>/dev/null || true)"
             PEER_DELIVER_REASON="queued for the desktop app${wake_note:+; $wake_note}"
         fi
         _peer_delivery_result_json; return 0
@@ -12796,6 +12810,7 @@ _peer_deliver_one_locked() {
 
 _peer_cmd_deliver() {
     local target="" all=false dry_run=false json=false no_submit=false force_busy=false inline_id="" a as_identity=""
+    local PEER_PUSH_APP_DIRECT=0
     _arg_has_json "$@" && json=true
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -12916,7 +12931,10 @@ _peer_cmd_deliver() {
                         $json && _json_error "unknown-peer" "Unknown peer: $target" || _mailbox_require_peer "peer" "$target" false
                         rc=66
                     else
+                        # Plan 123 P3: only a named single target lifts the doorbell gate for app peers.
+                        PEER_PUSH_APP_DIRECT=1
                         result="$(_peer_deliver_one_locked "$peer_json" "$messages" "$dry_run" "$json" "$no_submit" "$force_busy" "$inline_id")" || rc=1
+                        PEER_PUSH_APP_DIRECT=0
                         results="$(jq --argjson r "$result" '. + [$r]' <<< "$results")"
                     fi
                 fi
@@ -13118,6 +13136,7 @@ _peer_send_and_deliver() {
     PEER_SD_DELIVER_JSON=""
     PEER_SD_DELIVER_REASON=""
     PEER_SD_REMOTE_HOST=""
+    PEER_SD_APP=""
 
     # Cross-machine routing: if the target peer is known locally with a remote
     # host, or if it's unknown locally but exists on a remote host, forward the
@@ -13177,6 +13196,9 @@ _peer_send_and_deliver() {
     PEER_SD_DELIVER_JSON="$deliver_out"
     status="$(jq -r '.results[0].status // "unknown"' <<< "$deliver_out")"
     PEER_SD_DELIVER_REASON="$(jq -r '.results[0].reason // ""' <<< "$deliver_out")"
+    # Plan 123 P3: a Codex app-server recipient gets chat wording (no pane, no Stop bell).
+    to_peer_json="$(_peer_resolve_json "$PEER_SD_TO" 2>/dev/null || printf '{}')"
+    _peer_app_direct_recipient "$to_peer_json" && PEER_SD_APP=1
 
     # Step 3: classify. `nudged` is the only state that pasted into a live pane;
     # `queued-only` is the plan 110 push gate (recipient not doorbell-enabled:
@@ -13198,7 +13220,6 @@ _peer_send_and_deliver() {
             PEER_SD_RC=0
             ;;
         *)
-            to_peer_json="$(_peer_resolve_json "$PEER_SD_TO" 2>/dev/null || printf '{}')"
             class="$(_peer_reachability_class "$to_peer_json")"
             if [[ "$class" == "mailbox-only" ]]; then
                 PEER_SD_OUTCOME="sent-and-queued"
@@ -13222,7 +13243,8 @@ _peer_send_and_deliver() {
 # ring-cap, ring-cap-invalid, ring-cap-unverifiable, pane-not-ready,
 # no-live-pane, no-tmux-pane, remote-peer, not-claude-pane,
 # role-not-deliver-default, deliver-default-off, tmux-unavailable,
-# unknown-recipient, allow-unknown, push-failed, unknown.
+# unknown-recipient, allow-unknown, push-failed, archived, app-deferred,
+# app-delivery-failed, unknown.
 _peer_not_pushed_text() {
     local id="$1" to="$2" reason="$3" detail="${4:-}" why
     case "$reason" in
@@ -13242,6 +13264,9 @@ _peer_not_pushed_text() {
         unknown-recipient) why="$to is not a known peer (--allow-unknown)" ;;
         allow-unknown) why="an --allow-unknown send never pushes" ;;
         push-failed) why="the push into $to's pane failed (${detail:-unknown})" ;;
+        archived) why="$to's Codex chat is archived, and cctrl never delivers to an archived chat" ;;
+        app-deferred) why="$to's Codex chat could not take it now (${detail:-busy}); nothing retries it on its own" ;;
+        app-delivery-failed) why="delivery to $to's Codex chat failed (${detail:-unknown})" ;;
         *) why="the push was skipped (${detail:-${reason:-unknown}})" ;;
     esac
     printf 'Message %s is queued for %s; %s, so cctrl did not push it. %s must collect its own mail or be woken. Do not re-send: that would duplicate it.\n' \
@@ -13260,6 +13285,22 @@ _peer_sd_ring_cap_n() { # -> "N of M" from PEER_SD_DELIVER_JSON, or "all"
 _peer_sd_not_pushed_reason() {
     local r="${PEER_SD_DELIVER_REASON:-}"
     PEER_NOPUSH_REASON=""; PEER_NOPUSH_DETAIL=""
+    if [[ "${PEER_SD_APP:-}" == 1 ]]; then
+        # Plan 123 P3: a Codex app-server recipient (daemon direct, or queue plus app wake).
+        case "$PEER_SD_OUTCOME" in
+            sent-and-queued)
+                case "$r" in
+                    sender-unattested|sender-not-allowed) PEER_NOPUSH_REASON="$r" ;;
+                    *) PEER_NOPUSH_REASON="app-deferred"; PEER_NOPUSH_DETAIL="${r:-unknown}" ;;
+                esac ;;
+            sent-but-deferred) PEER_NOPUSH_REASON="app-deferred"; PEER_NOPUSH_DETAIL="${r:-busy}" ;;
+            sent-but-undelivered)
+                if [[ "$r" == "thread is archived" ]]; then PEER_NOPUSH_REASON="archived"
+                else PEER_NOPUSH_REASON="app-delivery-failed"; PEER_NOPUSH_DETAIL="${r:-unknown}"; fi ;;
+            *) return 1 ;;
+        esac
+        return 0
+    fi
     case "$PEER_SD_OUTCOME" in
         sent-and-queued)
             case "$r" in
@@ -13317,7 +13358,11 @@ _peer_send_deliver_emit() {
                 ring-cap-invalid|ring-cap-unverifiable)
                     hint="Message $PEER_SD_MESSAGE_ID is queued; nothing was pushed because the doorbell ring cap cannot be checked ($PEER_SD_DELIVER_REASON; see cctrl peer doctor). $to collects it; do not re-send (that would duplicate it)." ;;
                 *)
-                    hint="Message $PEER_SD_MESSAGE_ID is queued; $to's pane is not ready (${PEER_SD_DELIVER_REASON:-busy}) so nothing was pasted. $to's Stop bell picks it up; do not re-send (that would duplicate it)." ;;
+                    if [[ "${PEER_SD_APP:-}" == 1 ]]; then
+                        hint="Message $PEER_SD_MESSAGE_ID is queued; $to's Codex chat could not take it now (${PEER_SD_DELIVER_REASON:-busy}). Nothing retries it on its own: $to collects it, or run cctrl peer deliver $to later; do not re-send (that would duplicate it)."
+                    else
+                        hint="Message $PEER_SD_MESSAGE_ID is queued; $to's pane is not ready (${PEER_SD_DELIVER_REASON:-busy}) so nothing was pasted. $to's Stop bell picks it up; do not re-send (that would duplicate it)."
+                    fi ;;
             esac ;;
         sent-and-queued)
             # Plan 110 S3: the push gate held it.
@@ -13375,7 +13420,13 @@ _peer_send_deliver_emit() {
         local via=""
         [[ -n "$remote_host" ]] && via=" via $remote_host"
         case "$PEER_SD_OUTCOME" in
-            sent-and-nudged)   echo -e "${GREEN}Sent and nudged $to${via}${RESET} (message $PEER_SD_MESSAGE_ID)" ;;
+            sent-and-nudged)
+                # Plan 123 P3: an app-server recipient's result says how it went (daemon turn, or queued plus the app wake).
+                if [[ "${PEER_SD_APP:-}" == 1 && -n "$PEER_SD_DELIVER_REASON" ]]; then
+                    echo -e "${GREEN}Sent to $to's Codex chat${via}${RESET} (message $PEER_SD_MESSAGE_ID; $PEER_SD_DELIVER_REASON)"
+                else
+                    echo -e "${GREEN}Sent and nudged $to${via}${RESET} (message $PEER_SD_MESSAGE_ID)"
+                fi ;;
             sent-and-queued)
                 echo -e "${GREEN}Sent and queued for $to${via}${RESET} (message $PEER_SD_MESSAGE_ID; $to collects its own mail)"
                 [[ -n "$warning" ]] && echo -e "${YELLOW}Notice:${RESET} $warning" >&2 ;;
@@ -15092,9 +15143,25 @@ _peer_push_allowed() { # peer_json messages [inline_id] -> 0 when cctrl may push
     # MCP say_peer passes "[]" and runs its own live caller check.
     # Sets PEER_PUSH_REASON on a non-zero return.
     PEER_PUSH_ELIGIBLE_IDS=""
-    _peer_doorbell_enabled_for "$1" || return 1
+    if [[ "${PEER_PUSH_APP_DIRECT:-0}" == 1 ]] && _peer_app_direct_recipient "$1"; then
+        # Plan 123 P3: a send, reply or `peer deliver <peer>` to a local Codex app-server peer
+        # tries delivery at once (daemon direct, or queue plus app wake) without doorbell
+        # membership. The sender check below still applies. `deliver --all` and watch stay gated.
+        PEER_PUSH_REASON=""; PEER_PUSH_ROLE=""; PEER_PUSH_KIND=""; PEER_PUSH_AGENT=""; PEER_PUSH_TARGET=""
+    else
+        _peer_doorbell_enabled_for "$1" || return 1
+    fi
     [[ "${2:-[]}" == "[]" ]] && return 0
     _peer_push_eligibility "$1" "$2" "${3:-}"
+}
+
+_peer_app_direct_recipient() { # peer_json -> 0 for a local Codex app-server peer with a chat id
+    # Plan 123 P3: these recipients get delivery tried on every send, with no doorbell entry.
+    local host
+    _peer_has_capability "$1" "app-server" || return 1
+    [[ -n "$(jq -r '.provider_task_id // empty' <<< "$1" 2>/dev/null)" ]] || return 1
+    host="$(jq -r '.host // "local"' <<< "$1" 2>/dev/null)" || return 1
+    [[ "$host" == "local" || "$host" == "${CCTRL_HOST_PREFIX:-local}" ]]
 }
 
 _peer_doorbell_send_defaults_deliver() { # to -> 0 when the send should default to --deliver
@@ -15112,6 +15179,9 @@ _peer_doorbell_send_defaults_deliver() { # to -> 0 when the send should default 
     local to="$1" roles peer_json role kind target host
     PEER_NOPUSH_REASON="unknown"; PEER_NOPUSH_DETAIL=""
     peer_json="$(_peer_resolve_json "$to" 2>/dev/null)" || { PEER_NOPUSH_REASON="unknown-recipient"; return 1; }
+    # Plan 123 P3: a local Codex app-server peer always gets delivery tried (daemon direct, or
+    # queue plus app wake); the real outcome is reported by the deliver step.
+    if _peer_app_direct_recipient "$peer_json"; then PEER_NOPUSH_REASON=""; return 0; fi
     _peer_has_capability "$peer_json" "tmux" || { PEER_NOPUSH_REASON="no-tmux-pane"; return 1; }
     host="$(jq -r '.host // "local"' <<< "$peer_json" 2>/dev/null)" || host="local"
     if [[ "$host" != "local" && "$host" != "${CCTRL_HOST_PREFIX:-local}" ]]; then
@@ -19482,7 +19552,7 @@ _session_wake_app() {
             -h|--help|help)
                 echo "Usage: cctrl session wake-app <provider-task-id> [--json]"
                 echo "  Wake the running desktop app for an app-hosted Codex chat and confirm it took the chat."
-                echo "  Exit 0 only when confirmed. Archived chats are refused. The app is never launched."
+                echo "  Exit 0 only when confirmed. Archived chats and chats tagged app_host: daemon are refused (65). The app is never launched."
                 return 0 ;;
             -*) echo "Unknown wake-app argument: $1" >&2; return 64 ;;
             *) [[ -z "$provider_task_id" ]] || { echo "wake-app takes one provider task id" >&2; return 64; }; provider_task_id="$1" ;;
@@ -19490,6 +19560,16 @@ _session_wake_app() {
         shift
     done
     [[ "$provider_task_id" =~ ^[A-Za-z0-9_-]{1,160}$ ]] || { echo "Usage: cctrl session wake-app <provider-task-id> [--json]" >&2; return 64; }
+    # Plan 123 F5: a chat the daemon hosts (app_host: daemon) is not app-hosted; refuse it before
+    # any wake, and never retag it. Untagged and unrecorded chats keep the P2 behaviour.
+    if [[ "$(_peer_app_host_for_thread "$provider_task_id")" == daemon ]]; then
+        out="$(jq -nc --arg id "$provider_task_id" '{schema_version:1,provider_task_id:$id,handoff:"not-app-hosted",app_host:"daemon",
+            reason:"the cctrl record says the daemon hosts this chat (app_host: daemon); wake-app only wakes app-hosted chats"}')"
+        if $json; then printf '%s\n' "$out" | jq .; else
+            echo "Wake desktop app for $provider_task_id: not-app-hosted (the cctrl record says the daemon hosts this chat; wake-app only wakes app-hosted chats)" >&2
+        fi
+        return 65
+    fi
     out="$(python3 "$SCRIPT_DIR/lib/codex_handoff.py" wake-app "$provider_task_id")" || rc=$?
     jq -e 'type == "object"' <<< "$out" >/dev/null 2>&1 || out="$(jq -nc --arg id "$provider_task_id" '{schema_version:1,provider_task_id:$id,handoff:"unconfirmed",reason:"the wake helper produced no result"}')"
     handoff="$(jq -r '.handoff // "unconfirmed"' <<< "$out")"

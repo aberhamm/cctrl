@@ -406,6 +406,39 @@ class BridgeHookTests(WakeBase, RegistryBase):
         got = app_host.classify_lock_holder(str(lock), app_bundle=self.bundle, run=noisy)
         self.assertEqual("other", got["status"])
 
+    def archive(self):
+        import sqlite3
+        con = sqlite3.connect(self.codex_home / "state_5.sqlite")
+        con.execute("UPDATE threads SET archived = 1 WHERE id = ?", (THREAD,))
+        con.commit()
+        con.close()
+
+    def test_archived_app_chat_is_refused_and_nothing_is_queued(self):
+        # Plan 123 P3: a known-archived chat the daemon does not host gets nothing queued and no wake.
+        self.archive()
+        for tag in ("desktop", "unset", "none"):
+            self.wakes.clear()
+            if tag == "unset":
+                write_record(self.sessions, THREAD)
+            elif tag == "desktop":
+                write_record(self.sessions, THREAD, app_host="desktop")
+            result = self.send()
+            self.assertEqual(("failed", "definitive", True),
+                             (result["status"], result["classification"], result["archived"]), tag)
+            self.assertIn("archived", result["reason"], tag)
+            self.assertEqual([], self.wakes, tag)
+            self.assertNotIn("thread/queue/add", self.server.methods(), tag)
+            self.assertEqual("failed", bridge.Daemon.outcome(result))
+            for path in self.sessions.glob("task-*.json"):
+                path.unlink()
+
+    def test_archived_daemon_chat_keeps_the_old_path(self):
+        self.archive()
+        write_record(self.sessions, THREAD, app_host="daemon")
+        result = self.send()
+        self.assertEqual("queued", result["status"])
+        self.assertIn("thread/queue/add", self.server.methods())
+
     def test_no_wake_switch_skips_the_call_but_stays_tracked(self):
         result = self.send(wake_skip="--no-wake")
         self.assertEqual([], self.wakes)

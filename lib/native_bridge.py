@@ -75,6 +75,7 @@ STEER_REASONS = {
     "declined": "recipient has not opted in to steering (or this sender is not on its allow list); queued instead",
     "stale": "the message was not dispatched within 60 seconds of being written; queued instead",
     "rate_limited": "at most one steer per sender and recipient every 2 minutes; queued instead",
+    "app-hosted": "recipient is an app-hosted chat (the desktop app holds it; the daemon cannot steer it); queued instead",
 }
 
 # The confirm sweep's row selection. Module constants so a test can EXPLAIN the real SQL.
@@ -1110,7 +1111,11 @@ class Daemon:
             self.store.event(mid, self.outcome(result), result)
 
     def steer_refusal(self, original):
-        """Why this steer must not be attempted (queue instead), or None. Checked in order: policy, age, rate."""
+        """Why this steer must not be attempted (queue instead), or None. Checked in order: app host, policy, age, rate."""
+        # Plan 123 P3: a chat the desktop app hosts is never steered through the daemon.
+        import app_host
+        if app_host.read_app_host(original["recipient"].split(":", 1)[1])[0] == "desktop":
+            return "app-hosted"
         policy = self.store.policy(original["recipient"])
         if policy["steer"] != "allow" or (policy["steer_from"] and original["sender"] not in policy["steer_from"]):
             return "declined"
