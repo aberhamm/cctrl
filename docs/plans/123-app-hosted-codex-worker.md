@@ -218,14 +218,33 @@ A new adapter subcommand, `codex_app_server.py handoff`, runs after the existing
 
    With a first message, the queue (`thread/queue/list`) also drains.
 6. **Record**: only after confirmation, one registry event sets `app_host: desktop`.
-   On timeout the result is `handoff: unconfirmed`; the record still gets
+   If the confirm step times out, the result is `handoff: unconfirmed`; the record still gets
    `app_host: desktop` (the daemon must not resume it either way), the queued message is
    left in place, and the output prints the recovery: open the chat in the desktop app,
    or `cctrl session wake-app <id>` (step 4 and 5 only). Never fall back to a daemon
    resume.
 
-The `--json` result gains `handoff` (`confirmed | unconfirmed | app-not-running |
-bootstrap-failed | release-timeout | not-requested`), `app_host`, and the wake/queue sub-results. Exit code is 0 only for
+The other timeouts do not give `unconfirmed`: a bootstrap that does not finish in
+time is `bootstrap-failed`, and a daemon that does not release the chat in time is
+`release-timeout`; both keep `app_host: daemon`.
+
+The `--json` result gains `handoff`, `app_host`, and the wake/queue sub-results.
+The `handoff` values:
+
+| `handoff` | Meaning | `app_host` | Exit |
+|---|---|---|---|
+| `confirmed` | the app holds the chat (and the first message, if any, is queued) | desktop | 0 |
+| `confirmed-bootstrap-unqueued` | the app holds the chat, but the first message failed to queue or its queue state is unclear; `queue_note` says which | desktop | 75 |
+| `unconfirmed` | the confirm step timed out, the wake failed or is switched off, or a cctrl tmux session or Codex process also names the chat | desktop | 75 |
+| `app-not-running` | the desktop app is not running; nothing was woken | desktop | 75 |
+| `archived` | the chat is archived; nothing was queued or woken | desktop | 65 |
+| `foreign-writer` | another Codex process holds the chat | desktop | 65 |
+| `bootstrap-failed` | the bootstrap turn failed or timed out, or the handoff failed before the release | daemon | 75 |
+| `release-timeout` | the daemon did not release the chat in time | daemon | 75 |
+| `release-failed` | `thread/unsubscribe` returned an error (`release_error`) | daemon | 75 |
+| `not-requested` | no chat was created | none | non-zero |
+
+A failed registry write exits 74 instead. Exit code is 0 only for
 `confirmed`. A non-zero `unconfirmed` still wrote a record and created a chat, so the
 output says: do not re-run `start` (that makes a second worker); run
 `cctrl session wake-app <id>` instead.

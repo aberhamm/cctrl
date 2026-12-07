@@ -3780,7 +3780,11 @@ _task_set_app_host() {
 # per-chat transition counter, so archive -> unarchive -> re-archive records every step,
 # while a repeat of the same observation (same record, same counter) is a duplicate. A
 # record already in the wanted state is left alone; `active` is only ever written over
-# `archived` (never over closed or released). No record: nothing to mark.
+# `archived`. Re-verify R1: a closed or released record is final here, so neither state is
+# written over it (archived returns 0, nothing to mark; active returns 1, keep the
+# refusal). R4: the state is read again inside the registry lock (the apply guard), so a
+# close that lands between the read and the write is not overwritten. No record: nothing
+# to mark.
 _task_codex_archive_event_id() {
     # Next lifecycle event id for this chat: codex-archive-state:<host>:<id>:<counter>:<state>.
     # The zero-padded counter also orders two transitions observed in the same second.
@@ -3801,8 +3805,7 @@ _task_mark_codex_lifecycle() {
     record_file="$(_task_record_file codex "$host_id" "$provider_task_id")" || return 1
     [[ -f "$record_file" && ! -L "$record_file" ]] || return 0
     current="$(jq -r '.lifecycle_state // empty' "$record_file" 2>/dev/null)" || return 1
-    [[ "$current" == "$state" ]] && return 0
-    [[ "$state" == archived || "$current" == archived ]] || return 1
+    _task_codex_lifecycle_skip "$current" "$state" && return "$TASK_CODEX_LIFECYCLE_RC"
     event_id="$(_task_codex_archive_event_id "$record_file" "$host_id" "$provider_task_id" "$state")" || return 1
     [[ -n "$event_id" ]] || return 1
     record_key="${record_file##*/}"; record_key="${record_key%.json}"
@@ -3817,9 +3820,34 @@ _task_mark_codex_lifecycle() {
          lifecycle_event:(if $state == "archived" then "codex-archived-observed" else "codex-unarchived-observed" end),
          reason:$reason}}
     ' > "$event_file" || { rm -f "$event_file"; return 1; }
-    result="$(_task_registry_apply_event "$record_key" "$event_file")" || result=""
+    # R4: apply only if the record still has the state read above (checked inside the lock).
+    result="$(_task_registry_apply_event "$record_key" "$event_file" \
+        "(.lifecycle_state // \"\") == $(jq -nc --arg s "$current" '$s')")" || result=""
     rm -f "$event_file"
-    case "$(jq -r '.status // empty' <<< "$result" 2>/dev/null)" in applied|duplicate) return 0 ;; *) return 1 ;; esac
+    case "$(jq -r '.status // empty' <<< "$result" 2>/dev/null)" in
+        applied|duplicate) return 0 ;;
+        guard-refused)
+            # The state changed under us: decide again on the state the lock saw; never write.
+            _task_codex_lifecycle_skip "$(jq -r '.lifecycle_state // empty' <<< "$result")" "$state" \
+                && return "$TASK_CODEX_LIFECYCLE_RC"
+            return 1 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Should a lifecycle mark be skipped (no write)? Returns 0 to skip, with the caller's
+# return code in TASK_CODEX_LIFECYCLE_RC; returns 1 when the write may go ahead.
+_task_codex_lifecycle_skip() {
+    local current="$1" state="$2"
+    TASK_CODEX_LIFECYCLE_RC=0
+    [[ "$current" == "$state" ]] && return 0
+    if [[ "$current" == closed || "$current" == released ]]; then
+        [[ "$state" == archived ]] || TASK_CODEX_LIFECYCLE_RC=1
+        return 0
+    fi
+    [[ "$state" == archived || "$current" == archived ]] && return 1
+    TASK_CODEX_LIFECYCLE_RC=1
+    return 0
 }
 
 _task_mark_codex_archived() {
@@ -5050,7 +5078,9 @@ PY
 }
 
 _task_registry_apply_event() {
-    local record_key="$1" event_file="$2" record_file input_file result_file output_file tmp status rc=0
+    # Optional $3: a jq guard run on the current record inside the lock. When it is false
+    # nothing is written and the result is {status:"guard-refused",lifecycle_state}.
+    local record_key="$1" event_file="$2" guard="${3:-}" record_file input_file result_file output_file tmp status rc=0 guarded=0
     [[ "$record_key" =~ ^(task-[0-9a-f]{64}|launch-[0-9a-f-]+)$ ]] || return 1
     [[ -f "$event_file" && ! -L "$event_file" ]] || return 1
     _cctrl_data_mkdir "$SESSION_METADATA_DIR" 700 || return 1
@@ -5071,7 +5101,11 @@ _task_registry_apply_event() {
             printf 'null\n' > "$input_file"
         fi
     fi
-    if (( rc == 0 )); then
+    if (( rc == 0 )) && [[ -n "$guard" ]] && ! jq -e "$guard" "$input_file" >/dev/null 2>&1; then
+        guarded=1
+        jq -c '{status:"guard-refused",lifecycle_state:(.lifecycle_state? // null)}' "$input_file" > "$result_file" || rc=1
+    fi
+    if (( rc == 0 && guarded == 0 )); then
         _task_registry_reduce_files "$input_file" "$event_file" > "$result_file" || rc=$?
     fi
     if (( rc == 0 )); then
@@ -12588,7 +12622,9 @@ _peer_deliver_one_locked() {
     if [[ "$dry_run" == "true" ]]; then
         if jq -e '(.capabilities // []) | index("app-server") != null' <<< "$peer_json" >/dev/null; then
             # Archive fix (c): run the helper's own checks (owner, archived, lock) in dry-run mode.
-            # It never connects to write and nothing is recorded.
+            # It never connects to write (no Codex write RPC). One local write can happen: when
+            # the registry says archived and the Codex state db says not, the shared verify
+            # lifts the mark with a registry lifecycle event (plan 123 P2 F2).
             PEER_DELIVER_TARGET="$(jq -r '.provider_task_id // empty' <<< "$peer_json")"
             if ! _peer_app_owned_verify "$PEER_DELIVER_TARGET" "$(jq -r '.dir // empty' <<< "$peer_json")" --dry-run; then
                 PEER_DELIVER_STATUS=failed; PEER_DELIVER_REASON=app-ownership-unverified

@@ -359,6 +359,28 @@ class WakeAppArchiveTests(WakeBase):
         self.assertEqual([], system.opens())
 
 
+class ArchiveStateReportTests(unittest.TestCase):
+    """Re-verify R2: lifting the registry mark needs a positive "not archived" from the db."""
+
+    def report(self, schema, rows):
+        with tempfile.TemporaryDirectory() as home:
+            con = sqlite3.connect(Path(home) / "state_5.sqlite")
+            con.execute(schema)
+            con.executemany("INSERT INTO threads VALUES (?, ?)", rows)
+            con.commit()
+            con.close()
+            return codex_handoff.archive_state_report("thread-a", codex_home=home)
+
+    def test_missing_archived_column_is_unknown(self):
+        got = self.report("CREATE TABLE threads (id TEXT PRIMARY KEY, archived_at TEXT)", [("thread-a", None)])
+        self.assertEqual((None, "unknown"), (got["archived"], got["archive_state"]))
+
+    def test_archived_column_still_answers(self):
+        schema = "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)"
+        self.assertEqual("active", self.report(schema, [("thread-a", 0)])["archive_state"])
+        self.assertEqual("archived", self.report(schema, [("thread-a", 1)])["archive_state"])
+
+
 class AdapterTests(unittest.TestCase):
     """The `codex_app_server.py handoff` subcommand: create and hand over on one connection."""
 
@@ -661,6 +683,62 @@ echo "rc=$rc state=$(jq -r .lifecycle_state "$rec")"
         result = shell(code)
         self.assertEqual("rc=1 state=closed\n", result.stdout, result.stderr)
 
+    def test_closed_or_released_record_gets_no_lifecycle_write(self):
+        # Re-verify R1 and M6: neither archived nor active is written over closed or released.
+        code = '''
+_task_register_app_owned_launch thread-a /tmp desktop || exit 40
+rec="$(_task_record_file codex "$host_id" thread-a)"
+for final in closed released; do
+    jq --arg s "$final" '.lifecycle_state=$s' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+    before="$(cat "$rec")"
+    a=0; _task_mark_codex_archived thread-a || a=$?
+    b=0; _task_mark_codex_active thread-a || b=$?
+    same=no; [[ "$(cat "$rec")" == "$before" ]] && same=yes
+    echo "$final archived_rc=$a active_rc=$b state=$(jq -r .lifecycle_state "$rec") unchanged=$same"
+done
+'''
+        result = shell(code)
+        self.assertEqual("closed archived_rc=0 active_rc=1 state=closed unchanged=yes\n"
+                         "released archived_rc=0 active_rc=1 state=released unchanged=yes\n",
+                         result.stdout, result.stderr)
+
+    def test_a_close_between_the_read_and_the_write_is_not_overwritten(self):
+        # Re-verify R4: the state is read again inside the registry lock. The event id step
+        # runs between the first read and the apply; closing the record there simulates the race.
+        code = '''
+_task_register_app_owned_launch thread-a /tmp desktop || exit 40
+rec="$(_task_record_file codex "$host_id" thread-a)"
+_task_mark_codex_archived thread-a || exit 41
+eval "orig_$(declare -f _task_codex_archive_event_id)"
+_task_codex_archive_event_id() {
+    jq '.lifecycle_state="closed"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+    orig__task_codex_archive_event_id "$@"
+}
+rc=0; _task_mark_codex_active thread-a || rc=$?
+echo "rc=$rc state=$(jq -r .lifecycle_state "$rec") active_events=$(jq '[.registry_event_ids[] | select(endswith(":active"))] | length' "$rec")"
+'''
+        result = shell(code)
+        self.assertEqual("rc=1 state=closed active_events=0\n", result.stdout, result.stderr)
+
+    def test_apply_guard_refuses_without_writing(self):
+        code = '''
+_task_register_app_owned_launch thread-a /tmp desktop || exit 40
+rec="$(_task_record_file codex "$host_id" thread-a)"
+key="${rec##*/}"; key="${key%.json}"
+before="$(cat "$rec")"
+ev="$TEST_SCRATCH/ev.json"
+jq -n --arg id thread-a --arg host "$host_id" '{version:1,event_id:"guard-test",event_type:"observe",provider:"codex",
+  provider_task_id:$id,host_id:$host,source:"test",source_instance_id:$id,source_sequence:null,source_cursor:null,
+  expected_record_digest:null,observed_at:"2026-12-07T00:00:00Z",
+  payload:{authority_class:"authoritative",lifecycle_state:"closed",lifecycle_event:"x",reason:"x"}}' > "$ev"
+out="$(_task_registry_apply_event "$key" "$ev" '.lifecycle_state == "archived"')"
+same=no; [[ "$(cat "$rec")" == "$before" ]] && same=yes
+echo "$(jq -c . <<< "$out") unchanged=$same"
+'''
+        result = shell(code)
+        self.assertEqual('{"status":"guard-refused","lifecycle_state":"active"} unchanged=yes\n',
+                         result.stdout, result.stderr)
+
     def test_no_record_is_a_no_op(self):
         result = shell('_task_mark_codex_archived thread-zzz && ls "$CCTRL_SESSION_METADATA_DIR" | grep -c task- || true')
         self.assertEqual("0\n", result.stdout, result.stderr)
@@ -698,7 +776,8 @@ _peer_doorbell_push_cap_ok() { return 0; }
 '''
 
 
-# Writes the scratch Codex state db: 1 archived, 0 not, garbage = unreadable, absent = no db.
+# Writes the scratch Codex state db: 1 archived, 0 not, garbage = unreadable, absent = no db,
+# nocol = a threads table with no archived column.
 STATE_DB = r'''
 set_db() {
     command python3 - "$CODEX_HOME/state_5.sqlite" "$1" <<'PY'
@@ -708,6 +787,12 @@ if os.path.exists(path):
     os.unlink(path)
 if value == "garbage":
     open(path, "w").write("not a sqlite db")
+elif value == "nocol":
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived_at TEXT)")
+    con.execute("INSERT INTO threads VALUES ('thread-a', NULL)")
+    con.commit()
+    con.close()
 elif value != "absent":
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)")
@@ -791,6 +876,47 @@ done
                          "absent thread is archived archived helper=no\n"
                          "1 thread is archived archived helper=no\n", result.stdout)
 
+    def test_missing_archived_column_keeps_the_mark_and_says_unknown(self):
+        # Re-verify R2: no archived column is unknown, so the mark stays.
+        result = self.run_code('''
+_task_mark_codex_archived thread-a || exit 41
+set_db nocol
+echo "helper=$(command python3 "$SCRIPT_DIR/lib/codex_handoff.py" archive-state thread-a --codex-home "$CODEX_HOME" | jq -r .archive_state)"
+rc=0; _peer_app_owned_verify thread-a /tmp || rc=$?
+echo "rc=$rc flag=$PEER_APP_VERIFY_ARCHIVED state=$(state)"
+''')
+        self.assertEqual("helper=unknown\nrc=1 flag=true state=archived\n", result.stdout)
+
+    def test_closed_or_released_record_is_not_resurrected_by_archive_then_unarchive(self):
+        # Re-verify R1: archived observed, then unarchived, never turns a final record active.
+        result = self.run_code('''
+for final in closed released; do
+    jq --arg s "$final" '.lifecycle_state=$s' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+    set_db 1
+    _task_mark_codex_archived thread-a "wake-app found the chat archived" || exit 41
+    a="$(state)"
+    set_db 0
+    rc=0; _peer_app_owned_verify thread-a /tmp || rc=$?
+    echo "$final after-mark=$a after-recheck=$(state) verify_rc=$rc marks=$(jq '[.registry_event_ids[] | select(startswith("codex-archive-state:"))] | length' "$rec")"
+done
+''')
+        # closed stays refused. released keeps the result of its own, unchanged gate (the
+        # verify refuses only archived and closed); neither is marked archived or lifted to active.
+        self.assertEqual("closed after-mark=closed after-recheck=closed verify_rc=1 marks=0\n"
+                         "released after-mark=released after-recheck=released verify_rc=0 marks=0\n",
+                         result.stdout)
+
+    def test_a_failed_active_write_keeps_the_archived_refusal(self):
+        # Re-verify M2: the db says not archived but the write fails; the refusal says archived.
+        result = self.run_code('''
+_task_mark_codex_archived thread-a || exit 41
+set_db 0
+_task_mark_codex_active() { return 1; }
+rc=0; _peer_app_owned_verify thread-a /tmp || rc=$?
+echo "rc=$rc flag=$PEER_APP_VERIFY_ARCHIVED reason=$(jq -r .reason <<< "$PEER_APP_VERIFY_OUT") state=$(state)"
+''')
+        self.assertEqual("rc=1 flag=true reason=thread is archived state=archived\n", result.stdout)
+
     def test_unknown_archive_state_reaches_the_result_json(self):
         # Open question 6: unknown still fails open, and the result says so.
         result = self.run_code('''
@@ -830,6 +956,17 @@ echo "rc=$rc app_host=$(jq -r .app_host "$(_task_record_file codex "$host_id" th
 
     def test_plain_receipt_records_daemon(self):
         self.assertEqual("rc=0 app_host=daemon", self.recover(False))
+
+    def test_plain_receipt_keeps_an_existing_desktop_record_desktop(self):
+        # Re-verify R3 (M4): a plain receipt never turns a desktop chat into a daemon one.
+        pre = "_task_register_app_owned_launch thread-r /tmp desktop || exit 41\n"
+        self.assertEqual("rc=0 app_host=desktop", self.recover(False, pre))
+
+    def test_failed_desktop_write_exits_74(self):
+        # Re-verify M5: a failed desktop write is a registry persistence failure.
+        pre = ("_task_register_app_owned_launch thread-r /tmp daemon || exit 41\n"
+               "_task_set_app_host() { return 1; }\n")
+        self.assertEqual("rc=74 app_host=daemon", self.recover(True, pre))
 
 
 class DeliveryShellTests(unittest.TestCase):

@@ -467,6 +467,33 @@ survives a daemon restart in the middle of a send.
 everywhere. A bridge daemon started before this change keeps its old behaviour
 (no wake, no notes) until it is restarted with `cctrl bridge stop`.
 
+### App-owned chats: the registry archive mark
+
+Mailbox delivery to an app-owned Codex chat (`peer deliver`, and `cctrl session
+wake-app`) can find the chat archived. cctrl then records that in its own task
+registry: one `observe` event sets the record's lifecycle to `archived`. While
+the record says archived, every gate that checks app ownership (delivery,
+`--dry-run`, register, sender binding, reachability) refuses with
+`thread is archived` and never calls the app server.
+
+- **Unarchive re-check.** When the record says archived, the gate reads the
+  `archived` column of the Codex state database (read-only, no rollout-path
+  fallback). Only an explicit "not archived" lifts the mark: an `active` event is
+  written, and the gate carries on. An unreadable database, a chat missing from
+  it, a `threads` table with no `archived` column, or a failed write keeps the
+  refusal. Each archive and unarchive step is recorded with its own event, so
+  archive, unarchive and re-archive all show in the record.
+- **Closed and released records are final.** Neither `archived` nor `active` is
+  written over a record that is `closed` or `released`, so an archive followed by
+  an unarchive never brings a closed chat back. The state is read again inside
+  the registry lock before the event is written.
+- **`--dry-run` makes no Codex write**, but it runs the same gate, so lifting
+  the mark can write that one local registry event.
+- **`archive_state: unknown`.** When the archive check could not tell (no
+  readable state database row), delivery still goes ahead (fails open, as before)
+  and the `peer deliver` result JSON says `archive_state: "unknown"`. A known
+  state adds nothing.
+
 ## Steer: correcting a running Codex turn
 
 `--steer` injects text into the recipient's **running** Codex turn

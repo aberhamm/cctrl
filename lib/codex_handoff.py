@@ -115,6 +115,20 @@ def archived(thread_id: str, codex_home: str | None, path: Any = None) -> bool |
         return None
 
 
+def state_db_archived(thread_id: str, codex_home: str | None) -> bool | None:
+    """The Codex state db's archived flag only (read-only, no rollout fallback). None is unknown,
+    including a threads table with no `archived` column."""
+    if not (isinstance(codex_home, str) and os.path.isabs(codex_home)):
+        return None
+    try:
+        import peer_doctor_messaging as pdm
+        states = pdm.thread_archive_states(pdm.codex_state_db({"CODEX_HOME": codex_home}), [thread_id], strict=True)
+    except Exception:
+        return None
+    value = states.get(thread_id) if states is not None else None
+    return value if isinstance(value, bool) else None
+
+
 def bootstrap(client: Any, thread_id: str, *, options: dict[str, Any], timeout: float, poll: float,
               sleep: Callable[[float], None], clock: Callable[[], float]) -> dict[str, Any]:
     """Run the bootstrap turn on the creating connection; wait for completed, idle and a rollout file."""
@@ -378,11 +392,12 @@ def archive_state_report(thread_id: str, *, codex_home: str | None = None) -> di
     """`codex_handoff.py archive-state`: the Codex state db's archived flag, read-only (no rollout path).
 
     The shell asks this when its registry says archived, so a chat Matthew unarchived in
-    the app becomes deliverable again. archived is true, false, or null (db unreadable or
-    the chat not in it); only false may lift the registry's archived mark.
+    the app becomes deliverable again. archived is true, false, or null (db unreadable, the
+    chat not in it, or no `archived` column); only false may lift the registry's archived
+    mark, so a schema without the column is unknown here, never a silent false.
     """
     home = codex_home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
-    value = archived(thread_id, home)
+    value = state_db_archived(thread_id, home)
     return {"schema_version": 1, "provider_task_id": thread_id, "archived": value,
             "archive_state": "archived" if value is True else ("active" if value is False else "unknown")}
 

@@ -314,9 +314,11 @@ def codex_state_db(env) -> Path | None:
     return max(dbs, key=rank) if dbs else None
 
 
-def thread_archive_states(db: Path | None, ids: list[str]) -> dict[str, bool | None] | None:
+def thread_archive_states(db: Path | None, ids: list[str], *, strict: bool = False) -> dict[str, bool | None] | None:
     """{thread id: archived?} from the Codex state db, opened read-only; a missing id maps to None.
-    Returns None when the db is absent or unreadable (the caller degrades to INFO)."""
+    Returns None when the db is absent or unreadable (the caller degrades to INFO).
+    A threads table without an `archived` column reads as not archived, unless strict:
+    then every id maps to None (unknown), for callers that need a positive answer."""
     if db is None:
         return None
     try:
@@ -325,6 +327,8 @@ def thread_archive_states(db: Path | None, ids: list[str]) -> dict[str, bool | N
             cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
             if "id" not in cols:
                 return None
+            if "archived" not in cols and strict:
+                return {tid: None for tid in ids}
             field = "archived" if "archived" in cols else "0"
             out: dict[str, bool | None] = {}
             for tid in ids:
