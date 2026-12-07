@@ -17,11 +17,12 @@ so the chat is then handed over, all on the connection that created it:
      live tmux owner / argv checks before it records the result.
 
 Result `handoff`: confirmed | unconfirmed | app-not-running | bootstrap-failed |
-release-timeout | not-requested, plus two refusals Matthew folded in on
+release-timeout | not-requested | confirmed-bootstrap-unqueued (the app took the
+chat but the first message failed or was ambiguous to queue; exit 75), plus two refusals Matthew folded in on
 2026-12-04: archived (the chat is archived, nothing is queued or woken) and
 foreign-writer (a CLI or tmux session holds the chat). `app_host` is the value
 the shell records: daemon only when the chat never left the daemon
-(bootstrap-failed, release-timeout); desktop in every other case, so the
+(bootstrap-failed, release-timeout, release-failed: thread/unsubscribe returned an error); desktop in every other case, so the
 daemon never resumes it.
 
 `wake-app` (cctrl session wake-app) is steps 4 and 5 for an existing
@@ -53,7 +54,8 @@ CONFIRM_TIMEOUT = 60.0
 CONFIRM_POLL = 2.0
 
 HANDOFF_STATES = ("confirmed", "unconfirmed", "app-not-running", "bootstrap-failed", "release-timeout",
-                  "not-requested", "archived", "foreign-writer")
+                  "not-requested", "archived", "foreign-writer", "confirmed-bootstrap-unqueued",
+                  "release-failed")
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -281,6 +283,13 @@ def handoff_on_client(client: Any, thread_id: str, *, message: str | None, optio
             # The daemon let go but a CLI or tmux writer holds the chat: refuse, never resume it here.
             result.update(handoff="foreign-writer", app_host="desktop", reason=rel.get("reason"))
             return result
+        if rel["status"] == "failed":
+            # thread/unsubscribe itself returned an error: the daemon may still hold the chat.
+            err = rel.get("error") or {}
+            detail = err.get("reason") if isinstance(err, dict) else None
+            result.update(handoff="release-failed", reason=(rel.get("reason") or "thread/unsubscribe failed")
+                          + (": " + str(detail) if detail else ""), release_error=err)
+            return result
         if rel["status"] != "released":
             result.update(handoff="release-timeout", reason=rel.get("reason"))
             return result
@@ -306,7 +315,12 @@ def handoff_on_client(client: Any, thread_id: str, *, message: str | None, optio
                                        run=run, open_bin=open_bin, app_bundle=app_bundle, state_dir=state_dir,
                                        sleep=sleep, clock=clock, enabled=enabled))
         if result["handoff"] == "confirmed" and result["queue"].get("status") not in {"queued", "not-requested"}:
-            result["queue_note"] = "the chat moved to the desktop app, but the first message was not queued; do not resend blindly if it was ambiguous"
+            # The app took the chat but the first message never queued (failed or ambiguous):
+            # keep the wake, but this is not a confirmed start (exit 75 in the shell).
+            result["handoff"] = "confirmed-bootstrap-unqueued"
+            result["queue_note"] = ("the chat moved to the desktop app, but the first message was not queued (queue "
+                                    + str(result["queue"].get("status")) + "); check the chat in the app before "
+                                    "sending it again: an ambiguous queue may have landed")
         return result
     except Exception as exc:  # never raise into the launch: the chat exists either way
         result.setdefault("reason", "handoff failed: " + (str(exc) or exc.__class__.__name__))
@@ -360,16 +374,35 @@ def wake_app_report(thread_id: str, *, codex_home: str | None = None, settings: 
     return result
 
 
+def archive_state_report(thread_id: str, *, codex_home: str | None = None) -> dict[str, Any]:
+    """`codex_handoff.py archive-state`: the Codex state db's archived flag, read-only (no rollout path).
+
+    The shell asks this when its registry says archived, so a chat Matthew unarchived in
+    the app becomes deliverable again. archived is true, false, or null (db unreadable or
+    the chat not in it); only false may lift the registry's archived mark.
+    """
+    home = codex_home or os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    value = archived(thread_id, home)
+    return {"schema_version": 1, "provider_task_id": thread_id, "archived": value,
+            "archive_state": "archived" if value is True else ("active" if value is False else "unknown")}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="App-hosted Codex chats (plan 123 P2).")
     sub = parser.add_subparsers(dest="command", required=True)
     wake = sub.add_parser("wake-app", help="wake the running desktop app for an app-hosted chat and confirm it took it")
     wake.add_argument("thread_id")
     wake.add_argument("--codex-home")
+    state = sub.add_parser("archive-state", help="read-only: does the Codex state db mark the chat archived?")
+    state.add_argument("thread_id")
+    state.add_argument("--codex-home")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", args.thread_id):
         print(json.dumps({"schema_version": 1, "handoff": "unconfirmed", "reason": "invalid thread id"}))
         return 64
+    if args.command == "archive-state":
+        print(json.dumps(archive_state_report(args.thread_id, codex_home=args.codex_home)))
+        return 0
     result = wake_app_report(args.thread_id, codex_home=args.codex_home)
     print(json.dumps(result))
     return 0 if result.get("handoff") == "confirmed" else 75

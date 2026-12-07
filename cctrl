@@ -3773,30 +3773,70 @@ _task_set_app_host() {
 }
 
 # Archive fix (d), Matthew 2026-12-04: delivery found the chat archived in the Codex
-# state db, so the registry lifecycle reads archived too. One observe event through the
-# supported writer, no owner fields; the fixed event id makes a repeat a duplicate, and
-# a record that already reads archived is left alone. No record: nothing to mark.
-_task_mark_codex_archived() {
-    local provider_task_id="$1" reason="${2:-the Codex state db marks the chat archived}" host_id record_file record_key event_file result
+# state db, so the registry lifecycle reads archived too. Plan 123 P2 verify F2: the mark
+# is recoverable. When the record says archived and the Codex state db (read-only) says
+# the chat is not, _peer_app_owned_verify writes an `active` observation the same way.
+# One observe event through the supported writer, no owner fields. The event id carries a
+# per-chat transition counter, so archive -> unarchive -> re-archive records every step,
+# while a repeat of the same observation (same record, same counter) is a duplicate. A
+# record already in the wanted state is left alone; `active` is only ever written over
+# `archived` (never over closed or released). No record: nothing to mark.
+_task_codex_archive_event_id() {
+    # Next lifecycle event id for this chat: codex-archive-state:<host>:<id>:<counter>:<state>.
+    # The zero-padded counter also orders two transitions observed in the same second.
+    local record_file="$1" host_id="$2" provider_task_id="$3" state="$4"
+    jq -r --arg p "codex-archive-state:$host_id:$provider_task_id:" --arg state "$state" '
+        [ (.registry_event_ids // [])[], ((.lifecycle_observations // [])[] | .event_id) ]
+        | map(select(type == "string" and startswith($p)) | ltrimstr($p) | split(":")[0] | (tonumber? // empty))
+        | ((max // 0) + 1) as $n
+        | $p + (("00000000" + ($n | tostring))[-8:]) + ":" + $state
+    ' "$record_file"
+}
+
+_task_mark_codex_lifecycle() {
+    local provider_task_id="$1" state="$2" reason="$3" host_id record_file record_key event_file result current event_id
     [[ "$provider_task_id" =~ ^[A-Za-z0-9_-]{1,160}$ ]] || return 1
+    [[ "$state" == archived || "$state" == active ]] || return 1
     host_id="$(_cctrl_host_id)" || return 1
     record_file="$(_task_record_file codex "$host_id" "$provider_task_id")" || return 1
     [[ -f "$record_file" && ! -L "$record_file" ]] || return 0
-    [[ "$(jq -r '.lifecycle_state // empty' "$record_file" 2>/dev/null)" == archived ]] && return 0
+    current="$(jq -r '.lifecycle_state // empty' "$record_file" 2>/dev/null)" || return 1
+    [[ "$current" == "$state" ]] && return 0
+    [[ "$state" == archived || "$current" == archived ]] || return 1
+    event_id="$(_task_codex_archive_event_id "$record_file" "$host_id" "$provider_task_id" "$state")" || return 1
+    [[ -n "$event_id" ]] || return 1
     record_key="${record_file##*/}"; record_key="${record_key%.json}"
     event_file="$(mktemp "$SESSION_METADATA_DIR/.task-event.XXXXXX")" || return 1
-    jq -n --arg id "$provider_task_id" --arg host "$host_id" --arg reason "$reason" \
-        --arg observed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '
-      {version:1,event_id:("codex-archived:"+$host+":"+$id),event_type:"observe",
+    jq -n --arg id "$provider_task_id" --arg host "$host_id" --arg reason "$reason" --arg event_id "$event_id" \
+        --arg state "$state" --arg observed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '
+      {version:1,event_id:$event_id,event_type:"observe",
        provider:"codex",provider_task_id:$id,host_id:$host,
        source:"cctrl-peer-delivery",source_instance_id:$id,source_sequence:null,source_cursor:null,
        expected_record_digest:null,observed_at:$observed,
-       payload:{authority_class:"authoritative",lifecycle_state:"archived",
-         lifecycle_event:"codex-archived-observed",reason:$reason}}
+       payload:{authority_class:"authoritative",lifecycle_state:$state,
+         lifecycle_event:(if $state == "archived" then "codex-archived-observed" else "codex-unarchived-observed" end),
+         reason:$reason}}
     ' > "$event_file" || { rm -f "$event_file"; return 1; }
     result="$(_task_registry_apply_event "$record_key" "$event_file")" || result=""
     rm -f "$event_file"
     case "$(jq -r '.status // empty' <<< "$result" 2>/dev/null)" in applied|duplicate) return 0 ;; *) return 1 ;; esac
+}
+
+_task_mark_codex_archived() {
+    _task_mark_codex_lifecycle "$1" archived "${2:-the Codex state db marks the chat archived}"
+}
+
+_task_mark_codex_active() {
+    _task_mark_codex_lifecycle "$1" active "${2:-the Codex state db no longer marks the chat archived}"
+}
+
+# Read-only Codex state db check (bridge_codex._archived, no rollout path): prints
+# archived | active | unknown. Unknown covers an unreadable db and a chat not in it.
+_codex_archive_state() {
+    local out value
+    out="$(python3 "$SCRIPT_DIR/lib/codex_handoff.py" archive-state "$1" --codex-home "$CODEX_DIR" 2>/dev/null)" || { printf unknown; return 0; }
+    value="$(jq -r '.archive_state // "unknown"' <<< "$out" 2>/dev/null)" || value=unknown
+    case "$value" in archived|active) printf '%s' "$value" ;; *) printf unknown ;; esac
 }
 
 _app_owned_target_dir() {
@@ -3933,12 +3973,12 @@ _launch_app_owned_codex() {
         handoff="$(jq -r '.handoff // empty' <<< "$adapter_out" 2>/dev/null || true)"
         app_host_value="$(jq -r '.app_host // empty' <<< "$adapter_out" 2>/dev/null || true)"
         case "$handoff" in
-            confirmed|unconfirmed|app-not-running|bootstrap-failed|release-timeout|not-requested|archived|foreign-writer) ;;
+            confirmed|confirmed-bootstrap-unqueued|unconfirmed|app-not-running|bootstrap-failed|release-timeout|release-failed|not-requested|archived|foreign-writer) ;;
             *) handoff=unconfirmed; handoff_reason="the adapter reported no handoff result" ;;
         esac
         # Fail closed: anything but an explicit daemon keeps the daemon from resuming the chat.
         [[ "$app_host_value" == daemon ]] || app_host_value=desktop
-        if [[ "$handoff" == confirmed && -n "$provider_task_id" ]]; then
+        if [[ "$handoff" == confirmed || "$handoff" == confirmed-bootstrap-unqueued ]] && [[ -n "$provider_task_id" ]]; then
             # The lock says the app holds the chat; also make sure no cctrl tmux session or
             # Codex process names it (a second writer the lock check could miss).
             if _codex_thread_has_live_tmux_owner "$provider_task_id"; then
@@ -3951,7 +3991,8 @@ _launch_app_owned_codex() {
         case "$handoff" in
             unconfirmed) next_step="Do not re-run start. Run: cctrl session wake-app $provider_task_id" ;;
             app-not-running) next_step="Open the ChatGPT desktop app, then run: cctrl session wake-app $provider_task_id" ;;
-            release-timeout|bootstrap-failed) next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls" ;;
+            confirmed-bootstrap-unqueued) next_step="Do not re-run start. The chat is in the desktop app without its first message: check it in the app, then send the task there if it is missing" ;;
+            release-timeout|release-failed|bootstrap-failed) next_step="The chat stayed on the daemon (app_host: daemon). Do not re-run start blindly; check it with: cctrl session ls" ;;
         esac
     fi
     if [[ -n "$provider_task_id" ]]; then
@@ -3986,12 +4027,12 @@ _launch_app_owned_codex() {
           . + {app_hosted:true,handoff:$handoff,app_host:$app_host,
                handoff_reason:(if $reason=="" then null else $reason end),
                next_step:(if $next=="" then null else $next end),
-               wake:(.wake // null),queue:(.queue // null),confirm:(.confirm // null)}
+               wake:(.wake // null),queue:(.queue // null),confirm:(.confirm // null),queue_note:(.queue_note // null)}
         ' <<< "$result")"
     fi
     if $json; then printf '%s\n' "$result" | jq .; else
         jq -r '"Task creation: \(.task_creation_outcome)\nTask id: \(.provider_task_id // "unknown")\nHost: \(.host)\nOwner/runtime: \(.owner)/\(.runtime)\nFirst turn: \(.turn_outcome)\nRegistry persisted: \(.registry_persisted)\n\(.open_hint)" + (if .recovery_command then "\nRecovery: \(.recovery_command)" else "" end)
-          + (if .app_hosted then "\nHandoff to the desktop app: \(.handoff) (app_host: \(.app_host))" + (if .handoff_reason then "\nReason: \(.handoff_reason)" else "" end) + (if .next_step then "\nNext: \(.next_step)" else "" end) else "" end)' <<< "$result"
+          + (if .app_hosted then "\nHandoff to the desktop app: \(.handoff) (app_host: \(.app_host))" + (if .handoff_reason then "\nReason: \(.handoff_reason)" else "" end) + (if .queue_note then "\nFirst message: \(.queue_note)" else "" end) + (if .next_step then "\nNext: \(.next_step)" else "" end) else "" end)' <<< "$result"
     fi
     return "$rc"
 }
@@ -10149,9 +10190,15 @@ _peer_app_owned_verify() {
     record="$(_task_record_file codex "$host_id" "$thread_id")" || return 1
     [[ -f "$record" ]] || return 1
     if [[ "$(jq -r '.lifecycle_state // empty' "$record" 2>/dev/null)" == archived ]]; then
-        PEER_APP_VERIFY_ARCHIVED=true
-        PEER_APP_VERIFY_OUT='{"status":"failed","reason":"thread is archived","archived":true,"source":"cctrl registry"}'
-        return 1
+        # F2: the registry mark is not the last word. Ask the Codex state db (read-only); only
+        # an explicit "not archived" lifts the mark (through the supported event path). An
+        # unreadable db, a chat missing from it, or a failed write keeps the refusal.
+        if [[ "$(_codex_archive_state "$thread_id")" != active ]] \
+            || ! _task_mark_codex_active "$thread_id" "the Codex state db no longer marks the chat archived"; then
+            PEER_APP_VERIFY_ARCHIVED=true
+            PEER_APP_VERIFY_OUT='{"status":"failed","reason":"thread is archived","archived":true,"source":"cctrl registry"}'
+            return 1
+        fi
     fi
     jq -e --arg id "$thread_id" --arg cwd "$cwd" '
         .provider_task_id == $id and .control_owner == "app" and
@@ -12215,6 +12262,7 @@ _peer_delivery_result_json() {
       --arg ring_rings "${PEER_DELIVER_RING_RINGS:-}" \
       --arg ring_max "${PEER_DELIVER_RING_MAX:-}" \
       --arg error "${PEER_DELIVER_ERROR:-}" \
+      --arg archive_state "${PEER_DELIVER_ARCHIVE_STATE:-}" \
       '{
         peer: $peer,
         status: $status,
@@ -12229,7 +12277,8 @@ _peer_delivery_result_json() {
       + (if $message_id != "" then {message_id: $message_id} else {} end)
       + (if $socket_skipped != "" then {socket_skipped_reason: $socket_skipped} else {} end)
       + (if $ring_max != "" then {ring_cap: {rings_last_hour: ($ring_rings | tonumber), max_rings_per_hour: ($ring_max | tonumber)}} else {} end)
-      + (if $error != "" then {error: (try ($error | fromjson) catch {reason: $error})} else {} end)'
+      + (if $error != "" then {error: (try ($error | fromjson) catch {reason: $error})} else {} end)
+      + (if $archive_state != "" then {archive_state: $archive_state} else {} end)'
 }
 
 _peer_print_delivery_human() {
@@ -12307,6 +12356,8 @@ _peer_app_deliver_locked() {
     PEER_DELIVER_REASON="$(jq -r '.reason // empty' <<< "$out" 2>/dev/null || true)"
     # Archive fix (b): keep the helper's real error (its phase names the RPC method).
     PEER_DELIVER_ERROR="$(jq -c '.error // empty | select(type == "object")' <<< "$out" 2>/dev/null || true)"
+    # Open question 6: an unknown archive state fails open, but the result says so.
+    PEER_DELIVER_ARCHIVE_STATE="$(jq -r '.archive_state // empty | select(. == "unknown")' <<< "$out" 2>/dev/null || true)"
     if [[ "$(jq -r '.archived // false' <<< "$out" 2>/dev/null)" == true ]]; then
         _task_mark_codex_archived "$thread" "peer delivery found the chat archived" || true
     fi
@@ -12369,6 +12420,7 @@ _peer_deliver_one_locked() {
     PEER_DELIVER_REASON=""
     PEER_DELIVER_NUDGE=""
     PEER_DELIVER_ERROR=""
+    PEER_DELIVER_ARCHIVE_STATE=""
     PEER_DELIVER_MESSAGE_ID="$inline_id"
     PEER_DELIVER_DRY_RUN="$dry_run"
     PEER_DELIVER_INLINE=false
@@ -19456,7 +19508,9 @@ _session_recover_app_owned() {
         # Plan 123 P2: a chat started with --app-hosted belongs to the desktop app.
         local recovered_host=daemon
         [[ "$(jq -r '.app_hosted // false' "$receipt" 2>/dev/null)" == true ]] && recovered_host=desktop
-        if ! _task_register_app_owned_launch "$provider_task_id" "$cwd" "$recovered_host"; then
+        # An existing record keeps its old app_host on re-registration: set desktop explicitly.
+        if ! _task_register_app_owned_launch "$provider_task_id" "$cwd" "$recovered_host" \
+            || { [[ "$recovered_host" == desktop ]] && ! _task_set_app_host "$provider_task_id" desktop; }; then
             rc=74
             out="$(jq -c '. + {registry_persisted:false,error:"registry persistence failed"}' <<< "$out")"
         else

@@ -79,6 +79,17 @@ class DeliveryTests(unittest.TestCase):
         self.state_db(False)
         self.client.thread['status']={'type':'notLoaded'}
         self.assertEqual('accepted', self.run_delivery(codex_home=self.tmp.name)['status'])
+    def test_unknown_archive_state_fails_open_but_says_so(self):
+        # Open question 6: no state db and no rollout path, so the archive state is unknown.
+        self.client.thread['status']={'type':'notLoaded'}
+        result=self.run_delivery(codex_home=self.tmp.name)
+        self.assertEqual(('accepted','unknown'), (result['status'],result.get('archive_state')))
+        verified=self.run_delivery(codex_home=self.tmp.name, verify_only=True, receipt_file=None)
+        self.assertEqual(('verified','unknown'), (verified['status'],verified.get('archive_state')))
+    def test_known_archive_state_adds_nothing(self):
+        self.state_db(False)
+        self.client.thread['status']={'type':'notLoaded'}
+        self.assertNotIn('archive_state', self.run_delivery(codex_home=self.tmp.name))
     def test_old_dead_archived_field_is_not_the_check(self):
         # The removed check read thread['archived'], a field Codex never sends; the state db decides.
         self.state_db(False)

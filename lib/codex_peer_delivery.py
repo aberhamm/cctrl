@@ -105,7 +105,18 @@ def _int_or_none(value):
     return value if type(value) is int else None
 
 
-def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned, dry_run=False, verify_only=False, codex_home=None, app_host=None, lock_runner=None):
+def deliver(client, **kwargs):
+    # Open question 6 (2026-12-07): an unknown archive state still fails open (a state db
+    # schema drift must not block all mail), but the result says so.
+    seen = {}
+    result = _deliver(client, archive_seen=seen, **kwargs)
+    if seen.get('state', 'unchecked') is None and isinstance(result, dict) and not result.get('archived'):
+        result['archive_state'] = 'unknown'
+    return result
+
+
+def _deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned, dry_run=False, verify_only=False, codex_home=None, app_host=None, lock_runner=None, archive_seen=None):
+    archive_seen = {} if archive_seen is None else archive_seen
     # app_host is the cctrl record's value for this chat: only 'daemon' may be resumed on the
     # daemon. Every other value (desktop, unset, none, unknown, None) gets the desktop-app
     # ownership check, is queued (notLoaded) or deferred (idle), and is never resumed or sent
@@ -131,7 +142,8 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
                 raise ValueError('connected server returned invalid codexHome')
             # Archive fix (a): an archived chat is refused before any lock check, read,
             # resume or queue, in every mode (delivery, dry run, verify).
-            if archived_state(thread_id, None, codex_home) is True:
+            archive_seen['state'] = archived_state(thread_id, None, codex_home)
+            if archive_seen['state'] is True:
                 return archived_result()
             lock = Path(codex_home) / 'thread-writer-locks' / (thread_id + '.lock')
             if app_host != 'daemon':
@@ -171,7 +183,8 @@ def deliver(client, *, thread_id, cwd, body, attempt_id, receipt_file, app_owned
                     raise ValueError('writer lock belongs to a thread not loaded by connected desktop server')
         thread = checked_thread(client.thread_read(thread_id, include_turns=False), thread_id, cwd)
         # Second look with the rollout path thread/read reports (covers a state db that cannot be read).
-        if archived_state(thread_id, thread.get('path'), codex_home) is True:
+        archive_seen['state'] = archived_state(thread_id, thread.get('path'), codex_home)
+        if archive_seen['state'] is True:
             return archived_result()
         if old and old.get('outcome') == 'accepted' and isinstance(old.get('turn_id'), str) and old['turn_id']:
             return {'status': 'accepted', 'turn_id': old['turn_id'], 'reason': 'previous submission receipt confirmed'}

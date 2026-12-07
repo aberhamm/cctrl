@@ -239,13 +239,61 @@ class HandoffTests(WakeBase):
         self.assertEqual("unconfirmed", result["handoff"])
         self.assertFalse(result["confirm"]["queue_drained"])
 
-    def test_queue_failure_still_wakes_and_reports_it(self):
+    def test_queue_failure_still_wakes_but_is_not_confirmed(self):
+        # Verify F1: the app took the chat, but the first message never queued (ambiguous).
         system = self.system()
         client = FakeClient(system, self.codex_home, queue_fails=True)
         result = self.handoff(client, message="x")
         self.assertEqual("ambiguous", result["queue"]["status"])
-        self.assertEqual("confirmed", result["handoff"])
-        self.assertIn("queue_note", result)
+        self.assertEqual(("confirmed-bootstrap-unqueued", "desktop"), (result["handoff"], result["app_host"]))
+        self.assertIn("not queued (queue ambiguous)", result["queue_note"])
+        self.assertEqual(1, len(system.opens()))  # the wake is kept
+        self.assertEqual("confirmed", result["confirm"]["status"])
+        self.assert_never_resumed(client)
+        self.assertIn("confirmed-bootstrap-unqueued", codex_handoff.HANDOFF_STATES)
+
+    def test_failed_queue_is_not_confirmed_either(self):
+        import bridge_codex
+        system = self.system()
+        client = FakeClient(system, self.codex_home)
+        with patch.object(bridge_codex, "enqueue", lambda *a, **k: {"status": "failed", "reason": "refused"}):
+            result = self.handoff(client, message="x")
+        self.assertEqual("confirmed-bootstrap-unqueued", result["handoff"])
+        self.assertIn("queue failed", result["queue_note"])
+
+    def test_unreadable_queue_during_confirm_is_unconfirmed(self):
+        # Verify F4: the app holds the lock, but thread/queue/list fails, so the drain is unknown.
+        system = self.system()
+        client = FakeClient(system, self.codex_home)
+        original = client.request
+
+        def request(method, params):
+            if method == "thread/queue/list":
+                raise ValueError("queue list down")
+            return original(method, params)
+        client.request = request
+        result = self.handoff(client, message="x")
+        self.assertEqual(("unconfirmed", "desktop"), (result["handoff"], result["app_host"]))
+        self.assertEqual("app", result["confirm"]["holder"])
+        self.assertIsNone(result["confirm"]["queue_drained"])
+
+    def test_unsubscribe_error_is_release_failed_not_timeout(self):
+        # Verify F7: a thread/unsubscribe RPC error is its own outcome and carries the error.
+        system = self.system()
+        client = FakeClient(system, self.codex_home)
+        original = client.request
+
+        def request(method, params):
+            if method == "thread/unsubscribe":
+                raise ValueError("unsubscribe refused")
+            return original(method, params)
+        client.request = request
+        result = self.handoff(client, message="x")
+        self.assertEqual(("release-failed", "daemon"), (result["handoff"], result["app_host"]))
+        self.assertIn("unsubscribe refused", result["reason"])
+        self.assertEqual("unsubscribe refused", result["release_error"]["reason"])
+        self.assertNotIn("thread/queue/add", client.methods())
+        self.assertEqual([], system.opens())
 
     def test_no_codex_home_stays_daemon(self):
         client = FakeClient(self.system(), self.codex_home)
@@ -384,8 +432,10 @@ def shell(code, extra_env=None):
     with tempfile.TemporaryDirectory(prefix="cctrl-app-hosted-") as scratch:
         sessions = scratch + "/sessions"
         os.makedirs(sessions)
+        os.makedirs(scratch + "/codex")
+        # CODEX_HOME in the scratch dir: the archive recheck (verify F2) never reads a real state db.
         env = dict(os.environ, CCTRL_NO_MAIN="1", CCTRL_DATA_DIR=scratch, CCTRL_SESSION_METADATA_DIR=sessions,
-                   TEST_SCRATCH=scratch, CCTRL_CODEX_OPEN_BIN="/usr/bin/false")
+                   TEST_SCRATCH=scratch, CCTRL_CODEX_OPEN_BIN="/usr/bin/false", CODEX_HOME=scratch + "/codex")
         for key in ("TMUX", "TMUX_PANE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CCTRL_PEER"):
             env.pop(key, None)
         env.update(extra_env or {})
@@ -407,22 +457,23 @@ python3() {
         *) command python3 "$@"; return ;;
     esac
     printf '%s\n' "$*" >> "$TEST_SCRATCH/adapter-args"
-    jq -nc --arg h "$FAKE_HANDOFF" --arg a "${FAKE_APP_HOST:-desktop}" '{schema_version:1,task_creation_outcome:"created",
+    jq -nc --arg h "$FAKE_HANDOFF" --arg a "${FAKE_APP_HOST:-desktop}" --arg note "${FAKE_QUEUE_NOTE:-}" '{schema_version:1,task_creation_outcome:"created",
       provider_task_id:"thread-new",launch_receipt_persisted:true,turn_outcome:"queued",errors:[],
-      handoff:$h,app_host:$a,queue:{status:"queued"},wake:{status:"requested"},confirm:{status:$h}}'
+      handoff:$h,app_host:$a,queue:{status:"queued"},wake:{status:"requested"},confirm:{status:$h}}
+      + (if $note != "" then {queue_note:$note,queue:{status:"ambiguous"},turn_outcome:"not-started"} else {} end)'
 }
 '''
 
 
 class StartFlowShellTests(unittest.TestCase):
-    def start(self, handoff, app_host="desktop", extra=""):
+    def start(self, handoff, app_host="desktop", extra="", env=None):
         code = ADAPTER_FAKE + extra + '''
 rc=0; out="$(_launch_app_owned_codex --agent codex --app-hosted "$TEST_SCRATCH" -m "first task" --json)" || rc=$?
 rec="$(_task_record_file codex "$host_id" thread-new)"
 jq -nc --argjson out "$out" --argjson rc "$rc" --slurpfile rec "$rec" --rawfile args "$TEST_SCRATCH/adapter-args" \
    '{out:$out, rc:$rc, rec:$rec[0], args:$args}'
 '''
-        result = shell(code, {"FAKE_HANDOFF": handoff, "FAKE_APP_HOST": app_host})
+        result = shell(code, {"FAKE_HANDOFF": handoff, "FAKE_APP_HOST": app_host, **(env or {})})
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
 
@@ -452,6 +503,35 @@ jq -nc --argjson out "$out" --argjson rc "$rc" --slurpfile rec "$rec" --rawfile 
         got = self.start("release-timeout", app_host="daemon")
         self.assertEqual(75, got["rc"])
         self.assertEqual("daemon", got["rec"]["app_host"])
+
+    def test_unqueued_first_message_exits_75_and_shows_the_queue_note(self):
+        # Verify F1: the app took the chat but the first message did not queue.
+        note = "the chat moved to the desktop app, but the first message was not queued (queue ambiguous)"
+        got = self.start("confirmed-bootstrap-unqueued", env={"FAKE_QUEUE_NOTE": note})
+        self.assertEqual(75, got["rc"])
+        self.assertEqual(("confirmed-bootstrap-unqueued", "desktop"), (got["out"]["handoff"], got["rec"]["app_host"]))
+        self.assertEqual(note, got["out"]["queue_note"])
+        self.assertIn("Do not re-run start", got["out"]["next_step"])
+
+    def test_unqueued_first_message_human_output_prints_the_note(self):
+        code = ADAPTER_FAKE + '''
+rc=0; _launch_app_owned_codex --agent codex --app-hosted "$TEST_SCRATCH" -m "first task" || rc=$?
+echo "rc=$rc"
+'''
+        result = shell(code, {"FAKE_HANDOFF": "confirmed-bootstrap-unqueued", "FAKE_QUEUE_NOTE": "QUEUE-NOTE-TEXT"})
+        self.assertIn("Handoff to the desktop app: confirmed-bootstrap-unqueued", result.stdout, result.stderr)
+        self.assertIn("First message: QUEUE-NOTE-TEXT", result.stdout)
+        self.assertIn("rc=75", result.stdout)
+
+    def test_unqueued_first_message_with_a_live_tmux_owner_is_unconfirmed(self):
+        got = self.start("confirmed-bootstrap-unqueued", extra="FAKE_TMUX_OWNER=thread-new\n", env={"FAKE_QUEUE_NOTE": "n"})
+        self.assertEqual(("unconfirmed", 75), (got["out"]["handoff"], got["rc"]))
+
+    def test_release_failed_stays_daemon_and_exits_75(self):
+        got = self.start("release-failed", app_host="daemon")
+        self.assertEqual((75, "release-failed"), (got["rc"], got["out"]["handoff"]))
+        self.assertEqual("daemon", got["rec"]["app_host"])
+        self.assertIn("stayed on the daemon", got["out"]["next_step"])
 
     def test_refusals_exit_65(self):
         for handoff in ("archived", "foreign-writer"):
@@ -545,7 +625,7 @@ first="$(cat "$rec")"
 _task_mark_codex_archived thread-a "second" || exit 42
 [[ "$(cat "$rec")" == "$first" ]] || exit 43
 jq -c '{state:.lifecycle_state, owner:.control_owner, runtime:.execution_runtime, app_host:.app_host,
-        events:[.registry_event_ids[] | select(startswith("codex-archived:"))] | length,
+        events:[.registry_event_ids[] | select(startswith("codex-archive-state:"))] | length,
         observed:[.lifecycle_observations[]? | select(.event_name=="codex-archived-observed")] | length}' "$rec"
 '''
         result = shell(code)
@@ -553,19 +633,33 @@ jq -c '{state:.lifecycle_state, owner:.control_owner, runtime:.execution_runtime
         self.assertEqual({"state": "archived", "owner": "app", "runtime": "app-server", "app_host": "desktop",
                           "events": 1, "observed": 1}, json.loads(result.stdout))
 
-    def test_reapplying_the_same_event_is_a_duplicate(self):
+    def test_event_id_is_stable_for_a_record_and_counts_transitions(self):
+        # Verify F2: a repeated identical observation gets the same id (a duplicate); each
+        # transition gets the next counter, so a re-archive is a new event.
         code = '''
 _task_register_app_owned_launch thread-a /tmp desktop || exit 40
 rec="$(_task_record_file codex "$host_id" thread-a)"
-_task_mark_codex_archived thread-a "first sighting" || exit 41
-# Force the writer past its "already archived" shortcut: the reducer itself must call a
-# later sighting (other reason) a duplicate.
-jq '.lifecycle_state="active"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
-_task_mark_codex_archived thread-a "second sighting" || exit 42
-jq -r '.lifecycle_state' "$rec"
+a="$(_task_codex_archive_event_id "$rec" "$host_id" thread-a archived)"
+b="$(_task_codex_archive_event_id "$rec" "$host_id" thread-a archived)"
+_task_mark_codex_archived thread-a "first" || exit 41
+c="$(_task_codex_archive_event_id "$rec" "$host_id" thread-a active)"
+jq -nc --arg a "$a" --arg b "$b" --arg c "$c" --arg host "$host_id" '{same:($a==$b), a:($a|ltrimstr("codex-archive-state:"+$host+":")), c:($c|ltrimstr("codex-archive-state:"+$host+":"))}'
 '''
         result = shell(code)
-        self.assertEqual((0, "active\n"), (result.returncode, result.stdout), result.stderr)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual({"same": True, "a": "thread-a:00000001:archived", "c": "thread-a:00000002:active"},
+                         json.loads(result.stdout))
+
+    def test_active_is_never_written_over_a_closed_record(self):
+        code = '''
+_task_register_app_owned_launch thread-a /tmp desktop || exit 40
+rec="$(_task_record_file codex "$host_id" thread-a)"
+jq '.lifecycle_state="closed"' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+rc=0; _task_mark_codex_active thread-a || rc=$?
+echo "rc=$rc state=$(jq -r .lifecycle_state "$rec")"
+'''
+        result = shell(code)
+        self.assertEqual("rc=1 state=closed\n", result.stdout, result.stderr)
 
     def test_no_record_is_a_no_op(self):
         result = shell('_task_mark_codex_archived thread-zzz && ls "$CCTRL_SESSION_METADATA_DIR" | grep -c task- || true')
@@ -582,6 +676,12 @@ python3() {
         printf '%s' '{"status":"failed","reason":"thread is archived","archived":true}'; return 1
     fi
     case "$*" in
+        *--verify-only*|*--dry-run*) ;;
+        *) if [[ "${FAKE_DELIVER_OK:-}" == yes ]]; then
+               printf '%s' '{"status":"accepted","turn_id":"turn-1","archive_state":"unknown"}'; return 0
+           fi ;;
+    esac
+    case "$*" in
         *--verify-only*) printf '%s' '{"status":"verified","reason":"exact thread and cwd checked"}' ;;
         *--dry-run*) printf '%s' '{"status":"dry-run","reason":"dry run; ready to queue for the desktop app"}' ;;
         *) printf '%s' '{"status":"failed","reason":"App Server returned a JSON-RPC error for thread/queue/add: boom","error":{"code":72,"phase":"request:thread/queue/add","reason":"boom"}}'; return 1 ;;
@@ -596,6 +696,140 @@ m='[{"id":"m","to":"a","from":"user","status":"queued","created_at":"2026-01-01T
 _peer_push_allowed() { PEER_PUSH_ELIGIBLE_IDS=""; return 0; }
 _peer_doorbell_push_cap_ok() { return 0; }
 '''
+
+
+# Writes the scratch Codex state db: 1 archived, 0 not, garbage = unreadable, absent = no db.
+STATE_DB = r'''
+set_db() {
+    command python3 - "$CODEX_HOME/state_5.sqlite" "$1" <<'PY'
+import os, sqlite3, sys
+path, value = sys.argv[1], sys.argv[2]
+if os.path.exists(path):
+    os.unlink(path)
+if value == "garbage":
+    open(path, "w").write("not a sqlite db")
+elif value != "absent":
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0)")
+    con.execute("INSERT INTO threads VALUES ('thread-a', ?)", (int(value),))
+    con.commit()
+    con.close()
+PY
+}
+state() { jq -r .lifecycle_state "$rec"; }
+deliver() { _peer_app_deliver_locked "$p" "$m" body '' || true; }
+'''
+
+
+class ArchiveRecoveryShellTests(unittest.TestCase):
+    """Verify F2: the registry archive mark is lifted only when the Codex state db says not archived."""
+
+    def run_code(self, code):
+        result = shell(DELIVERY_PRELUDE + STATE_DB + code)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result
+
+    def test_archive_then_unarchive_recovers_and_delivers(self):
+        result = self.run_code('''
+set_db 1
+a="$(FAKE_ARCHIVED=yes deliver)"
+s1="$(state)"
+set_db 0
+b="$(FAKE_DELIVER_OK=yes deliver)"
+jq -nc --argjson a "$a" --argjson b "$b" --arg s1 "$s1" --arg s2 "$(state)" \
+  --slurpfile rec "$rec" '{a:$a.reason, s1:$s1, b:$b.status, s2:$s2,
+  names:[$rec[0].lifecycle_observations[] | .event_name]}'
+''')
+        got = json.loads(result.stdout)
+        self.assertEqual(("thread is archived", "archived"), (got["a"], got["s1"]))
+        self.assertEqual(("nudged", "active"), (got["b"], got["s2"]), result.stderr)
+        self.assertIn("codex-unarchived-observed", got["names"])
+
+    def test_every_gate_rechecks_through_the_verify(self):
+        # Register, sender binding and reachability share _peer_app_owned_verify with delivery.
+        result = self.run_code('''
+set_db 1
+_task_mark_codex_archived thread-a || exit 41
+rc=0; _peer_app_owned_verify thread-a /tmp || rc=$?
+echo "archived rc=$rc flag=$PEER_APP_VERIFY_ARCHIVED state=$(state)"
+set_db 0
+rc=0; _peer_app_owned_verify thread-a /tmp || rc=$?
+echo "unarchived rc=$rc flag=$PEER_APP_VERIFY_ARCHIVED state=$(state)"
+''')
+        self.assertEqual("archived rc=1 flag=true state=archived\nunarchived rc=0 flag=false state=active\n",
+                         result.stdout)
+
+    def test_archive_unarchive_rearchive_records_each_transition(self):
+        result = self.run_code('''
+set_db 1
+FAKE_ARCHIVED=yes deliver >/dev/null
+set_db 0
+FAKE_DELIVER_OK=yes deliver >/dev/null
+set_db 1
+FAKE_ARCHIVED=yes deliver >/dev/null
+FAKE_ARCHIVED=yes deliver >/dev/null
+jq -c '{state:.lifecycle_state,
+        ids:[.registry_event_ids[] | select(startswith("codex-archive-state:")) | split(":")[-2:] | join(":")],
+        names:[.lifecycle_observations[] | select(.source=="cctrl-peer-delivery") | .event_name]}' "$rec"
+''')
+        got = json.loads(result.stdout)
+        self.assertEqual("archived", got["state"])
+        self.assertEqual(["00000001:archived", "00000002:active", "00000003:archived"], got["ids"])
+        self.assertEqual(2, got["names"].count("codex-archived-observed"))
+        self.assertEqual(1, got["names"].count("codex-unarchived-observed"))
+
+    def test_unreadable_or_missing_state_keeps_archived(self):
+        result = self.run_code('''
+_task_mark_codex_archived thread-a || exit 41
+for db in garbage absent 1; do
+    set_db "$db"
+    out="$(FAKE_DELIVER_OK=yes deliver)"
+    echo "$db $(jq -r .reason <<< "$out") $(state) helper=$([[ -s "$TEST_SCRATCH/helper-args" ]] && echo ran || echo no)"
+done
+''')
+        self.assertEqual("garbage thread is archived archived helper=no\n"
+                         "absent thread is archived archived helper=no\n"
+                         "1 thread is archived archived helper=no\n", result.stdout)
+
+    def test_unknown_archive_state_reaches_the_result_json(self):
+        # Open question 6: unknown still fails open, and the result says so.
+        result = self.run_code('''
+FAKE_DELIVER_OK=yes deliver
+''')
+        got = json.loads(result.stdout)
+        self.assertEqual(("nudged", "unknown"), (got["status"], got["archive_state"]))
+
+
+class RecoverAppOwnedShellTests(unittest.TestCase):
+    """Verify F3: recover-app-owned honours an --app-hosted receipt and never records daemon for it."""
+
+    def recover(self, app_hosted, pre=""):
+        code = r'''
+python3() {
+    case "$*" in *codex_app_server.py\ recover*) ;; *) command python3 "$@"; return ;; esac
+    jq -nc '{schema_version:1,provider_task_id:"thread-r",verified:true,errors:[]}'
+}
+dir="$(_task_app_owned_receipt_dir)"; _cctrl_data_mkdir "$dir" || exit 40
+jq -n --argjson hosted "$FAKE_HOSTED" '{schema_version:1,kind:"cctrl-app-owned-launch-receipt",provider:"codex",
+  provider_task_id:"thread-r",cwd:"/tmp",created_at:"2026-12-07T00:00:00Z"} + (if $hosted then {app_hosted:true} else {} end)' \
+  > "$dir/receipt.test"
+''' + pre + '''
+rc=0; _session_recover_app_owned thread-r --json >/dev/null || rc=$?
+echo "rc=$rc app_host=$(jq -r .app_host "$(_task_record_file codex "$host_id" thread-r)")"
+'''
+        result = shell(code, {"FAKE_HOSTED": "true" if app_hosted else "false"})
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result.stdout.strip()
+
+    def test_app_hosted_receipt_records_desktop(self):
+        self.assertEqual("rc=0 app_host=desktop", self.recover(True))
+
+    def test_app_hosted_receipt_overrides_an_existing_daemon_record(self):
+        pre = "_task_register_app_owned_launch thread-r /tmp daemon || exit 41\n"
+        self.assertEqual("rc=0 app_host=desktop", self.recover(True, pre))
+
+    def test_plain_receipt_records_daemon(self):
+        self.assertEqual("rc=0 app_host=daemon", self.recover(False))
 
 
 class DeliveryShellTests(unittest.TestCase):
