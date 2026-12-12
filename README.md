@@ -1504,16 +1504,21 @@ nothing. A set of more than 32 names fails closed: nothing is pulled and the
 session is reported. `--dry-run` prints what would change and writes nothing;
 `--json` carries `"dry_run":true|false`, `baselines` and `full`; an unknown
 flag exits 64. `cctrl start -r <id>` keeps the label recorded for that
-conversation, also with `-m`; `-n "<label>"` replaces it, and a changed role
-brings its own label.
+conversation, also with `-m` and through `--host`; `-n "<label>"` replaces it,
+and a changed role brings its own label. `--orch-kind fleet` on a predecessor
+replaces the `☆ ..., handing over` label with the manager label. Update cctrl on
+every host together: an older cctrl still sends a derived label with a `--host`
+resume, and an updated host stores it as if you had typed it.
 
 **Renaming a running Claude.** A running Claude shows the name it holds in
 memory, so `cctrl rename` types `/rename <label> (TMUX--...)` into the session
 and waits up to 3 seconds for Claude to report the new name ("live Claude
 title"). It types nothing when the session is busy, shows a dialog, has an unsent
 draft or ended on a question, or when the label has control characters or is over
-about 400 characters. Then only the transcript title is written and the output
-says "live title NOT changed" with the reason.
+199 characters with its `(TMUX--...)` suffix (Claude cuts longer names). Then
+only the transcript title is written and the output says "live title NOT
+changed" with the reason. A Claude that has had no turn yet has no transcript;
+the output says that too.
 
 `cctrl rename --self "<label>"` renames the session this process
 runs in (`CCTRL_SESSION_KIND=tmux` and `CCTRL_SESSION_NAME` set; otherwise exit

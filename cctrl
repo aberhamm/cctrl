@@ -7372,6 +7372,10 @@ _launch_detached() {
         recorded_purpose="$(jq -r --arg kind "$ORCH_KIND_RESOLVED" --arg role "${ROLE_RESOLVED:-worker}" '
             select((.role // "worker") == $role and (.orch_kind // "") == $kind) | .purpose // empty' "$resume_rec" 2>/dev/null || true)"
     fi
+    # The handover label marks a predecessor. A resume that asks for a fleet
+    # manager makes it one again.
+    [[ "$ROLE_EXPLICIT" == 1 && "$role_kind" == fleet && "$recorded_purpose" == "☆ fleet manager ("*"), handing over" ]] \
+        && recorded_purpose=""
     if $purpose_set; then
         final_purpose="$purpose"
         # An explicit label gets the kind's star once; replay keeps it verbatim.
@@ -17764,6 +17768,7 @@ _claude_get_display_name() {
     # Tail-scan: custom-title lines are sparse, so reading from the end is fast.
     local line title
     while IFS= read -r line; do
+        [[ "$line" == *'"custom-title"'* ]] || continue
         title="$(printf '%s' "$line" | python3 -c "
 import sys, json
 try:
@@ -17810,10 +17815,10 @@ _claude_rename_live() { # session display-name -> change the title a running Cla
     # say. The strict push gate goes first: session say alone checks neither a
     # busy turn nor a draft. Returns 0 when Claude reports the new name, 2 when
     # /rename was sent but not confirmed, 1 when nothing was sent. Sets
-    # CLAUDE_RENAME_REASON on 1.
+    # CLAUDE_RENAME_REASON on 1, and CLAUDE_RENAME_HINT (what to do about it).
     local sess="$1" name="$2" out i
     CLAUDE_RENAME_REASON=""
-    name="${name#"${name%%[![:space:]]*}"}"
+    CLAUDE_RENAME_HINT="run cctrl rename again from outside when it is idle, or type /rename there"
     if [[ "$(_session_claude_field "$sess" name 2>/dev/null || true)" == "$name" ]]; then
         return 0
     fi
@@ -17821,13 +17826,17 @@ _claude_rename_live() { # session display-name -> change the title a running Cla
         CLAUDE_RENAME_REASON="a session cannot type into its own prompt"; return 1
     fi
     # The label must stay one argument on one line. U+0085, U+2028 and U+2029
-    # are line breaks too. Claude folds a long paste into a placeholder.
+    # are line breaks too.
     case "$name" in
         *[[:cntrl:]]*|*$'\xc2\x85'*|*$'\xe2\x80\xa8'*|*$'\xe2\x80\xa9'*)
-            CLAUDE_RENAME_REASON="the label has control characters"; return 1 ;;
+            CLAUDE_RENAME_REASON="the label has control characters"
+            CLAUDE_RENAME_HINT="rename again with a label on one line"; return 1 ;;
     esac
-    if (( ${#name} > 400 )); then
-        CLAUDE_RENAME_REASON="the label is too long to type"; return 1
+    # Claude cuts a name at about 200 characters, and with it the suffix that
+    # maps the title back to its session.
+    if (( ${#name} > 199 )); then
+        CLAUDE_RENAME_REASON="the label is too long (${#name} characters with the session suffix, Claude keeps 199)"
+        CLAUDE_RENAME_HINT="rename again with a shorter label"; return 1
     fi
     if ! _peer_claude_push_ready "$sess"; then
         CLAUDE_RENAME_REASON="${PEER_DELIVER_READY_REASON:-not ready}"; return 1
@@ -25251,22 +25260,34 @@ cmd_rename() {
         sid="$(_session_id "$target" 2>/dev/null || true)"
         tpath="$(_session_transcript_path "$target" 2>/dev/null || true)"
         if [[ -n "$sid" && -n "$tpath" ]]; then
-            local display_name="${new_label} (${target})" live_rc=0 live_note
+            local display_name="${new_label} (${target})" live_rc=0 done_note
+            display_name="${display_name#"${display_name%%[![:space:]]*}"}"
             # Known first: the name Claude is about to report is cctrl's own.
             _session_names_known_note_rename "$target" "$tpath" "$new_label"
             _claude_rename_live "$target" "$display_name" || live_rc=$?
-            if (( live_rc == 0 )); then
-                echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + live Claude title)"
-            else
-                live_note="live title NOT changed: $CLAUDE_RENAME_REASON"
-                (( live_rc == 2 )) && live_note="sent /rename, but the live title is not confirmed"
-                if _claude_set_display_name "$sid" "$display_name" "$tpath"; then
-                    echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + Claude transcript; $live_note)"
-                else
-                    echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux only; transcript write failed; $live_note)"
-                fi
-                echo -e "${DIM}The running Claude keeps its old title until /rename runs in it: run cctrl rename again from outside when it is idle, or type /rename there.${RESET}" >&2
+            # Claude writes its own title line for /rename. Listings read the
+            # last one, so add a line whenever that is another title (an earlier
+            # rename that never reached Claude can leave one).
+            done_note="metadata + tmux + Claude transcript"
+            (( live_rc == 0 )) && done_note="metadata + tmux + live Claude title"
+            if [[ "$(_claude_get_display_name "$tpath")" != "$display_name" ]] \
+                && ! _claude_set_display_name "$sid" "$display_name" "$tpath"; then
+                done_note="${done_note/ + Claude transcript/ only}; transcript write failed"
             fi
+            case "$live_rc" in
+                0) ;;
+                2) done_note+="; sent /rename, but the live title is not confirmed" ;;
+                *) done_note+="; live title NOT changed: $CLAUDE_RENAME_REASON" ;;
+            esac
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" ($done_note)"
+            case "$live_rc" in
+                0) ;;
+                2) echo -e "${DIM}If the running Claude still shows the old title: $CLAUDE_RENAME_HINT.${RESET}" >&2 ;;
+                *) echo -e "${DIM}The running Claude keeps its old title: $CLAUDE_RENAME_HINT.${RESET}" >&2 ;;
+            esac
+        elif [[ -n "$sid" ]]; then
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; live title NOT changed: no transcript yet)"
+            echo -e "${DIM}The running Claude keeps its old title: run cctrl rename again after its first turn, or type /rename there.${RESET}" >&2
         else
             echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; no transcript found)"
         fi
@@ -27298,6 +27319,10 @@ _remote_exec() {
     # the local terminal, then pass it as metadata to the remote cctrl process.
     local -a remote_args=("$@")
     local remote_tmux_launch=false remote_has_purpose=false remote_default_purpose="" remote_purpose=""
+    # A resume keeps the label the remote recorded, and an explicit -n is the
+    # label: neither gets a default purpose, which would win over both. The
+    # spellings are the ones _launch_detached reads.
+    local remote_resume=false remote_named=false
     case "${remote_args[0]:-}" in
         @*)
             remote_tmux_launch=true
@@ -27351,7 +27376,16 @@ _remote_exec() {
                     ((i+=2))
                     continue
                     ;;
-                --agent|--profile|--model|--permission-mode|--sandbox|-s|--ask-for-approval|-a|--remote|--remote-auth-token-env|--name|-n|--peer|--role|--orch-kind|--succeeds|--mcp)
+                --name|-n)
+                    # A tmux id is not a label: the remote ignores it too.
+                    [[ "${remote_args[$((i + 1))]:-}" == TMUX--* ]] || remote_named=true
+                    ((i+=2))
+                    continue
+                    ;;
+                --resume|-r|--resume=*|-r=*|-c|--continue)
+                    remote_resume=true
+                    ;;
+                --agent|--profile|--model|--permission-mode|--sandbox|-s|--ask-for-approval|-a|--remote|--remote-auth-token-env|--peer|--role|--orch-kind|--succeeds|--mcp)
                     ((i+=2))
                     continue
                     ;;
@@ -27378,7 +27412,8 @@ _remote_exec() {
         done
     fi
     local remote_purpose_pending=false remote_pre_orch=false
-    $remote_tmux_launch && ! $remote_has_purpose && remote_purpose_pending=true
+    $remote_tmux_launch && ! $remote_has_purpose && ! $remote_resume && ! $remote_named \
+        && remote_purpose_pending=true
 
     # Plan 100 D4 preflight: only for a remote tmux launch with an @key target or
     # a role flag. The remote runs the hidden read-only `_role-resolve` verb
@@ -27416,6 +27451,9 @@ _remote_exec() {
                         pre_role="${pre_line#role=}"; pre_role="${pre_role%% *}"
                         pre_kind="${pre_line##*orch_kind=}"; [[ "$pre_kind" == "-" ]] && pre_kind=""
                         [[ "$pre_role" == orchestrator || "$pre_role" == worker ]] && add_role=true
+                        # On a resume "worker" may only mean that nothing states a
+                        # role. Forwarded, it would replace the recorded role.
+                        [[ "$pre_role" == worker ]] && $remote_resume && ! $rp_role_typed && add_role=false
                     fi
                     ;;
                 78)

@@ -1359,6 +1359,125 @@ test_resume_keeps_recorded_label() {
     echo "ok: a resume keeps the recorded label; -n wins; no record falls back to the prompt"
 }
 
+test_remote_resume_injects_no_purpose() {
+    _remote_role_fixture rpur
+    local args last want
+    # A resume, in every spelling the launch parser accepts, gets no purpose.
+    while IFS= read -r args; do
+        [[ -n "$args" ]] || continue
+        : > "$RR_LOG"
+        # shellcheck disable=SC2086 # the line is a word list
+        _remote_role start $args >/dev/null || true
+        last="$(tail -n 1 "$RR_LOG")"
+        assert_contains "$last" "cctrl\\ start"
+        assert_not_contains "$last" "--purpose"
+    done <<EOF
+-d -r conv-x -m hello $RR_PROJ
+-d -r conv-x $RR_PROJ
+-d $RR_PROJ -r conv-x
+-d $RR_PROJ --resume conv-x
+-d $RR_PROJ --resume=conv-xyz1
+-d $RR_PROJ -r=conv-xyz1
+-d $RR_PROJ -c
+-d $RR_PROJ --continue
+-r conv-x $RR_PROJ
+-d $RR_PROJ -n mine
+-d $RR_PROJ --name mine -m hello
+-d $RR_PROJ -n mine -r conv-x
+EOF
+    : > "$RR_LOG"
+    _remote_role start -d "$RR_PROJ" -n mine >/dev/null || true
+    assert_contains "$(tail -n 1 "$RR_LOG")" "-n\\ mine"
+    # An ordinary launch keeps the injected default. A tmux id given as -n is
+    # no label, a -r after -- is prompt text, and a typed --purpose passes.
+    while IFS='|' read -r args want; do
+        : > "$RR_LOG"
+        # shellcheck disable=SC2086 # the line is a word list
+        _remote_role start $args >/dev/null || true
+        assert_contains "$(tail -n 1 "$RR_LOG")" "--purpose\\ $want"
+    done <<EOF
+-d $RR_PROJ|${RR_PROJ##*/}
+-d $RR_PROJ -m hello|hello
+-d $RR_PROJ -n TMUX--ms--x|${RR_PROJ##*/}
+-d $RR_PROJ -m hello -- -r x|hello
+-d $RR_PROJ -r conv-x --purpose typed|typed
+EOF
+    # @key: a worker default from the preflight is not forwarded on a resume,
+    # so the remote keeps the role and label of the conversation's record.
+    : > "$RR_LOG"
+    SSH_PRE_OUT='role=worker orch_kind=-' _remote_role @k -r conv-x >/dev/null || true
+    last="$(tail -n 1 "$RR_LOG")"
+    assert_not_contains "$last" "--purpose"
+    assert_not_contains "$last" "--role"
+    echo "ok: a remote resume or an explicit -n gets no injected purpose; a new launch still does"
+}
+
+test_remote_resume_keeps_recorded_label() {
+    # The fake ssh runs the forwarded command, so the remote side is a real cctrl.
+    _rf_setup rkeep '{}'
+    export CCTRL_TITLE_MODE=heuristic
+    printf '{"ms":{"hostname":"example.invalid","user":"tester"}}\n' > "$RF_COPY/data/hosts.json"
+    cat > "$TMPDIR/ssh" <<'SH'
+#!/usr/bin/env bash
+cmd="${@: -1}"
+PATH="$RKEEP_COPY:$PATH" exec bash -c "${cmd#*; }"
+SH
+    chmod +x "$TMPDIR/ssh"
+    local out args
+    # The attach after the launch finds no real session here; only the launch counts.
+    _rrk() { RKEEP_COPY="$RF_COPY" _rf --host ms start -d --agent claude -r conv-rkeep-1 "$@" || true; }
+    out="$(_rf start -d --agent claude -r conv-rkeep-1 -n "my label" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "my label" ]] || fail "seed launch: $out"
+    for args in "your session ended" ""; do
+        : > "$RF_LOG"
+        out="$(_rrk ${args:+-m "$args"} "$RF_PROJ")"
+        assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" 'CCTRL_SESSION_PURPOSE=my\ label'
+        [[ "$(_rf_record_purpose conv-rkeep-1)" == "my label" ]] || fail "a remote resume replaced the recorded label (-m '$args'): $out"
+    done
+    out="$(_rrk -n "typed" -m "other words" "$RF_PROJ")"
+    [[ "$(_rf_record_purpose conv-rkeep-1)" == "typed" ]] || fail "an explicit -n must win over --host: $(_rf_record_purpose conv-rkeep-1)"
+    echo "ok: a resume through --host keeps the recorded label and an explicit -n wins"
+}
+
+_rf_record_purpose() {
+    # args: conversation id -> the purpose in its canonical record
+    local f
+    for f in "$CCTRL_SESSION_METADATA_DIR"/task-*.json; do
+        jq -r --arg id "$1" 'select(.provider_task_id == $id) | .purpose // empty' "$f"
+    done
+}
+
+test_replayed_resume_stores_no_label() {
+    # Restore and realign pass --purpose from a snapshot or an old row. It
+    # names the launch but is not a person's choice, so the record keeps its own.
+    _rf_setup rplay '{}'
+    local out replay
+    out="$(_rf start -d --agent claude -r conv-rplay-1 -n "my label" "$RF_PROJ")"
+    for replay in restore realign; do
+        out="$(PATH="$TMPDIR:$PATH" TMUX_LOG="$RF_LOG" CCTRL_HOST_PREFIX=ms CCTRL_PURPOSE_PROMPT=never CCTRL_ATTACH_PROMPT=never CCTRL_NO_MAIN=1 \
+            "$BASH" -c 'source "$0"; _CCTRL_REPLAY="$1"; shift; _launch_detached "$@"' "$RF_COPY/cctrl" "$replay" \
+            -d "$RF_PROJ" --agent claude -r conv-rplay-1 --purpose "restored task" </dev/null 2>&1)" || fail "$replay launch failed: $out"
+        [[ "$(_rf_record_purpose conv-rplay-1)" == "my label" ]] || fail "$replay stored a replayed label: $(_rf_record_purpose conv-rplay-1)"
+    done
+    echo "ok: restore and realign never store their replayed label"
+}
+
+test_resume_fleet_kind_drops_handover_label() {
+    _rf_setup handover '{}'
+    local out hand="☆ fleet manager (claude), handing over"
+    out="$(_rf start -d --agent claude --orch-kind fleet -r conv-hand-1 -n "$hand" "$RF_PROJ")"
+    [[ "$(_rf_record_purpose conv-hand-1)" == "$hand" ]] || fail "seed launch: $out"
+    : > "$RF_LOG"
+    out="$(_rf start -d --agent claude --orch-kind fleet -r conv-hand-1 "$RF_PROJ")"
+    [[ "$(_rf_record_purpose conv-hand-1)" == "★★ fleet manager (claude)" ]] || fail "the handover label came back: $(_rf_record_purpose conv-hand-1)"
+    assert_not_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "handing"
+    # A label a person chose for the manager still stays.
+    out="$(_rf start -d --agent claude --orch-kind fleet -r conv-hand-1 -n "night shift" "$RF_PROJ")"
+    out="$(_rf start -d --agent claude --orch-kind fleet -r conv-hand-1 "$RF_PROJ")"
+    [[ "$(_rf_record_purpose conv-hand-1)" == "★★ night shift" ]] || fail "custom fleet label: $(_rf_record_purpose conv-hand-1)"
+    echo "ok: a resume with --orch-kind fleet takes the manager label, not the handover one"
+}
+
 test_d10b_failed_new_session_keeps_canonical_record() {
     unset TMUX TMUX_PANE
     _rf_setup d10bfail '{}'

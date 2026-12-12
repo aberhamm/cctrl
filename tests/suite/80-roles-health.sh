@@ -628,9 +628,17 @@ test_rename_label_never_becomes_a_second_prompt() {
     _rlive $'one\x1b[201~two'; _rlive_not_typed escape $'one\x1b[201~two'
     _rlive_setup cr idle
     _rlive $'one\rtwo'; _rlive_not_typed cr $'one\rtwo'
+    # Claude cuts a name at about 200 characters, which would lose the
+    # " (TMUX--...)" suffix: the limit counts the suffix.
     _rlive_setup long idle
-    printf -v long '%0400d' 0
+    printf -v long '%0*d' "$(( 200 - ${#RL_SESS} - 3 ))" 0
     _rlive "$long"; _rlive_not_typed long "$long"
+    assert_contains "$RL_OUT" "label is too long"
+    assert_contains "$RL_OUT" "shorter label"
+    assert_not_contains "$RL_OUT" "when it is idle"
+    long="${long%0}"; : > "$RL_LOG"
+    _rlive "$long"
+    [[ "$(_rlive_live)" == "$long ($RL_SESS)" ]] || fail "a name of 199 characters must be typed: $RL_OUT"
     echo "ok: a label with control characters or an overlong one is never typed"
 }
 
@@ -645,6 +653,38 @@ test_rename_unconfirmed_is_reported_honestly() {
     assert_contains "$RL_OUT" "live title NOT changed: paste failed"
     [[ "$(_rlive_last_title)" == "lbl ($RL_SESS)" ]] || fail "paste failure: no transcript fallback"
     echo "ok: an unconfirmed or failed /rename is reported and the transcript still gets the title"
+}
+
+test_rename_back_to_live_title_fixes_transcript() {
+    # A refused rename leaves its title last in the transcript. Renaming back
+    # to what Claude already shows types nothing but must correct that.
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=() idle_cap n
+    _rlive_setup back idle; idle_cap="$RL_CAP"
+    _rlive "AAA"
+    RL_CAP="$(printf '%s\n' '────────────────────' '❯ half typed reply' '────────────────────')"
+    _rlive "BBB"
+    [[ "$(_rlive_last_title)" == "BBB ($RL_SESS)" ]] || fail "setup: $(_rlive_last_title)"
+    RL_CAP="$idle_cap"; : > "$RL_LOG"
+    _rlive "AAA"
+    assert_not_contains "$(cat "$RL_LOG")" "paste-buffer"
+    assert_contains "$RL_OUT" "live Claude title"
+    [[ "$(_rlive_last_title)" == "AAA ($RL_SESS)" ]] || fail "the transcript still ends with $(_rlive_last_title)"
+    n="$(grep -c '"custom-title"' "$RL_TP")"
+    _rlive "AAA"
+    [[ "$(grep -c '"custom-title"' "$RL_TP")" == "$n" ]] || fail "a matching transcript title was appended again"
+    echo "ok: renaming back to the live title also corrects the transcript"
+}
+
+test_rename_without_transcript_says_live_title_unchanged() {
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=()
+    _rlive_setup notp idle
+    rm -f "$RL_TP"
+    _rlive "lbl"
+    assert_not_contains "$(cat "$RL_LOG")" "paste-buffer"
+    assert_contains "$RL_OUT" "live title NOT changed: no transcript yet"
+    assert_contains "$RL_OUT" "first turn"
+    [[ "$(_rlive_live)" == fixture && ! -e "$RL_TP" ]] || fail "no transcript: something was written"
+    echo "ok: rename of a Claude with no turns yet says the live title did not change"
 }
 
 test_rename_live_title_real_tmux() {
