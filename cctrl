@@ -5356,9 +5356,11 @@ PYUPDATE
 _session_update_metadata_field() {
     # Stable records update through events. Identity-less launch receipts use
     # a restricted locked path until provider identity permits promotion.
-    local session_name="$1" field="$2" value="$3"
+    # A fourth argument names the record file to update. Pass it when the tmux
+    # name can belong to another conversation's record (a resume in a new slot).
+    local session_name="$1" field="$2" value="$3" record_file="${4:-}"
     local file version promoted stable_id record_key event_file event_id now sequence source_instance result
-    file="$(_session_metadata_file "$session_name")"
+    file="${record_file:-$(_session_metadata_file "$session_name")}"
     [[ -f "$file" ]] || return 1
     version="$(jq -r '.schema_version // empty' "$file" 2>/dev/null || true)"
     if [[ "$field" == "conversation_id" || "$field" == "provider_task_id" ]]; then
@@ -7505,8 +7507,10 @@ _launch_detached() {
     # The registry merge above keeps a recorded purpose, so a resume under a
     # different label (an explicit one, or a changed role) has to store it.
     # A replay (restore, realign) repeats an old launch: the record stays.
+    # Write by conversation, not by tmux name: the record keeps its first name,
+    # so this session's name can find another conversation's record.
     if [[ -n "$resume_rec" && -z "${_CCTRL_REPLAY:-}" && -n "$final_purpose" && "$final_purpose" != "$recorded_purpose" ]]; then
-        _session_update_metadata_field "$session_name" purpose "$final_purpose" 2>/dev/null || true
+        _session_update_metadata_field "$session_name" purpose "$final_purpose" "$resume_rec" 2>/dev/null || true
     fi
     # Display hints only -- metadata (just written above) stays authoritative;
     # tmux options are restorable, mutable state a user or another tool could

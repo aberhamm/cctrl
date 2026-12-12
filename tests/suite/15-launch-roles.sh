@@ -1355,7 +1355,9 @@ test_resume_keeps_recorded_label() {
     out="$(_rf start -d --agent claude -r conv-keeplabel-2 -m "carry on" "$RF_PROJ")"
     [[ "$(_rf_field "$out" purpose)" == "★ release train" ]] || fail "orchestrator label: $(_rf_field "$out" purpose)"
     out="$(_rf start -d --agent claude --orch-kind repo -r conv-keeplabel-1 "$RF_PROJ")"
-    [[ "$(_rf_field "$out" purpose)" == "★ orchestrator: $repo" ]] || fail "role change: $(_rf_field "$out" purpose)"
+    # It runs under the name conv-keeplabel-2 is recorded for, so read by id.
+    [[ "$(_rf_record_purpose conv-keeplabel-1)" == "★ orchestrator: $repo" ]] || fail "role change: $(_rf_record_purpose conv-keeplabel-1)"
+    [[ "$(_rf_record_purpose conv-keeplabel-2)" == "★ release train" ]] || fail "the other record was relabelled: $(_rf_record_purpose conv-keeplabel-2)"
     echo "ok: a resume keeps the recorded label; -n wins; no record falls back to the prompt"
 }
 
@@ -1476,6 +1478,64 @@ test_resume_fleet_kind_drops_handover_label() {
     out="$(_rf start -d --agent claude --orch-kind fleet -r conv-hand-1 "$RF_PROJ")"
     [[ "$(_rf_record_purpose conv-hand-1)" == "★★ night shift" ]] || fail "custom fleet label: $(_rf_record_purpose conv-hand-1)"
     echo "ok: a resume with --orch-kind fleet takes the manager label, not the handover one"
+}
+
+_dslot_fixture() {
+    # args: tag. Conversation conv-TAG-a is recorded under TMUX--ms--work as
+    # "label A"; another live session holds that name, so a resume of A runs
+    # under TMUX--ms--work--2 while A's record keeps its first name.
+    _d10b_fixture "$1" "conv-$1-a" TMUX--ms--work
+    jq '.purpose = "label A"' "$RF_REC" > "$RF_REC.tmp" && mv "$RF_REC.tmp" "$RF_REC"
+    rm -f "$CCTRL_SESSION_METADATA_DIR/.session-index-$(printf '%s' TMUX--ms--work | shasum -a 256 | awk '{print $1}').ref"
+    printf '$1:TMUX--ms--work\n' > "$RF_STATE"
+}
+
+test_resume_in_another_slot_labels_its_own_record() {
+    unset TMUX TMUX_PANE
+    _dslot_fixture dslot1
+    local out rec digest before
+    # Dead session B is recorded under the name A is about to take.
+    out="$(_rf start -d --agent claude -r conv-dslot1-b -n "label B" "$RF_PROJ")"
+    rec="$(grep -l '"provider_task_id": "conv-dslot1-b"' "$CCTRL_SESSION_METADATA_DIR"/task-*.json)"
+    [[ -f "$rec" ]] || fail "seed launch of B: $out"
+    jq '.tmux_session = "TMUX--ms--work--2" | .name = .tmux_session' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+    digest="$(printf '%s' TMUX--ms--work--2 | shasum -a 256 | awk '{print $1}')"
+    printf '%s\n' "${rec##*/}" > "$CCTRL_SESSION_METADATA_DIR/.session-index-$digest.ref"
+    before="$(cksum < "$rec")"
+    out="$(TMUX_FAKE_ANCHOR='%9 1' TMUX_FAKE_STATE="$RF_STATE" _rf start -d --agent claude -r conv-dslot1-a -n "A renamed" "$RF_PROJ")"
+    [[ "$(_rf_session "$out")" == TMUX--ms--work--2 ]] || fail "expected TMUX--ms--work--2: $out"
+    [[ "$(_rf_record_purpose conv-dslot1-b)" == "label B" ]] || fail "B's record was relabelled: $(_rf_record_purpose conv-dslot1-b)"
+    [[ "$(_rf_record_purpose conv-dslot1-a)" == "A renamed" ]] || fail "A's record: $(_rf_record_purpose conv-dslot1-a)"
+    [[ "$(cksum < "$rec")" == "$before" ]] || fail "the resume of A changed B's record"
+    echo "ok: a resume under a name another conversation is recorded for labels only its own record"
+}
+
+test_resume_role_change_labels_its_own_record() {
+    unset TMUX TMUX_PANE
+    _dslot_fixture dslot2
+    local out sess rec before
+    # Dead orchestrator B is recorded under the orchestrator name of this repo.
+    out="$(_rf start -d --agent claude --orch-kind repo -r conv-dslot2-b -n "AAA" "$RF_PROJ")"
+    sess="$(_rf_session "$out")"
+    [[ -n "$sess" && "$(_rf_record_purpose conv-dslot2-b)" == "★ AAA" ]] || fail "seed launch of B: $out"
+    rec="$(grep -l '"provider_task_id": "conv-dslot2-b"' "$CCTRL_SESSION_METADATA_DIR"/task-*.json)"
+    before="$(cksum < "$rec")"
+    out="$(TMUX_FAKE_ANCHOR='%9 1' TMUX_FAKE_STATE="$RF_STATE" _rf start -d --agent claude --orch-kind repo -r conv-dslot2-a "$RF_PROJ")"
+    [[ "$(_rf_session "$out")" == "$sess" ]] || fail "expected $sess: $out"
+    [[ "$(_rf_record_purpose conv-dslot2-b)" == "★ AAA" ]] || fail "B's record was relabelled: $(_rf_record_purpose conv-dslot2-b)"
+    [[ "$(_rf_record_purpose conv-dslot2-a)" == "★ orchestrator: ${RF_PROJ##*/}" ]] || fail "A's record: $(_rf_record_purpose conv-dslot2-a)"
+    [[ "$(cksum < "$rec")" == "$before" ]] || fail "the resume of A changed B's record"
+    echo "ok: a role change on resume labels only the resumed conversation's record"
+}
+
+test_resume_in_unrecorded_slot_stores_the_label() {
+    unset TMUX TMUX_PANE
+    _dslot_fixture dslot3
+    local out
+    out="$(TMUX_FAKE_ANCHOR='%9 1' TMUX_FAKE_STATE="$RF_STATE" _rf start -d --agent claude -r conv-dslot3-a -n "A renamed" "$RF_PROJ")"
+    [[ "$(_rf_session "$out")" == TMUX--ms--work--2 ]] || fail "expected TMUX--ms--work--2: $out"
+    [[ "$(_rf_record_purpose conv-dslot3-a)" == "A renamed" ]] || fail "the -n label was lost: $(_rf_record_purpose conv-dslot3-a)"
+    echo "ok: a resume under a name no record owns still stores its label"
 }
 
 test_d10b_failed_new_session_keeps_canonical_record() {
