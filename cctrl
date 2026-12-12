@@ -7364,16 +7364,25 @@ _launch_detached() {
         return 69
     fi
 
-    local default_purpose final_purpose
+    # A resume keeps the label recorded for the conversation, unless the launch
+    # gives one or changes the role (the label of another role does not fit).
+    local default_purpose final_purpose recorded_purpose="" resume_rec=""
+    [[ -n "$resume_id" ]] && resume_rec="$(_launch_resume_record_file "$detach_agent" "$resume_id" || true)"
+    if [[ -n "$resume_rec" ]]; then
+        recorded_purpose="$(jq -r --arg kind "$ORCH_KIND_RESOLVED" --arg role "${ROLE_RESOLVED:-worker}" '
+            select((.role // "worker") == $role and (.orch_kind // "") == $kind) | .purpose // empty' "$resume_rec" 2>/dev/null || true)"
+    fi
     if $purpose_set; then
         final_purpose="$purpose"
         # An explicit label gets the kind's star once; replay keeps it verbatim.
         [[ -n "$role_kind" && -z "${_CCTRL_REPLAY:-}" ]] \
             && final_purpose="$(_role_apply_glyph "$role_kind" "$purpose")"
     elif [[ -n "$role_kind" && -z "${_CCTRL_REPLAY:-}" ]]; then
-        final_purpose="$(_role_default_label "$role_kind" "$detach_agent" "$role_repo")"
+        final_purpose="${recorded_purpose:-$(_role_default_label "$role_kind" "$detach_agent" "$role_repo")}"
     else
-        if [[ -n "$initial_prompt" ]]; then
+        if [[ -n "$recorded_purpose" ]]; then
+            default_purpose="$recorded_purpose"
+        elif [[ -n "$initial_prompt" ]]; then
             local repo_label
             if [[ "$metadata_target" == @* ]]; then
                 repo_label="${metadata_target#@}"
@@ -7489,6 +7498,12 @@ _launch_detached() {
     [[ -n "$fleet_lock_runtime" ]] && _fleet_lock_release "$fleet_lock_runtime"
     tmux set-option -t "=$session_name:" -q @cctrl_managed 1 2>/dev/null || true
     tmux set-option -t "=$session_name:" -q @cctrl_agent "$detach_agent" 2>/dev/null || true
+    # The registry merge above keeps a recorded purpose, so a resume under a
+    # different label (an explicit one, or a changed role) has to store it.
+    # A replay (restore, realign) repeats an old launch: the record stays.
+    if [[ -n "$resume_rec" && -z "${_CCTRL_REPLAY:-}" && -n "$final_purpose" && "$final_purpose" != "$recorded_purpose" ]]; then
+        _session_update_metadata_field "$session_name" purpose "$final_purpose" 2>/dev/null || true
+    fi
     # Display hints only -- metadata (just written above) stays authoritative;
     # tmux options are restorable, mutable state a user or another tool could
     # change (plan 071 phase 6).
@@ -17788,6 +17803,47 @@ print(json.dumps({'type': 'custom-title', 'customTitle': sys.argv[1], 'sessionId
     return 0
 }
 
+_claude_rename_live() { # session display-name -> change the title a running Claude shows
+    # A running Claude owns its title: it shows the name it holds in memory and
+    # writes that back, so a transcript append alone changes only listings. The
+    # name changes when Claude itself runs /rename, typed here through session
+    # say. The strict push gate goes first: session say alone checks neither a
+    # busy turn nor a draft. Returns 0 when Claude reports the new name, 2 when
+    # /rename was sent but not confirmed, 1 when nothing was sent. Sets
+    # CLAUDE_RENAME_REASON on 1.
+    local sess="$1" name="$2" out i
+    CLAUDE_RENAME_REASON=""
+    name="${name#"${name%%[![:space:]]*}"}"
+    if [[ "$(_session_claude_field "$sess" name 2>/dev/null || true)" == "$name" ]]; then
+        return 0
+    fi
+    if [[ "${CCTRL_SESSION_KIND:-}" == tmux && "${CCTRL_SESSION_NAME:-}" == "$sess" ]]; then
+        CLAUDE_RENAME_REASON="a session cannot type into its own prompt"; return 1
+    fi
+    # The label must stay one argument on one line. U+0085, U+2028 and U+2029
+    # are line breaks too. Claude folds a long paste into a placeholder.
+    case "$name" in
+        *[[:cntrl:]]*|*$'\xc2\x85'*|*$'\xe2\x80\xa8'*|*$'\xe2\x80\xa9'*)
+            CLAUDE_RENAME_REASON="the label has control characters"; return 1 ;;
+    esac
+    if (( ${#name} > 400 )); then
+        CLAUDE_RENAME_REASON="the label is too long to type"; return 1
+    fi
+    if ! _peer_claude_push_ready "$sess"; then
+        CLAUDE_RENAME_REASON="${PEER_DELIVER_READY_REASON:-not ready}"; return 1
+    fi
+    if ! out="$(_session_say "$sess" --json -- "/rename $name" 2>/dev/null)"; then
+        CLAUDE_RENAME_REASON="$(jq -r '.reason // empty' <<< "$out" 2>/dev/null || true)"
+        [[ -n "$CLAUDE_RENAME_REASON" ]] || CLAUDE_RENAME_REASON="session say failed"
+        return 1
+    fi
+    for (( i = 0; i < 12; i++ )); do
+        [[ "$(_session_claude_field "$sess" name 2>/dev/null || true)" == "$name" ]] && return 0
+        sleep 0.25
+    done
+    return 2
+}
+
 _codex_state_db() {
     if [[ -n "${CCTRL_CODEX_STATE_DB:-}" ]]; then
         [[ -f "$CCTRL_CODEX_STATE_DB" ]] && printf '%s' "$CCTRL_CODEX_STATE_DB"
@@ -25127,7 +25183,11 @@ cmd_rename() {
         echo ""
         echo "  Update the display label for a session."
         echo "  Changes cctrl metadata, tmux @cctrl_purpose, and the app display name"
-        echo "  for Claude Code (transcript custom-title) or Codex (local state DB)."
+        echo "  for Claude Code (/rename typed into the session) or Codex (local state DB)."
+        echo ""
+        echo "  A Claude session that is busy, shows a dialog or a question, has an unsent"
+        echo "  draft, or is the calling session (--self) is never typed into: only its"
+        echo "  transcript title is written, and the output says the live title did not change."
         [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && return 0
         return 1
     fi
@@ -25191,12 +25251,21 @@ cmd_rename() {
         sid="$(_session_id "$target" 2>/dev/null || true)"
         tpath="$(_session_transcript_path "$target" 2>/dev/null || true)"
         if [[ -n "$sid" && -n "$tpath" ]]; then
-            local display_name="${new_label} (${target})"
+            local display_name="${new_label} (${target})" live_rc=0 live_note
+            # Known first: the name Claude is about to report is cctrl's own.
             _session_names_known_note_rename "$target" "$tpath" "$new_label"
-            if _claude_set_display_name "$sid" "$display_name" "$tpath"; then
-                echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + Claude transcript)"
+            _claude_rename_live "$target" "$display_name" || live_rc=$?
+            if (( live_rc == 0 )); then
+                echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + live Claude title)"
             else
-                echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux only; transcript write failed)"
+                live_note="live title NOT changed: $CLAUDE_RENAME_REASON"
+                (( live_rc == 2 )) && live_note="sent /rename, but the live title is not confirmed"
+                if _claude_set_display_name "$sid" "$display_name" "$tpath"; then
+                    echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + Claude transcript; $live_note)"
+                else
+                    echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux only; transcript write failed; $live_note)"
+                fi
+                echo -e "${DIM}The running Claude keeps its old title until /rename runs in it: run cctrl rename again from outside when it is idle, or type /rename there.${RESET}" >&2
             fi
         else
             echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; no transcript found)"
@@ -26023,6 +26092,7 @@ cmd_help() {
     echo "                              --resume cannot keep a name (use -r <id>)"
     echo "    -n, --name NAME           Friendly label (session purpose); the agent's --name"
     echo "                              is always the tmux session id (TMUX--...)"
+    echo "                              A resume by id keeps its recorded label unless -n is given"
     echo "    --peer NAME               Export CCTRL_PEER for peer mailbox identity"
     echo "    --mcp inherit|minimal|none MCP servers for a terminal-owned worker (not for --host launches; default inherit; none keeps only cctrl's own; minimal = none + the keep list mcp.minimal.<agent> in the cctrl config; precedence: flag, shortcut field mcp, profile key agents.<agent>.mcp, env CCTRL_MCP_MODE (ignored inside a cctrl pane: pass the flag); --mcp=none works too; a passthrough --mcp-config adds a second config)"
     echo "    -m, --message TEXT        Start with an initial prompt"

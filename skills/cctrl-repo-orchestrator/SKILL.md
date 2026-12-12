@@ -57,6 +57,8 @@ or repo names. Pair it with your private environment brief and the repo's own
   from inside a cctrl tmux session; exit 64 elsewhere). cctrl never rewrites an
   existing label on its own; a name you type inside the agent UI is pulled into
   cctrl's label only by `reconcile-names` (see below), so prefer `rename --self`.
+  In Claude, `--self` cannot change the title the UI shows (your own turn is
+  running); `cctrl rename` from another session does once yours is idle.
 
 ## Core rule: you MANAGE, you do not do hands-on work
 

@@ -1332,6 +1332,33 @@ test_roleless_relaunch_keeps_recorded_role_and_kind() {
     echo "ok: a role-less relaunch keeps the recorded role and kind; an explicit flag wins"
 }
 
+test_resume_keeps_recorded_label() {
+    _rf_setup keeplabel '{}'
+    export CCTRL_TITLE_MODE=heuristic
+    local out repo="${RF_PROJ##*/}"
+    # No recorded label yet: the prompt still names the session.
+    out="$(_rf start -d --agent claude -r conv-keeplabel-0 -m "fix the login bug" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "$repo: fix the login bug" ]] || fail "unrecorded resume: $(_rf_field "$out" purpose)"
+    out="$(_rf start -d --agent claude -r conv-keeplabel-1 -n "my label" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "my label" ]] || fail "seed launch: $out"
+    : > "$RF_LOG"
+    out="$(_rf start -d --agent claude -r conv-keeplabel-1 -m "orch: your session ended unexpectedly" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "my label" ]] || fail "-m replaced the recorded label: $(_rf_field "$out" purpose)"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" 'CCTRL_SESSION_PURPOSE=my\ label'
+    out="$(_rf start -d --agent claude -r conv-keeplabel-1 "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "my label" ]] || fail "a bare resume replaced the recorded label: $(_rf_field "$out" purpose)"
+    out="$(_rf start -d --agent claude -r conv-keeplabel-1 -n "explicit" -m "other words" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "explicit" ]] || fail "an explicit -n must win: $(_rf_field "$out" purpose)"
+    # An orchestrator keeps its own label too; a resume that changes the role
+    # takes the label of the new role.
+    out="$(_rf start -d --agent claude --orch-kind repo -r conv-keeplabel-2 -n "release train" "$RF_PROJ")"
+    out="$(_rf start -d --agent claude -r conv-keeplabel-2 -m "carry on" "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "★ release train" ]] || fail "orchestrator label: $(_rf_field "$out" purpose)"
+    out="$(_rf start -d --agent claude --orch-kind repo -r conv-keeplabel-1 "$RF_PROJ")"
+    [[ "$(_rf_field "$out" purpose)" == "★ orchestrator: $repo" ]] || fail "role change: $(_rf_field "$out" purpose)"
+    echo "ok: a resume keeps the recorded label; -n wins; no record falls back to the prompt"
+}
+
 test_d10b_failed_new_session_keeps_canonical_record() {
     unset TMUX TMUX_PANE
     _rf_setup d10bfail '{}'

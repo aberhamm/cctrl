@@ -133,7 +133,9 @@ memory and attention. One session = one purpose.
      `★ orchestrator: <repo>`); an explicit label is kept and cctrl prepends the
      kind's star if it lacks one. Relabel later from inside the session with
      `cctrl rename --self "<label>"` (cctrl tmux sessions only; exit 64
-     elsewhere) or from outside with `cctrl rename <session> "<label>"`.
+     elsewhere) or from outside with `cctrl rename <session> "<label>"`. Only
+     the outside form changes the title an idle Claude shows; the output says
+     so when it did not. A resume (`-r <id>`) keeps the recorded label.
    - **Roles:** `--role orchestrator|worker` and `--orch-kind fleet|repo`
      (`--orch-kind` alone implies orchestrator; `--role worker` with
      `--orch-kind` is exit 64). Role flags need `-d` (a tmux-backed launch) and

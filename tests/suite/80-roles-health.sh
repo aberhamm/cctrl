@@ -524,6 +524,162 @@ test_rename_self_outside_session_exits_64() {
     echo "ok: rename --self outside a cctrl tmux session exits 64"
 }
 
+# ── cctrl rename and the live Claude title ─────────────────────────────────
+# A running Claude shows the name it holds in memory; a custom-title line
+# appended to the transcript never reaches it. Fixture: a Claude session file
+# whose `name` is what the UI shows, and a tmux wrapper that plays Claude: on
+# Enter it applies a pasted `/rename <name>` to that file.
+
+_rlive_setup() {
+    # args: tag status [turn]
+    make_fake_tmux "$TMPDIR/tmux"
+    RL_DIR="$TMPDIR/rlive-$1"; RL_LOG="$RL_DIR/tmux.log"; RL_SESS="TMUX--ms--rlive-$1"
+    mkdir -p "$RL_DIR/bin"; : > "$RL_LOG"
+    write_claude_session_file "$RL_DIR/sessions" 12345 "$2" "" "${3:-}"
+    RL_SF="$RL_DIR/sessions/12345.json"
+    RL_TP="$CLAUDE_CONFIG_DIR/projects/fixture/$(jq -r .sessionId "$RL_SF").jsonl"
+    cat > "$RL_DIR/bin/tmux" <<'SH'
+#!/usr/bin/env bash
+"$RL_FAKE" "$@" || exit $?
+if [[ "${1:-}" == send-keys && "${RL_DEAF:-}" != 1 ]]; then
+    n="$(cat "$TMUX_BUFFER_FILE")"
+    [[ "$n" == "/rename "* ]] || exit 0
+    jq --arg n "${n#/rename }" '.name = $n' "$RL_SF" > "$RL_SF.tmp" && mv "$RL_SF.tmp" "$RL_SF"
+fi
+exit 0
+SH
+    chmod +x "$RL_DIR/bin/tmux"
+    RL_CAP="$(printf '%s\n' '● done.' '────────────────────' '❯ ' '────────────────────')"
+    CCTRL_HOST_PREFIX=ms cctrl_source_eval '_session_write_metadata "$1" /tmp @x @x @x "before" "" cmd "" claude "" "" "" "" "" "" "" "" worker ""' "$RL_SESS" \
+        || fail "fixture record for $RL_SESS could not be written"
+}
+
+_rlive() {
+    # args: label [env...] -> RL_OUT (stdout and stderr) of a rename of RL_SESS.
+    # Only ps is stubbed out (the pane pid is fake): the pane runs claude.
+    local label="$1"; shift
+    RL_OUT="$(env PATH="$RL_DIR/bin:$PATH" RL_FAKE="$TMPDIR/tmux" RL_SF="$RL_SF" TMUX_LOG="$RL_LOG" TMUX_BUFFER_FILE="$RL_DIR/buffer" \
+        TMUX_FAKE_HAS_SESSION="$RL_SESS" TMUX_FAKE_CAPTURE_PANE="$RL_CAP" CCTRL_CLAUDE_SESSIONS_DIR="$RL_DIR/sessions" \
+        CCTRL_HOST_PREFIX=ms CCTRL_NO_MAIN=1 "$@" \
+        "$BASH" -c 'source "$0"; _session_agent_cmd() { echo claude; }; cmd_rename "$@"' "$ROOT/cctrl" "${RL_ARGS[@]:-$RL_SESS}" "$label" 2>&1)" \
+        || fail "rename must exit 0: $RL_OUT"
+}
+
+_rlive_live() { jq -r .name "$RL_SF"; }
+_rlive_last_title() { grep '"custom-title"' "$RL_TP" | tail -n 1 | jq -r .customTitle; }
+_rlive_not_typed() {
+    # args: case label -> nothing typed, honest message, transcript fallback written
+    assert_not_contains "$(cat "$RL_LOG")" "paste-buffer"
+    assert_not_contains "$(cat "$RL_LOG")" "send-keys"
+    [[ "$(_rlive_live)" == fixture ]] || fail "$1: the live title changed"
+    assert_contains "$RL_OUT" "live title NOT changed"
+    assert_not_contains "$RL_OUT" "live Claude title)"
+    [[ "$(_rlive_last_title)" == "$2 ($RL_SESS)" ]] || fail "$1: no transcript fallback: $(_rlive_last_title)"
+}
+
+test_rename_changes_live_claude_title() {
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=() st
+    for st in idle shell; do
+        _rlive_setup "ok-$st" "$st"
+        _rlive "new words"
+        [[ "$(_rlive_live)" == "new words ($RL_SESS)" ]] || fail "$st: the live title is still '$(_rlive_live)': $RL_OUT"
+        [[ "$(cat "$RL_DIR/buffer")" == "/rename new words ($RL_SESS)" ]] || fail "$st: typed: $(cat "$RL_DIR/buffer")"
+        [[ "$(grep -c 'send-keys' "$RL_LOG")" -eq 1 ]] || fail "$st: expected one Enter"
+        assert_contains "$RL_OUT" "metadata + tmux + live Claude title"
+        jq -e 'index("new words") != null' <<< "$(session_record_json "$RL_SESS" | jq -r .label_names_known)" >/dev/null \
+            || fail "$st: the label is not in the known names"
+        # The same label again: the title is already right, so nothing is typed.
+        : > "$RL_LOG"
+        _rlive "new words"
+        assert_not_contains "$(cat "$RL_LOG")" "paste-buffer"
+        assert_contains "$RL_OUT" "live Claude title"
+    done
+    # A leading slash is an argument of /rename, never a command of its own.
+    _rlive_setup slash idle
+    _rlive "  /clear now"
+    [[ "$(cat "$RL_DIR/buffer")" == "/rename /clear now ($RL_SESS)" ]] || fail "slash label: $(cat "$RL_DIR/buffer")"
+    echo "ok: rename of an idle Claude session changes the title the UI shows"
+}
+
+test_rename_never_types_into_unready_claude() {
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=()
+    _rlive_setup busy busy; _rlive "lbl"; _rlive_not_typed busy "lbl"
+    assert_contains "$RL_OUT" "claude status busy"
+    _rlive_setup dialog idle
+    RL_CAP="$(printf '%s\n' '│ Do you want to proceed?   │' '│ ❯ 1. Yes                  │' '│   2. No                   │')"
+    _rlive "lbl"; _rlive_not_typed dialog "lbl"
+    _rlive_setup draft idle
+    RL_CAP="$(printf '%s\n' '────────────────────' '❯ half typed reply' '────────────────────')"
+    _rlive "lbl"; _rlive_not_typed draft "lbl"
+    assert_contains "$RL_OUT" "unsent draft"
+    # --self runs inside the session's own turn, whatever the status file says.
+    _rlive_setup self idle; RL_ARGS=(--self)
+    _rlive "lbl" CCTRL_SESSION_KIND=tmux CCTRL_SESSION_NAME="$RL_SESS"; _rlive_not_typed self "lbl"
+    RL_ARGS=("$RL_SESS"); : > "$RL_LOG"
+    _rlive "lbl2" CCTRL_SESSION_KIND=tmux CCTRL_SESSION_NAME="$RL_SESS"; _rlive_not_typed self-by-name "lbl2"
+    echo "ok: rename types nothing into a busy session, a dialog, a draft or itself, and says so"
+}
+
+test_rename_label_never_becomes_a_second_prompt() {
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=() long
+    _rlive_setup nl idle
+    _rlive $'one\n/clear'; _rlive_not_typed newline $'one\n/clear'
+    _rlive_setup esc idle
+    _rlive $'one\x1b[201~two'; _rlive_not_typed escape $'one\x1b[201~two'
+    _rlive_setup cr idle
+    _rlive $'one\rtwo'; _rlive_not_typed cr $'one\rtwo'
+    _rlive_setup long idle
+    printf -v long '%0400d' 0
+    _rlive "$long"; _rlive_not_typed long "$long"
+    echo "ok: a label with control characters or an overlong one is never typed"
+}
+
+test_rename_unconfirmed_is_reported_honestly() {
+    local RL_DIR RL_LOG RL_SESS RL_SF RL_TP RL_CAP RL_OUT RL_ARGS=()
+    _rlive_setup deaf idle
+    _rlive "lbl" RL_DEAF=1
+    assert_contains "$RL_OUT" "not confirmed"
+    [[ "$(_rlive_last_title)" == "lbl ($RL_SESS)" ]] || fail "unconfirmed: no transcript fallback"
+    _rlive_setup sayfail idle
+    _rlive "lbl" TMUX_FAKE_PASTE_FAIL=1
+    assert_contains "$RL_OUT" "live title NOT changed: paste failed"
+    [[ "$(_rlive_last_title)" == "lbl ($RL_SESS)" ]] || fail "paste failure: no transcript fallback"
+    echo "ok: an unconfirmed or failed /rename is reported and the transcript still gets the title"
+}
+
+test_rename_live_title_real_tmux() {
+    # Real tmux, ps and pane capture on the suite's private socket. The pane
+    # runs a stand-in named claude that draws an empty composer, reads one line
+    # and applies a /rename to its own session file.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    local dir="$TMPDIR/rlive-real" s="TMUX--ms--rlive-real-$$" out sdir i name=""
+    sdir="$dir/sessions"; mkdir -p "$sdir"
+    cat > "$dir/pane.sh" <<'SH'
+sf="$1/$$.json"
+mkdir -p "$2/fixture"
+printf '%s\n' '{"message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}' > "$2/fixture/rlive-real.jsonl"
+jq -n --argjson p "$$" '{pid:$p,status:"idle",name:"old",sessionId:"rlive-real"}' > "$sf"
+printf '────────────────────\n❯ \n────────────────────\n'
+while IFS= read -r line; do
+    [[ "$line" == "/rename "* ]] || continue
+    jq --arg n "${line#/rename }" '.name = $n' "$sf" > "$sf.tmp" && mv "$sf.tmp" "$sf"
+done
+SH
+    tmux -f /dev/null new-session -d -s "$s" -x 120 -y 30 "exec -a claude '$BASH' '$dir/pane.sh' '$sdir' '$dir/projects'" \
+        || fail "could not start the private tmux session"
+    for (( i = 0; i < 100; i++ )); do
+        [[ "$(tmux capture-pane -p -t "=$s:" 2>/dev/null)" == *❯* ]] && break
+        sleep 0.1
+    done
+    out="$(CCTRL_CLAUDE_SESSIONS_DIR="$sdir" CCTRL_CLAUDE_PROJECTS_DIR="$dir/projects" CCTRL_HOST_PREFIX=ms "$ROOT/cctrl" rename "$s" "real words" 2>&1)" || true
+    name="$(jq -r .name "$sdir"/*.json 2>/dev/null)"
+    tmux kill-session -t "=$s" 2>/dev/null || true
+    [[ "$name" == "real words ($s)" ]] || fail "live title is '$name': $out"
+    assert_contains "$out" "live Claude title"
+    echo "ok: rename reaches a live pane through real tmux"
+}
+
 test_auto_label_for_handoff_prompt_uses_slug() {
     cctrl_source_eval '
         [[ "$(_generate_auto_purpose "resume from handoff smoke-x" myrepo)" == "myrepo: smoke-x" ]] || exit 1
