@@ -6565,6 +6565,28 @@ _fleet_record_unreadable() {
     return 1
 }
 
+_fleet_explain_doubt() {
+    # NAME RECORD_FILE, on stderr: why the guard cannot place this session and
+    # how a person settles it. Tagging a live fleet manager as a worker lets a
+    # second one start, so who may run the commands comes before the commands.
+    local name_q holders first
+    name_q="$(_launch_quote "$1")"
+    {
+        printf 'cctrl: the record file of the live session %s cannot be read: %s\n' "$1" "$2"
+        echo "  A person has to confirm what runs in this session before any set-role is run."
+        echo "  An agent stops here and reports: a fleet manager tagged as a worker lets a second one start."
+        holders="$(_tmux_session_holders "$1")"
+        first="${holders%%$'\n'*}"
+        if [[ "$holders" != "$first" ]]; then
+            printf '  This name is live on more than one tmux server (%s).\n' "${holders//$'\n'/, }"
+            printf '  Check every copy. set-role reaches only the copy on %s.\n' "$first"
+        fi
+        echo "  Once a person has confirmed it:"
+        printf '    it is the fleet manager:  cctrl session set-role %s orchestrator --orch-kind fleet\n' "$name_q"
+        printf '    it is not:                cctrl session set-role %s worker\n' "$name_q"
+    } >&2
+}
+
 _fleet_live_managers() {
     # <runtime> [exclude_session] [strict]: live fleet managers of that runtime,
     # one per line (D10). A tagged (or recorded) orchestrator/fleet of that agent
@@ -6613,10 +6635,8 @@ _fleet_live_managers() {
             fi
             if [[ -n "$doubt" ]]; then
                 [[ -z "$agent" || "$agent" == "$runtime" ]] || continue
-                printf 'cctrl: the record file of the live session %s cannot be read: %s\n' "$name" "$doubt" >&2
-                printf '  Look at what runs in %s, then record its role:\n' "$name" >&2
-                printf '    it is the fleet manager:  cctrl session set-role %s orchestrator --orch-kind fleet\n' "$name" >&2
-                printf '    it is not:                cctrl session set-role %s worker\n' "$name" >&2
+                # The same name on a second server: counted again, explained once.
+                [[ $'\n'"$doubtful" == *$'\n'"$name"$'\n'* ]] || _fleet_explain_doubt "$name" "$doubt"
                 doubtful+="$name"$'\n'
                 continue
             fi
@@ -6695,7 +6715,7 @@ _fleet_refuse() {
     echo "There is at most one fleet manager per runtime on this machine." >&2
     echo "  Repo-level orchestrator:  --orch-kind repo" >&2
     if [[ "$action" == launch ]]; then
-        echo "  Handover:                 --orch-kind fleet --succeeds $live" >&2
+        echo "  Handover:                 --orch-kind fleet --succeeds $(_launch_quote "$live")" >&2
     fi
     echo "  Override:                 CCTRL_ALLOW_SECOND_FLEET_MANAGER=1" >&2
 }
@@ -6708,8 +6728,8 @@ _fleet_refuse_unsure() {
     [[ "$3" != 2 ]] || why="the record of a live session cannot be read"
     echo -e "${RED}Refusing to $action: cannot tell whether a $runtime fleet manager is live ($why, see above).${RESET}" >&2
     echo "There is at most one fleet manager per runtime on this machine." >&2
-    echo "  Next step:  do the check named above, then run this command again." >&2
-    echo "  Agents:     if you cannot settle it, stop and report this message. Do not set the override." >&2
+    echo "  Agents:     stop and report this message. Run no set-role to get past it, and do not set the override." >&2
+    echo "  Next step:  a person does the check named above, then this command is run again." >&2
     echo "  Override:   a person's decision only, after checking by hand that no $runtime fleet manager is live" >&2
     echo "              (CCTRL_ALLOW_SECOND_FLEET_MANAGER=1)." >&2
 }
@@ -7055,7 +7075,15 @@ _launch_detached() {
                 case "$1" in
                     --role) role_flag="$2" ;;
                     --orch-kind) kind_flag="$2" ;;
-                    --succeeds) succeeds_flag="$2" ;;
+                    --succeeds)
+                        # The guard compares this with its list of live fleet
+                        # managers, one name per line: two names in one value
+                        # would match two live ones.
+                        if [[ -z "$2" || "$2" == *[[:cntrl:]]* ]]; then
+                            echo -e "${RED}--succeeds needs exactly one session name.${RESET}" >&2
+                            return 64
+                        fi
+                        succeeds_flag="$2" ;;
                 esac
                 shift 2
                 ;;

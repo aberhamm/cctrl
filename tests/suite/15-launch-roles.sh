@@ -1918,9 +1918,114 @@ SH
 
 _guard_unsure_text() { # OUTPUT ACTION [RUNTIME]: the refusal of a guard that cannot tell
     assert_contains "$1" "Refusing to $2: cannot tell whether a ${3:-codex} fleet manager is live"
-    assert_contains "$1" "Next step:  do the check named above"
-    assert_contains "$1" "Do not set the override."
+    assert_contains "$1" "Next step:  a person does the check named above"
+    assert_contains "$1" "Agents:     stop and report this message. Run no set-role"
+    assert_contains "$1" "do not set the override."
     assert_contains "$1" "a person's decision only, after checking by hand"
+}
+
+_guard_pasted_args() { # LINE: the arguments cctrl gets when LINE is pasted into a shell, one per line
+    (cd "$TMPDIR/rf-paste" && "$BASH" -c 'cctrl() { printf "%s\n" "$@"; }; eval "$1"' _ "$1")
+}
+
+test_fleet_guard_asks_for_a_person_before_any_set_role() {
+    # An agent that ran the printed `set-role X worker` demoted the real fleet
+    # manager, and a second one could start.
+    unset TMUX TMUX_PANE
+    local out action person first f
+    _p2_setup gperson '{}'
+    _p2_record TMUX--ms--gperson-w orchestrator fleet codex
+    _p2_live TMUX--ms--gperson-w
+    f="$(_lrec_byname TMUX--ms--gperson-w)"
+    printf '{"schema_version":2,"role":' > "$f"
+    for action in launch tag; do
+        if [[ "$action" == launch ]]; then out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ" || true)"
+        else
+            _p2_live TMUX--ms--gperson-o
+            _p2_record TMUX--ms--gperson-o worker "" codex
+            out="$(_p2 session set-role TMUX--ms--gperson-o orchestrator --orch-kind fleet || true)"
+        fi
+        _guard_unsure_text "$out" "$action"
+        person="$(grep -n 'A person has to confirm what runs in this session before any set-role is run' <<< "$out" | head -n 1 | cut -d: -f1 || true)"
+        first="$(grep -n 'cctrl session set-role' <<< "$out" | head -n 1 | cut -d: -f1 || true)"
+        [[ -n "$person" && -n "$first" && "$person" -lt "$first" ]] \
+            || fail "$action: the set-role commands are printed before a person is asked for (person: ${person:-none}, command: ${first:-none}): $out"
+        assert_contains "$out" "An agent stops here and reports"
+    done
+    rm -f "$f"
+    echo "ok: the guard asks for a person before it prints a set-role"
+}
+
+test_fleet_guard_quotes_session_names_in_printed_commands() {
+    unset TMUX TMUX_PANE
+    local out line got n=0 f s='TMUX--ms--gq;touch pwn1 $(touch pwn2)'
+    rm -rf "$TMPDIR/rf-paste"; mkdir -p "$TMPDIR/rf-paste"
+    # In doubt: both set-role lines. Definite: the handover line.
+    _p2_setup gq '{}'
+    _p2_record "$s" orchestrator fleet codex
+    _p2_live "$s"
+    f="$(_lrec_byname "$s")"
+    out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ" || true)"
+    line="$(sed -n 's/^  Handover: *//p' <<< "$out")"
+    [[ -n "$line" ]] || fail "no handover line: $out"
+    got="$(_guard_pasted_args "cctrl $line")"
+    [[ "$got" == $'--orch-kind\nfleet\n--succeeds\n'"$s" ]] || fail "the handover line does not paste as one name: $line -> $got"
+    printf '{"schema_version":2,"role":' > "$f"
+    out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ" || true)"
+    while IFS= read -r line; do
+        n=$((n + 1))
+        got="$(_guard_pasted_args "$line")"
+        [[ "$(sed -n 3p <<< "$got")" == "$s" ]] || fail "the printed command does not name the session: $line -> $got"
+    done < <(sed -n 's/^.*\(cctrl session set-role .*\)$/\1/p' <<< "$out")
+    [[ "$n" == 2 ]] || fail "expected two set-role lines, got $n: $out"
+    [[ -z "$(ls -A "$TMPDIR/rf-paste")" ]] || fail "a pasted command ran part of a session name: $(ls "$TMPDIR/rf-paste")"
+    rm -f "$f"
+    echo "ok: session names in the guard's printed commands are quoted"
+}
+
+test_fleet_guard_names_the_copy_set_role_reaches() (
+    # One session name on two tmux servers: the printed command tags one copy.
+    _srv2_setup
+    trap _srv2_cleanup EXIT
+    local out rc=0 f n=TMUX--ms--srv2-twice
+    "$SRV2_TT" -S "$SRV2_OLD" new-session -d -s "$n" 'sleep 120'
+    "$SRV2_TT" -S "$SRV2_NEW" new-session -d -s "$n" 'sleep 120'
+    export CCTRL_TMUX_SERVER=fleet
+    _p2_record "$n" orchestrator fleet codex
+    f="$(_lrec_byname "$n")"
+    printf '{"schema_version":2,"role":' > "$f"
+    out="$(cctrl_source_eval '_fleet_live_managers codex "" strict' 2>&1)" || rc=$?
+    rm -f "$f"
+    [[ "$rc" == 2 ]] || fail "a doubtful session on two servers must answer 2, got $rc: $out"
+    [[ "$(grep -c "^$n\$" <<< "$out")" == 2 ]] || fail "both copies must count: $out"
+    [[ "$(grep -c 'cannot be read' <<< "$out")" == 1 ]] || fail "the same record is explained twice: $out"
+    assert_contains "$out" "live on more than one tmux server ($SRV2_NEW, $SRV2_OLD)"
+    assert_contains "$out" "set-role reaches only the copy on $SRV2_NEW."
+    cctrl_source_eval '_session_set_role "$1" worker' "$n" >/dev/null 2>&1 || fail "set-role failed"
+    [[ "$("$SRV2_TT" -S "$SRV2_NEW" show-option -qv -t "=$n:" @cctrl_role)" == worker ]] || fail "set-role did not reach the copy it names"
+    [[ -z "$("$SRV2_TT" -S "$SRV2_OLD" show-option -qv -t "=$n:" @cctrl_role)" ]] || fail "set-role reached the other copy"
+    echo "ok: the guard says which copy of a doubled name set-role reaches"
+)
+
+test_succeeds_takes_exactly_one_session_name() {
+    unset TMUX TMUX_PANE
+    local out rc v x=TMUX--ms--fleet-codex y=TMUX--ms--fleet-codex--2
+    _p2_setup s1name '{}'
+    _p2_record "$x" orchestrator fleet codex
+    _p2_record "$y" orchestrator fleet codex
+    _p2_live "$x" "$y"
+    for v in "$x"$'\n'"$y" "$x"$'\n' $'\n'"$x" "$x"$'\t' "$x"$'\r' ""; do
+        rc=0
+        out="$(_p2 start -d --agent codex --orch-kind fleet --succeeds "$v" "$RF_PROJ")" || rc=$?
+        [[ "$(_p2_new_count)" == 0 ]] || fail "--succeeds $(printf '%q' "$v") started a third fleet manager: $out"
+        [[ "$rc" == 64 ]] || fail "--succeeds $(printf '%q' "$v") must be a usage error (64), got $rc: $out"
+        assert_contains "$out" "--succeeds needs exactly one session name"
+    done
+    # A name set-role takes cannot cover two sessions either.
+    rc=0
+    out="$(_p2 session set-role "$x"$'\n'"$y" orchestrator --orch-kind fleet)" || rc=$?
+    [[ "$rc" == 64 || "$rc" == 66 ]] || fail "set-role accepted two names (rc $rc): $out"
+    echo "ok: --succeeds takes exactly one session name"
 }
 
 test_fleet_guard_refuses_when_it_cannot_tell() {
