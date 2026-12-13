@@ -192,9 +192,11 @@ _p3_setup() {
 
 _p3_cc() {
     # args: code args... -> code runs in the sourced script with the transcript seam
+    # The live conversation is the one recorded for the session; sid-p3 when the
+    # record holds no id yet.
     local code="$1"; shift
     TMUX_FAKE_STATE="$P2_STATE" TMUX_LOG="$RF_LOG" PATH="$TMPDIR:$PATH" CCTRL_HOST_PREFIX=ms P3_TP="$P3_TP" \
-        cctrl_source_eval '_session_transcript_path() { printf %s "$P3_TP"; }; _session_id() { echo sid-p3; }; '"$code" "$@"
+        cctrl_source_eval '_session_transcript_path() { printf %s "$P3_TP"; }; _session_id() { local i; i="$(_session_metadata_field "$1" conversation_id)"; echo "${i:-sid-p3}"; }; '"$code" "$@"
 }
 
 _p3_rec() {

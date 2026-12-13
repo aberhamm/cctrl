@@ -1146,9 +1146,10 @@ app-owned record, another device tag or host, a placeholder name, a different
 cwd, or, for a repo orchestrator, a name outside the `orch-<repo>` family; fleet
 managers keep their `fleet-<runtime>` name. The launch receipt
 (`CCTRL_LAUNCH_RECEIPT_FILE`) gains `name_source` (`recorded`,
-`recorded-suffixed`, `derived`, `pinned`). A bare `--resume` (picker) cannot know
-the record, so it prints a hint and is otherwise unchanged. `CCTRL_RESUME_KEEP_NAME=0`
-turns the whole behaviour off. A failed `tmux new-session` no longer deletes the
+`recorded-suffixed`, `derived`, `pinned`). Once the session runs, the record's
+tmux name follows it, so the next resume starts from the latest name. A bare
+`--resume` (picker) cannot know the record, so it prints a hint and is otherwise
+unchanged. `CCTRL_RESUME_KEEP_NAME=0` turns the whole behaviour off. A failed `tmux new-session` no longer deletes the
 resumed conversation's task record.
 
 Several open records can claim one tmux name that is not live (a resume leaves

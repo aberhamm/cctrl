@@ -4655,8 +4655,9 @@ _session_metadata_file() {
 }
 
 _session_metadata_field() {
+    # A third argument names the record file to read; empty means "no record".
     local session_name="$1" field="$2" file
-    file="$(_session_metadata_file "$session_name")"
+    if (( $# >= 3 )); then file="$3"; else file="$(_session_metadata_file "$session_name")"; fi
     [[ -f "$file" ]] || return 0
     _task_record_normalize_json "$file" 2>/dev/null | jq -r --arg field "$field" '.[$field] // empty' 2>/dev/null
 }
@@ -6267,10 +6268,12 @@ _session_role_of() {
     # Print "<role>|<kind>|<source>" for a live session (source: record |
     # option | name | default). The record wins, so a recorded worker beats
     # legacy name inference (the live fm-homelab is a worker).
-    local name="$1" role kind
-    role="$(_session_metadata_field "$name" role 2>/dev/null || true)"
+    # A second argument names the record file to read; empty means "no record".
+    local name="$1" role kind file
+    if (( $# >= 2 )); then file="$2"; else file="$(_session_metadata_file "$name")"; fi
+    role="$(_session_metadata_field "$name" role "$file" 2>/dev/null || true)"
     if [[ -n "$role" ]]; then
-        kind="$(_session_metadata_field "$name" orch_kind 2>/dev/null || true)"
+        kind="$(_session_metadata_field "$name" orch_kind "$file" 2>/dev/null || true)"
         printf '%s|%s|record' "$role" "$kind"
         return 0
     fi
@@ -6344,9 +6347,10 @@ _session_set_role() {
         echo -e "${RED}--clear takes no --relabel.${RESET}" >&2
         return 64
     fi
-    local sr_agent="" sr_lock_runtime="" rl_label="" rl_cwd=""
+    local sr_agent="" sr_lock_runtime="" rl_label="" rl_cwd="" sr_rec
+    sr_rec="$(_session_live_record_file "$session" || true)"
     if $relabel && [[ "$new_kind" == repo ]]; then
-        rl_cwd="$(_session_metadata_field "$session" cwd 2>/dev/null || true)"
+        rl_cwd="$(_session_metadata_field "$session" cwd "$sr_rec" 2>/dev/null || true)"
         [[ -n "$rl_cwd" ]] || rl_cwd="$(tmux list-panes -t "=$session:" -F '#{pane_current_path}' 2>/dev/null | head -n 1 || true)"
         local rl_repo
         rl_repo="$(_role_repo_name "$rl_cwd" "")"
@@ -6359,7 +6363,7 @@ _session_set_role() {
     if [[ "$new_kind" == fleet ]]; then
         sr_agent="$(tmux show-option -qv -t "=$session:" @cctrl_agent 2>/dev/null || true)"
         if [[ -z "$sr_agent" || "$sr_agent" == "1" ]]; then
-            sr_agent="$(_session_metadata_field "$session" agent 2>/dev/null || true)"
+            sr_agent="$(_session_metadata_field "$session" agent "$sr_rec" 2>/dev/null || true)"
         fi
         local sr_live
         [[ -n "$sr_agent" ]] || sr_agent=claude
@@ -6387,10 +6391,11 @@ _session_set_role() {
         fi
     fi
     local via="tmux options only"
-    if [[ -f "$(_session_metadata_file "$session")" ]] \
-        && _session_update_metadata_field "$session" role "$new_role" 2>/dev/null \
-        && _session_update_metadata_field "$session" orch_kind "$new_kind" 2>/dev/null; then
+    if [[ -n "$sr_rec" ]] \
+        && _session_update_metadata_field "$session" role "$new_role" "$sr_rec" 2>/dev/null \
+        && _session_update_metadata_field "$session" orch_kind "$new_kind" "$sr_rec" 2>/dev/null; then
         via="record + tmux options"
+        _session_record_follow "$session" "$sr_rec"
     fi
     if [[ -n "$new_role" ]]; then
         tmux set-option -t "=$session:" -q @cctrl_role "$new_role" 2>/dev/null || true
@@ -6652,6 +6657,63 @@ _launch_resume_record_file() {
     printf '%s' "$file"
 }
 
+_task_record_last_launch_name() {
+    # The tmux name of the record's latest cctrl launch; empty without evidence.
+    jq -r '[(.ownership_evidence // [])[] | select(type == "object" and .source == "cctrl-launch")]
+        | sort_by(.observed_at // "") | (last // {}) | .source_instance // ""' "$1" 2>/dev/null || true
+}
+
+# _session_live_record_file NAME: print the record of the conversation that runs
+# in the live session NAME now; return 1 when that conversation has no record.
+# _session_metadata_file answers another question: which record was last stored
+# under that name. The two differ when a resumed conversation got the name of an
+# ended one, or after /clear or an in-app resume. Writers that act on a live
+# session use this. It costs a tmux and a jq call, so listings do not.
+#   - Claude reports its conversation id: the record of that id. Without one,
+#     the record stored under the name counts only if it holds no id yet (a
+#     fresh launch, a legacy file); another conversation's record never does.
+#   - No id (Codex, a Claude that is starting): the conversation last launched
+#     into NAME, if cctrl launched it nowhere else since; else the lookup by name.
+_session_live_record_file() {
+    local name="$1" file agent id="" rec_id="" own base
+    file="$(_session_metadata_file "$name")"
+    [[ -f "$file" ]] || file=""
+    agent="$(tmux show-option -qv -t "=$name:" @cctrl_agent 2>/dev/null || true)"
+    if [[ ( -z "$agent" || "$agent" == 1 ) && -n "$file" ]]; then
+        agent="$(_session_metadata_field "$name" agent "$file" 2>/dev/null || true)"
+    fi
+    [[ "$agent" == codex ]] || id="$(_session_id "$name" 2>/dev/null || true)"
+    if [[ -n "$id" ]]; then
+        own="$(_launch_resume_record_file claude "$id" || true)"
+        [[ -n "$own" ]] && { printf '%s' "$own"; return 0; }
+        [[ -n "$file" ]] || return 1
+        rec_id="$(jq -r '.provider_task_id // .conversation_id // empty' "$file" 2>/dev/null || true)"
+        [[ -z "$rec_id" || "$rec_id" == "$id" ]] || return 1
+        printf '%s' "$file"
+        return 0
+    fi
+    base="$(head -1 "$(_session_record_index_file "$name" 2>/dev/null)" 2>/dev/null || true)"
+    if [[ "$base" == task-*.json && -f "$SESSION_METADATA_DIR/$base" && ! -L "$SESSION_METADATA_DIR/$base" \
+          && "$(_task_record_last_launch_name "$SESSION_METADATA_DIR/$base")" == "$name" ]]; then
+        printf '%s' "$SESSION_METADATA_DIR/$base"
+        return 0
+    fi
+    [[ -n "$file" ]] || return 1
+    printf '%s' "$file"
+}
+
+_session_record_follow() {
+    # args: live session, its _session_live_record_file. When that record still
+    # names another session (a resume by an older cctrl, an in-app resume), move
+    # its pane receipt here, so lookups by name (session ls, peer) find it too.
+    # Best effort: the caller's own write already went to the right record.
+    local name="$1" file="$2"
+    [[ "$file" == "$SESSION_METADATA_DIR"/task-*.json ]] || return 0
+    [[ "$(jq -r '.tmux_session // .name // empty' "$file" 2>/dev/null || true)" != "$name" ]] || return 0
+    _session_capture_tmux_attestation_anchor "$name" "$file" 2>/dev/null \
+        && _session_record_index_update "$name" "$file" 2>/dev/null || true
+}
+
 # _launch_resume_live_holder AGENT ID: print the name of a live tmux session
 # that is, or may be, this conversation, and return 0; return 1 when none is
 # found. A session counts when EITHER signal says so:
@@ -6679,8 +6741,7 @@ _launch_resume_live_holder() {
     # The name this conversation was last launched into: an index entry is
     # trusted only for that name. Older launches (and the pre-fix repoint of the
     # recorded name) leave index entries naming X on sessions that are not X's.
-    last_name="$(jq -r '[(.ownership_evidence // [])[] | select(type == "object" and .source == "cctrl-launch")]
-        | sort_by(.observed_at // "") | (last // {}) | .source_instance // ""' "$file" 2>/dev/null || true)"
+    last_name="$(_task_record_last_launch_name "$file")"
     run_bound="${CCTRL_TMUX_TIMEOUT_SECONDS:-5}"
     [[ "$run_bound" =~ ^[1-9][0-9]*$ ]] || run_bound=5
     # Bounded (CCTRL_TMUX_TIMEOUT_SECONDS): a wedged tmux server must not hang
@@ -7301,9 +7362,9 @@ _launch_detached() {
     # Every probe is exact-match (=NAME): a bare NAME prefix-matches NAME--2.
     local name_source=derived kept_tmux="" kept_from="" kept_live=false
     # D10b-2: a conversation already live in ANY session is never started a
-    # second time. The record's own name and pane anchor describe its first
-    # execution only, so look at every live session (index or pane), not at the
-    # recorded name. Independent of CCTRL_RESUME_KEEP_NAME: it is a safety check.
+    # second time. The record's own name and pane anchor can describe an
+    # earlier execution (an older cctrl, a failed receipt), so look at every
+    # live session (index or pane), not at the recorded name. Independent of CCTRL_RESUME_KEEP_NAME: it is a safety check.
     if [[ -z "${_CCTRL_REPLAY:-}" && -n "$resume_id" && "$role_kind" != fleet ]]; then
         local live_holder=""
         if live_holder="$(_launch_resume_live_holder "$detach_agent" "$resume_id")"; then
@@ -7452,7 +7513,14 @@ _launch_detached() {
             return 1
         fi
     fi
-    [[ "$mcp_mode" == inherit ]] || _session_update_metadata_field "$session_name" mcp_mode "$mcp_mode" 2>/dev/null || true
+    # A resume writes to the record of its conversation, never by tmux name: the
+    # record keeps an earlier name until the pane receipt below moves it here,
+    # and this name can still find another conversation's record. A fresh
+    # launch's record is found by name (a hook can promote it at any moment).
+    local launch_rec=""
+    [[ -n "$resume_id" ]] && launch_rec="${CCTRL_LAST_LAUNCH_RECORD:-$resume_rec}"
+    [[ "$mcp_mode" == inherit || ( -n "$resume_id" && -z "$launch_rec" ) ]] \
+        || _session_update_metadata_field "$session_name" mcp_mode "$mcp_mode" "$launch_rec" 2>/dev/null || true
     # The caller's umask, not cctrl's 077, for the session: if no server is
     # running, this call starts one, and every pane inherits the server's.
     local _new_session_rc=0
@@ -7521,8 +7589,10 @@ _launch_detached() {
     [[ -n "$ORCH_KIND_RESOLVED" ]] \
         && { tmux set-option -t "=$session_name:" -q @cctrl_orch_kind "$ORCH_KIND_RESOLVED" 2>/dev/null || true; }
     # Bind this registry record to the newly-created tmux pane. A later
-    # attestation rejects a recycled session name or a replaced pane.
-    if ! _session_capture_tmux_attestation_anchor "$session_name" 2>/dev/null; then
+    # attestation rejects a recycled session name or a replaced pane. On a
+    # resume this also moves the record's tmux name to this session.
+    if [[ -n "$resume_id" && -z "$launch_rec" ]] \
+        || ! _session_capture_tmux_attestation_anchor "$session_name" "$launch_rec" 2>/dev/null; then
         echo -e "${YELLOW}⚠  Could not persist the launch pane receipt; session remains running. Attestation/release will require identity recovery.${RESET}" >&2
     fi
     if [[ -n "${CCTRL_LAUNCH_RECEIPT_FILE:-}" ]]; then
@@ -17298,6 +17368,7 @@ _session_find_agent_in_process_table() {
 _session_capture_tmux_attestation_anchor() {
     # Publish the complete receipt in one transaction; never expose half an
     # anchor if a process probe or metadata publication fails.
+    # args: session [record file] (see _session_update_metadata_field)
     local session="$1" line pane_id pane_pid pane_started receipt
     # `|| true`: see _session_agent_cmd (plan 081, P1a pipefail audit) — a
     # multi-pane session can SIGPIPE tmux when `head -1` closes the pipe early.
@@ -17308,7 +17379,7 @@ _session_capture_tmux_attestation_anchor() {
     [[ -n "$pane_started" ]] || return 1
     receipt="$(jq -nc --arg session "$session" --arg pane "$pane_id" --arg pid "$pane_pid" --arg started "$pane_started" '
         {control_surface:"tmux",tmux_session:$session,pane_id:$pane,pane_pid:$pid,wrapper_pid:$pid,pane_started:$started}')" || return 1
-    _session_update_metadata_field "$session" _terminal_anchor_receipt "$receipt"
+    _session_update_metadata_field "$session" _terminal_anchor_receipt "$receipt" "${2:-}"
 }
 
 _session_attest_json() {
@@ -25217,31 +25288,35 @@ cmd_rename() {
     # only when a stable provider id exists and is never rewritten itself.
     # A known-kind orchestrator keeps its star (D9); unknown kind and workers
     # are untouched.
-    local rn_info rn_role rn_kind
-    rn_info="$(_session_role_of "$target")"
+    # The record is the one of the conversation running now (empty: it has none).
+    local rn_info rn_role rn_kind meta_file
+    meta_file="$(_session_live_record_file "$target" || true)"
+    rn_info="$(_session_role_of "$target" "$meta_file")"
     rn_role="${rn_info%%|*}"; rn_info="${rn_info#*|}"; rn_kind="${rn_info%%|*}"
     [[ "$rn_role" == orchestrator ]] && new_label="$(_role_apply_glyph "$rn_kind" "$new_label")"
 
-    local meta_file agent stable_id="" metadata_updated=false
-    meta_file="$(_session_metadata_file "$target")"
+    local agent stable_id="" metadata_updated=false promoted where="metadata + tmux"
+    [[ -n "$meta_file" ]] || where="tmux"
     agent="$(tmux show-option -qv -t "=$target:" @cctrl_agent 2>/dev/null || true)"
     if [[ -z "$agent" || "$agent" == "1" ]]; then
-        agent="$(_session_metadata_field "$target" agent 2>/dev/null || true)"
+        agent="$(_session_metadata_field "$target" agent "$meta_file" 2>/dev/null || true)"
     fi
-    if [[ -f "$meta_file" ]]; then
+    if [[ -n "$meta_file" ]]; then
         stable_id="$(jq -r '.provider_task_id // .conversation_id // empty' "$meta_file" 2>/dev/null || true)"
         if [[ "$agent" == "codex" ]]; then
             local resolved_codex_id
-            resolved_codex_id="$(_session_codex_thread_id "$target" 2>/dev/null || true)"
+            resolved_codex_id="$(_session_codex_thread_id "$target" "$meta_file" 2>/dev/null || true)"
             [[ -n "$resolved_codex_id" ]] && stable_id="$resolved_codex_id"
         elif [[ -z "$stable_id" && "$agent" == "claude" ]]; then
             stable_id="$(_session_id "$target" 2>/dev/null || true)"
         fi
         if [[ "$(jq -r '.schema_version // empty' "$meta_file" 2>/dev/null || true)" == "$TASK_RECORD_SCHEMA_VERSION" ]]; then
-            _session_update_metadata_field "$target" purpose "$new_label" 2>/dev/null && metadata_updated=true
-        elif [[ -n "$stable_id" ]] && _task_record_promote_legacy "$meta_file" "$stable_id" >/dev/null 2>&1; then
-            _session_update_metadata_field "$target" purpose "$new_label" 2>/dev/null && metadata_updated=true
+            _session_update_metadata_field "$target" purpose "$new_label" "$meta_file" 2>/dev/null && metadata_updated=true
+        elif [[ -n "$stable_id" ]] && promoted="$(_task_record_promote_legacy "$meta_file" "$stable_id" 2>/dev/null)"; then
+            meta_file="$promoted"
+            _session_update_metadata_field "$target" purpose "$new_label" "$meta_file" 2>/dev/null && metadata_updated=true
         fi
+        $metadata_updated && _session_record_follow "$target" "$meta_file"
     fi
 
     # 2. Update tmux @cctrl_purpose
@@ -25251,12 +25326,12 @@ cmd_rename() {
     #    For Codex sessions: update the local Codex app thread title/name.
     if [[ "$agent" == "codex" ]]; then
         local cwd display_name
-        cwd="$(_session_metadata_field "$target" cwd 2>/dev/null || true)"
+        cwd="$(_session_metadata_field "$target" cwd "$meta_file" 2>/dev/null || true)"
         display_name="$(_session_app_display_name "$target" "$new_label" "$cwd")"
-        if _session_codex_set_display_name "$target" "$display_name"; then
-            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux + Codex app)"
+        if _session_codex_set_display_name "$target" "$display_name" "$meta_file"; then
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" ($where + Codex app)"
         else
-            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; Codex app title not found)"
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" ($where; Codex app title not found)"
             echo -e "${DIM}Run again after the Codex rollout appears, or check CODEX_HOME/state_*.sqlite.${RESET}" >&2
         fi
     else
@@ -25267,13 +25342,13 @@ cmd_rename() {
             local display_name="${new_label} (${target})" live_rc=0 done_note
             display_name="${display_name#"${display_name%%[![:space:]]*}"}"
             # Known first: the name Claude is about to report is cctrl's own.
-            _session_names_known_note_rename "$target" "$tpath" "$new_label"
+            _session_names_known_note_rename "$target" "$meta_file" "$tpath" "$new_label"
             _claude_rename_live "$target" "$display_name" || live_rc=$?
             # Claude writes its own title line for /rename. Listings read the
             # last one, so add a line whenever that is another title (an earlier
             # rename that never reached Claude can leave one).
-            done_note="metadata + tmux + Claude transcript"
-            (( live_rc == 0 )) && done_note="metadata + tmux + live Claude title"
+            done_note="$where + Claude transcript"
+            (( live_rc == 0 )) && done_note="$where + live Claude title"
             if [[ "$(_claude_get_display_name "$tpath")" != "$display_name" ]] \
                 && ! _claude_set_display_name "$sid" "$display_name" "$tpath"; then
                 done_note="${done_note/ + Claude transcript/ only}; transcript write failed"
@@ -25290,13 +25365,15 @@ cmd_rename() {
                 *) echo -e "${DIM}The running Claude keeps its old title: $CLAUDE_RENAME_HINT.${RESET}" >&2 ;;
             esac
         elif [[ -n "$sid" ]]; then
-            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; live title NOT changed: no transcript yet)"
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" ($where; live title NOT changed: no transcript yet)"
             echo -e "${DIM}The running Claude keeps its old title: run cctrl rename again after its first turn, or type /rename there.${RESET}" >&2
         else
-            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" (metadata + tmux; no transcript found)"
+            echo -e "${GREEN}✓${RESET} Renamed ${BOLD}$target${RESET} → \"$new_label\" ($where; no transcript found)"
         fi
     fi
-    if [[ "$metadata_updated" != "true" && -f "$meta_file" ]]; then
+    if [[ -z "$meta_file" ]]; then
+        echo -e "${DIM}The conversation running in $target has no cctrl record (a new one after /clear, or a session cctrl did not start), so cctrl session ls does not show this label.${RESET}" >&2
+    elif [[ "$metadata_updated" != "true" ]]; then
         echo -e "${DIM}Legacy provider metadata was not updated because no stable provider identity was available.${RESET}" >&2
     fi
 }
@@ -25368,15 +25445,16 @@ PYSWEEP
 }
 
 _session_names_known_get() {
-    # Echo the stored JSON array text; empty when the record has no set.
+    # args: record file. Echo the stored JSON array text; empty when the record
+    # has no set.
     local raw
-    raw="$(_session_metadata_field "$1" label_names_known 2>/dev/null || true)"
+    raw="$(_session_metadata_field "" label_names_known "$1" 2>/dev/null || true)"
     [[ -n "$raw" ]] && jq -e 'type == "array"' <<< "$raw" >/dev/null 2>&1 && printf '%s' "$raw"
     return 0
 }
 
 _session_names_known_has() {
-    # args: session name (already normalised). 0 when the set holds it.
+    # args: record file, name (already normalised). 0 when the set holds it.
     local raw
     raw="$(_session_names_known_get "$1")"
     [[ -n "$raw" ]] || return 1
@@ -25406,29 +25484,30 @@ _session_names_known_json() {
 }
 
 _session_names_known_store() {
-    # args: session json. Returns non-zero when the record cannot take it.
-    _session_update_metadata_field "$1" label_names_known "$2" 2>/dev/null
+    # args: session, record file, json. Non-zero when the record cannot take it.
+    [[ -n "$2" ]] && _session_update_metadata_field "$1" label_names_known "$3" "$2" 2>/dev/null
 }
 
 _session_names_known_add() {
-    # args: session names... Adds to the set (creating it). A full set stays as
-    # it is: nothing is evicted silently and reconcile keeps pulling nothing.
-    local sess="$1"; shift
+    # args: session, record file, names... Adds to the set (creating it). A full
+    # set stays as it is: nothing is evicted silently and reconcile keeps pulling
+    # nothing.
+    local sess="$1" file="$2"; shift 2
     local cur json
-    cur="$(_session_names_known_get "$sess")"
-    if [[ -n "$cur" ]] && _session_names_known_full "$sess"; then return 0; fi
+    cur="$(_session_names_known_get "$file")"
+    if [[ -n "$cur" ]] && _session_names_known_full "$file"; then return 0; fi
     json="$(_session_names_known_json "$cur" "$@")" || return 1
-    _session_names_known_store "$sess" "$json"
+    _session_names_known_store "$sess" "$file" "$json"
 }
 
 _session_names_known_note_rename() {
     # cctrl rename: sweep the transcript (every title already in it), then add
     # the new label. Best effort: a rename never fails because of bookkeeping.
-    local sess="$1" tpath="$2" label="$3" swept=()
-    [[ -f "$(_session_metadata_file "$sess")" ]] || return 0
+    local sess="$1" file="$2" tpath="$3" label="$4" swept=()
+    [[ -f "$file" ]] || return 0
     local line
     while IFS= read -r line; do [[ -n "$line" ]] && swept+=("$line"); done < <(_session_names_known_sweep "$tpath")
-    _session_names_known_add "$sess" ${swept[@]+"${swept[@]}"} "$label" || true
+    _session_names_known_add "$sess" "$file" ${swept[@]+"${swept[@]}"} "$label" || true
     return 0
 }
 
@@ -25475,14 +25554,13 @@ _session_reconcile_names() {
         claude_label="$(_session_name_normalise "$claude_title")"
         [[ -n "$claude_label" ]] || continue
 
-        meta_file="$(_session_metadata_file "$name")"
-        [[ -f "$meta_file" ]] || continue
-        meta_purpose="$(_session_metadata_field "$name" purpose 2>/dev/null || true)"
+        meta_file="$(_session_live_record_file "$name")" || continue
+        meta_purpose="$(_session_metadata_field "$name" purpose "$meta_file" 2>/dev/null || true)"
         local purpose_norm
         purpose_norm="$(_session_name_normalise "$meta_purpose")"
 
         local known
-        known="$(_session_names_known_get "$name")"
+        known="$(_session_names_known_get "$meta_file")"
         if [[ -z "$known" ]]; then
             # No set (every pre-plan session, or a resumed launch): baseline,
             # pull nothing.
@@ -25490,35 +25568,36 @@ _session_reconcile_names() {
             while IFS= read -r line; do [[ -n "$line" ]] && swept+=("$line"); done < <(_session_names_known_sweep "$tpath")
             local bjson
             bjson="$(_session_names_known_json "[]" ${swept[@]+"${swept[@]}"} "$meta_purpose" "$claude_label")" || continue
-            if $dry_run || _session_names_known_store "$name" "$bjson"; then
+            if $dry_run || _session_names_known_store "$name" "$meta_file" "$bjson"; then
                 base_entries+=("$(jq -nc --arg s "$name" --argjson n "$(jq 'length' <<< "$bjson")" '{session:$s,names:$n}')")
                 text_lines+=("${DIM}$($dry_run && echo 'Would baseline' || echo 'Baseline'): $name (known names: $(jq 'length' <<< "$bjson"))${RESET}")
             fi
             continue
         fi
-        if _session_names_known_full "$name"; then
+        if _session_names_known_full "$meta_file"; then
             full_entries+=("$(jq -nc --arg s "$name" '{session:$s}')")
             text_lines+=("${YELLOW}Full: $name has more than $_SESSION_NAMES_CAP known names; nothing pulled.${RESET}")
             continue
         fi
-        _session_names_known_has "$name" "$claude_label" && continue
+        _session_names_known_has "$meta_file" "$claude_label" && continue
 
         # A name cctrl has never seen: a rename made inside Claude.
         if [[ "$claude_label" == "$purpose_norm" ]]; then
-            $dry_run || _session_names_known_add "$name" "$claude_label" || true
+            $dry_run || _session_names_known_add "$name" "$meta_file" "$claude_label" || true
             continue
         fi
         # A known-kind orchestrator keeps its star on a pulled label (D9).
         local new_label="$claude_label" rinfo rrole rkind
-        rinfo="$(_session_role_of "$name")"
+        rinfo="$(_session_role_of "$name" "$meta_file")"
         rrole="${rinfo%%|*}"; rinfo="${rinfo#*|}"; rkind="${rinfo%%|*}"
         [[ "$rrole" == orchestrator ]] && new_label="$(_role_apply_glyph "$rkind" "$claude_label")"
         if ! $dry_run; then
             # Order: the known-names set first (if it cannot be recorded, pull
             # nothing), then the label, then the tmux option. A later failure
             # leaves the old label, the safe direction.
-            _session_names_known_add "$name" "$claude_label" || continue
-            _session_update_metadata_field "$name" purpose "$new_label" 2>/dev/null || continue
+            _session_names_known_add "$name" "$meta_file" "$claude_label" || continue
+            _session_update_metadata_field "$name" purpose "$new_label" "$meta_file" 2>/dev/null || continue
+            _session_record_follow "$name" "$meta_file"
             tmux set-option -t "=$name:" @cctrl_purpose "$new_label" 2>/dev/null || true
         fi
         corrections=$((corrections + 1))
@@ -25576,9 +25655,10 @@ _session_created_at_ms() {
 _session_codex_rollout_path() {
     # One bounded read-only process, not Python/SQLite per rollout. Stable IDs
     # survive resume; ambiguous or budget-exhausted discovery stays unknown.
+    # args: session [record file]
     local sess="$1" cwd metadata db
     [[ -d "$CODEX_SESSIONS_DIR" ]] || return 0
-    metadata="$(_session_metadata_file "$sess")"
+    metadata="${2:-$(_session_metadata_file "$sess")}"
     [[ -f "$metadata" ]] || return 0
     # `|| true`: see _session_agent_cmd (plan 081, P1a pipefail audit).
     cwd="$(tmux list-panes -t "=$sess:" -F '#{pane_current_path}' 2>/dev/null | head -1)" || true
@@ -25636,14 +25716,16 @@ PY
 _session_codex_thread_id() {
     # Prefer the rollout identified by this launch's prompt and creation time.
     # The metadata id is a fallback for a task whose rollout has moved already.
-    local session_name="$1" rollout thread_id
-    rollout="$(_session_codex_rollout_path "$session_name")"
+    # args: session [record file]
+    local session_name="$1" rollout thread_id file
+    file="${2:-$(_session_metadata_file "$session_name")}"
+    rollout="$(_session_codex_rollout_path "$session_name" "$file")"
     if [[ -n "$rollout" ]]; then
         thread_id="$(_codex_rollout_thread_id "$rollout")"
         [[ -n "$thread_id" ]] && { printf '%s' "$thread_id"; return 0; }
     fi
-    [[ -z "$(_session_metadata_field "$session_name" initial_prompt)" ]] || return 0
-    thread_id="$(_session_metadata_field "$session_name" conversation_id)"
+    [[ -z "$(_session_metadata_field "$session_name" initial_prompt "$file")" ]] || return 0
+    thread_id="$(_session_metadata_field "$session_name" conversation_id "$file")"
     [[ -n "$thread_id" ]] && printf '%s' "$thread_id"
 }
 
@@ -25711,12 +25793,13 @@ _session_archive_codex_task() {
 }
 
 _session_codex_set_display_name() {
+    # args: session, title [record file]
     local session_name="$1" display_name="$2" rollout thread_id record_file promoted
-    rollout="$(_session_codex_rollout_path "$session_name")"
+    record_file="${3:-$(_session_metadata_file "$session_name")}"
+    rollout="$(_session_codex_rollout_path "$session_name" "$record_file")"
     if [[ -n "$rollout" ]]; then
         thread_id="$(_codex_rollout_thread_id "$rollout")"
         if [[ -n "$thread_id" ]] && _codex_thread_is_unarchived "$thread_id"; then
-            record_file="$(_session_metadata_file "$session_name")"
             [[ -f "$record_file" ]] || return 2
             promoted="$(_task_record_promote_legacy "$record_file" "$thread_id" 2>/dev/null)" || return 2
             _codex_set_thread_title "$thread_id" "$display_name" || return $?
@@ -25725,10 +25808,9 @@ _session_codex_set_display_name() {
     fi
     # A failed prompted-launch lookup may be ambiguous or point at a recycled
     # session's stale id. Do not turn unknown correlation into a title mutation.
-    [[ -z "$(_session_metadata_field "$session_name" initial_prompt)" ]] || return 2
-    thread_id="$(_session_metadata_field "$session_name" conversation_id)"
+    [[ -z "$(_session_metadata_field "$session_name" initial_prompt "$record_file")" ]] || return 2
+    thread_id="$(_session_metadata_field "$session_name" conversation_id "$record_file")"
     if [[ -n "$thread_id" ]] && _codex_thread_is_unarchived "$thread_id"; then
-        record_file="$(_session_metadata_file "$session_name")"
         [[ -f "$record_file" ]] || return 2
         promoted="$(_task_record_promote_legacy "$record_file" "$thread_id" 2>/dev/null)" || return 2
         _codex_set_thread_title "$thread_id" "$display_name" && return 0

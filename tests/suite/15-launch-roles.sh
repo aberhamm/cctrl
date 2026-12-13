@@ -1538,6 +1538,208 @@ test_resume_in_unrecorded_slot_stores_the_label() {
     echo "ok: a resume under a name no record owns still stores its label"
 }
 
+_lrec_tmux() {
+    # The fake tmux does not run `run-shell`, so a launch never gets a pane
+    # start time and stores no pane receipt. Run the probe for real here, with
+    # the fake pane pid 12345 mapped to a process that exists.
+    mv "$TMPDIR/tmux" "$TMPDIR/tmux-lrec"
+    cat > "$TMPDIR/tmux" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == run-shell ]]; then bash -c "${2//12345/$$}"; exit $?; fi
+exec "${BASH_SOURCE[0]}-lrec" "$@"
+SH
+    chmod +x "$TMPDIR/tmux"
+}
+_lrec_file() { grep -l "\"provider_task_id\": \"$1\"" "$CCTRL_SESSION_METADATA_DIR"/task-*.json; }
+_lrec_get() { jq -r --arg f "$2" '.[$f] // empty' "$(_lrec_file "$1")"; }
+_lrec_byname() { CCTRL_HOST_PREFIX=ms cctrl_source_eval '_session_metadata_file "$1"' "$1"; }
+_lrec_write() {
+    # args: session conversation label agent role kind
+    CCTRL_HOST_PREFIX=ms cctrl_source_eval '_session_write_metadata "$1" /tmp dir /tmp x "$3" "" cmd "" "$4" "$2" "" "" "" "" "" "" "" "$5" "$6"' "$@" \
+        || fail "fixture record for $2 could not be written"
+}
+_lrec_setup() {
+    # args: tag [agent]. Conversation A was first launched as TMUX--ms--TAG and
+    # B as TMUX--ms--TAG--2. B ended, A was resumed as TMUX--ms--TAG--2 and is
+    # live there, as an older cctrl left it: A's record still has its first
+    # name, B's record owns the name A runs under.
+    local agent="${2:-claude}"
+    _p2_setup "$1" '{}'
+    _lrec_tmux
+    LR_S="TMUX--ms--$1--2"; LR_A="conv-$1-a"; LR_B="conv-$1-b"
+    LR_DIR="$TMPDIR/lrec-$1"; LR_TP="$LR_DIR/projects/fixture/$LR_A.jsonl"
+    mkdir -p "$LR_DIR/sessions" "${LR_TP%/*}"
+    _lrec_write "TMUX--ms--$1" "$LR_A" "label A" "$agent" orchestrator repo
+    _lrec_write "$LR_S" "$LR_B" "label B" "$agent" worker ""
+    _lrec_write "$LR_S" "$LR_A" "label A" "$agent" orchestrator repo
+    [[ "$(_lrec_get "$LR_A" tmux_session)" == "TMUX--ms--$1" ]] || fail "fixture: A must keep its first name"
+    _lrec_live "$LR_A"
+    _p2_live "$LR_S"
+    LR_B_SUM="$(cksum < "$(_lrec_file "$LR_B")")"
+}
+_lrec_live() { # args: the conversation id the live Claude reports
+    jq -n --arg s "$1" '{pid:12345,status:"busy",name:"x",sessionId:$s}' > "$LR_DIR/sessions/12345.json"
+    printf '{"type":"custom-title","customTitle":"label A (%s)","sessionId":"%s"}\n' "$LR_S" "$1" > "${LR_TP%/*}/$1.jsonl"
+}
+_lrec() {
+    TMUX_FAKE_PANE_ID=%9 CCTRL_CLAUDE_SESSIONS_DIR="$LR_DIR/sessions" CCTRL_CLAUDE_PROJECTS_DIR="$LR_DIR/projects" _p2 "$@"
+}
+_lrec_b_untouched() {
+    [[ "$(cksum < "$(_lrec_file "$LR_B")")" == "$LR_B_SUM" ]] \
+        || fail "$1 changed the record of another conversation: $(jq -c '[.purpose,.role,.orch_kind,.label_names_known,.pane_id]' "$(_lrec_file "$LR_B")")"
+}
+
+test_resume_in_another_slot_writes_its_own_receipt_and_mcp_mode() {
+    unset TMUX TMUX_PANE
+    _dslot_fixture dslot4
+    _lrec_tmux
+    local out rec before s=TMUX--ms--work--2
+    out="$(_rf start -d --agent claude -r conv-dslot4-b -n "label B" "$RF_PROJ")"
+    rec="$(_lrec_file conv-dslot4-b)"
+    [[ -f "$rec" ]] || fail "seed launch of B: $out"
+    jq --arg s "$s" '.tmux_session = $s | .name = $s' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+    printf '%s\n' "${rec##*/}" > "$CCTRL_SESSION_METADATA_DIR/.session-index-$(printf '%s' "$s" | shasum -a 256 | awk '{print $1}').ref"
+    before="$(cksum < "$rec")"
+    out="$(TMUX_FAKE_PANE_ID=%9 TMUX_FAKE_PANE_PID=$$ TMUX_FAKE_ANCHOR='%9 1' TMUX_FAKE_STATE="$RF_STATE" \
+        _rf start -d --agent claude --mcp none -r conv-dslot4-a "$RF_PROJ")"
+    [[ "$(_rf_session "$out")" == "$s" ]] || fail "expected $s: $out"
+    [[ "$(cksum < "$rec")" == "$before" ]] \
+        || fail "the resume of A changed B's record: $(jq -c '[.mcp_mode,.pane_id,.pane_pid]' "$rec")"
+    [[ "$(_lrec_get conv-dslot4-a mcp_mode)" == none ]] || fail "A's record has no mcp_mode: $out"
+    [[ "$(_lrec_get conv-dslot4-a pane_id)/$(_lrec_get conv-dslot4-a pane_pid)" == "%9/$$" ]] || fail "A's record has no pane receipt: $out"
+    [[ "$(_lrec_get conv-dslot4-a tmux_session)" == "$s" ]] || fail "A's record does not name the session it runs in"
+    # Every lookup by name (session ls, peer, attest, health) now finds A.
+    [[ "$(_lrec_byname "$s")" == "$(_lrec_file conv-dslot4-a)" ]] || fail "$s does not resolve to the conversation running in it"
+    : > "$RF_STATE"
+    out="$(TMUX_FAKE_STATE="$RF_STATE" _rf start -d --agent claude -r conv-dslot4-a "$RF_PROJ")"
+    [[ "$(_rf_session "$out")" == "$s" ]] || fail "the next resume must start from the latest name: $out"
+    echo "ok: a resume in another slot stores its pane receipt and MCP mode in its own record"
+}
+
+test_rename_labels_the_running_conversation() {
+    unset TMUX TMUX_PANE
+    _lrec_setup lrren
+    local out
+    out="$(_lrec rename "$LR_S" "new name")" || fail "rename: $out"
+    _lrec_b_untouched rename
+    [[ "$(_lrec_get "$LR_A" purpose)" == "★ new name" ]] || fail "A's label (with the star of A's role): $(_lrec_get "$LR_A" purpose); $out"
+    jq -e 'index("new name") != null and index("label A") != null' <<< "$(_lrec_get "$LR_A" label_names_known)" >/dev/null \
+        || fail "A's known names: $(_lrec_get "$LR_A" label_names_known)"
+    [[ "$(_lrec_byname "$LR_S")" == "$(_lrec_file "$LR_A")" ]] || fail "after the rename, session ls would still show B's label"
+    echo "ok: rename labels the conversation that runs in the session, with its role's star"
+}
+
+test_rename_before_the_first_id_uses_the_launch_record() {
+    unset TMUX TMUX_PANE
+    _lrec_setup lrnoid
+    rm -f "$LR_DIR/sessions/12345.json"
+    local out
+    out="$(_lrec rename "$LR_S" "new name")" || fail "rename: $out"
+    _lrec_b_untouched rename
+    [[ "$(_lrec_get "$LR_A" purpose)" == "★ new name" ]] || fail "A's label: $(_lrec_get "$LR_A" purpose); $out"
+    echo "ok: without a live conversation id, rename uses the record of the last launch in that session"
+}
+
+test_set_role_tags_the_running_conversation() {
+    unset TMUX TMUX_PANE
+    _lrec_setup lrrole
+    local out
+    out="$(_lrec session set-role "$LR_S" worker)" || fail "set-role: $out"
+    _lrec_b_untouched set-role
+    assert_contains "$out" "record + tmux options"
+    [[ "$(_lrec_get "$LR_A" role)" == worker && -z "$(_lrec_get "$LR_A" orch_kind)" ]] || fail "A's role: $(_lrec_get "$LR_A" role)"
+    [[ "$(_lrec_byname "$LR_S")" == "$(_lrec_file "$LR_A")" ]] || fail "after set-role, session ls would still show B's role"
+    echo "ok: set-role tags the conversation that runs in the session"
+}
+
+test_reconcile_names_updates_the_running_conversation() {
+    unset TMUX TMUX_PANE
+    _lrec_setup lrrec
+    local out sum
+    sum="$(cksum < "$(_lrec_file "$LR_A")")"
+    out="$(_lrec session reconcile-names --dry-run)" || fail "dry run: $out"
+    _lrec_b_untouched "reconcile-names --dry-run"
+    [[ "$(cksum < "$(_lrec_file "$LR_A")")" == "$sum" ]] || fail "a dry run wrote A's record"
+    _lrec session reconcile-names >/dev/null || fail "baseline run"
+    _lrec_b_untouched "the reconcile-names baseline"
+    jq -e 'index("label A") != null and index("label B") == null' <<< "$(_lrec_get "$LR_A" label_names_known)" >/dev/null \
+        || fail "A's baseline: $(_lrec_get "$LR_A" label_names_known)"
+    printf '{"type":"custom-title","customTitle":"typed inside","sessionId":"%s"}\n' "$LR_A" >> "$LR_TP"
+    out="$(_lrec session reconcile-names --json)" || fail "pull run: $out"
+    _lrec_b_untouched reconcile-names
+    [[ "$(jq -r '.details[0].old' <<< "$out")" == "label A" ]] || fail "the old label must be A's: $out"
+    [[ "$(_lrec_get "$LR_A" purpose)" == "★ typed inside" ]] || fail "A's label: $(_lrec_get "$LR_A" purpose); $out"
+    [[ "$(_lrec_byname "$LR_S")" == "$(_lrec_file "$LR_A")" ]] || fail "after the pull, session ls would still show B's label"
+    echo "ok: reconcile-names reads and writes the record of the running conversation"
+}
+
+test_unrecorded_live_conversation_touches_no_record() {
+    # After /clear or an in-app resume the live id can have no record.
+    unset TMUX TMUX_PANE
+    _lrec_setup lrclr
+    local out a_sum
+    _lrec_live conv-lrclr-new
+    a_sum="$(cksum < "$(_lrec_file "$LR_A")")"
+    out="$(_lrec rename "$LR_S" "new name")" || fail "rename: $out"
+    assert_contains "$out" "no cctrl record"
+    assert_not_contains "$out" "(metadata"
+    out="$(_lrec session set-role "$LR_S" orchestrator --orch-kind repo)" || fail "set-role: $out"
+    assert_contains "$out" "tmux options only"
+    _lrec session reconcile-names >/dev/null || fail "reconcile-names"
+    _lrec_b_untouched "a conversation without a record"
+    [[ "$(cksum < "$(_lrec_file "$LR_A")")" == "$a_sum" ]] || fail "A's record changed though A is not running"
+    assert_contains "$(cat "$RF_LOG")" "@cctrl_purpose new"
+    echo "ok: a live conversation without a record leaves every other record alone and says so"
+}
+
+test_codex_rename_labels_the_running_thread() {
+    unset TMUX TMUX_PANE
+    _lrec_setup lrcx codex
+    local out ch="$LR_DIR/codex"
+    mkdir -p "$ch/sessions/2026/08/24"
+    local t
+    for t in "$LR_A" "$LR_B"; do
+        printf '{"timestamp":"2026-08-24T10:00:00.000Z","type":"session_meta","payload":{"id":"%s","cwd":"/tmp"}}\n' "$t" \
+            > "$ch/sessions/2026/08/24/rollout-2026-08-24T10-00-00-$t.jsonl"
+    done
+    sqlite3 "$ch/state_5.sqlite" "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, name TEXT);
+        INSERT INTO threads VALUES ('$LR_A','old A','old A'), ('$LR_B','old B','old B');"
+    rm -f "$LR_DIR/sessions/12345.json"
+    out="$(CODEX_HOME="$ch" _lrec rename "$LR_S" "new name")" || fail "rename: $out"
+    _lrec_b_untouched rename
+    [[ "$(_lrec_get "$LR_A" purpose)" == "★ new name" ]] || fail "A's label: $(_lrec_get "$LR_A" purpose); $out"
+    [[ "$(sqlite3 "$ch/state_5.sqlite" "SELECT title FROM threads WHERE id='$LR_B'")" == "old B" ]] || fail "B's Codex title changed"
+    assert_contains "$(sqlite3 "$ch/state_5.sqlite" "SELECT title FROM threads WHERE id='$LR_A'")" "new name"
+    echo "ok: a Codex rename labels the record and the title of the thread last launched in the session"
+}
+
+test_rename_labels_the_running_conversation_real_tmux() {
+    # The same mix-up with real tmux and ps on the suite's private socket.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _p2_setup lrreal '{}'
+    local dir="$TMPDIR/lrec-real" s="TMUX--ms--lrec-real-$$" out i b_sum
+    mkdir -p "$dir/sessions"
+    LR_A=conv-lrreal-a; LR_B=conv-lrreal-b
+    _lrec_write "TMUX--ms--lrec-first" "$LR_A" "label A" claude worker ""
+    _lrec_write "$s" "$LR_B" "label B" claude worker ""
+    b_sum="$(cksum < "$(_lrec_file "$LR_B")")"
+    cat > "$dir/pane.sh" <<'SH'
+jq -n --argjson p "$$" '{pid:$p,status:"busy",name:"old",sessionId:"conv-lrreal-a"}' > "$1/$$.json.tmp" && mv "$1/$$.json.tmp" "$1/$$.json"
+while IFS= read -r line; do :; done
+SH
+    tmux -f /dev/null new-session -d -s "$s" "exec -a claude '$BASH' '$dir/pane.sh' '$dir/sessions'" || fail "could not start the private tmux session"
+    for (( i = 0; i < 100; i++ )); do ls "$dir/sessions"/*.json >/dev/null 2>&1 && break; sleep 0.1; done
+    out="$(CCTRL_CLAUDE_SESSIONS_DIR="$dir/sessions" CCTRL_CLAUDE_PROJECTS_DIR="$dir/projects" CCTRL_HOST_PREFIX=ms "$ROOT/cctrl" rename "$s" "real words" 2>&1)" || true
+    i="$(tmux list-panes -t "=$s:" -F '#{pane_id}/#{pane_pid}')"
+    tmux kill-session -t "=$s" 2>/dev/null || true
+    [[ "$(cksum < "$(_lrec_file "$LR_B")")" == "$b_sum" ]] || fail "rename changed the record of another conversation: $out"
+    [[ "$(_lrec_get "$LR_A" purpose)" == "real words" ]] || fail "A's label: $(_lrec_get "$LR_A" purpose); $out"
+    [[ "$(_lrec_get "$LR_A" tmux_session) $(_lrec_get "$LR_A" pane_id)/$(_lrec_get "$LR_A" pane_pid)" == "$s $i" ]] \
+        || fail "A's record must name the pane it runs in ($i): $(_lrec_get "$LR_A" tmux_session) $(_lrec_get "$LR_A" pane_id)"
+    echo "ok: with real tmux, rename labels the running conversation and moves its record to that session"
+}
+
 test_d10b_failed_new_session_keeps_canonical_record() {
     unset TMUX TMUX_PANE
     _rf_setup d10bfail '{}'
