@@ -2401,6 +2401,99 @@ FORMS
     echo "ok: a launch that was asked for a profile never runs without it"
 }
 
+# ── Right after a crash ────────────────────────────────────────────────────
+# A hard kill or a power cycle leaves every session's settings files behind,
+# all of them young, and the tmux server is a new one. Real panes on a private
+# tmux server: the launch command has to get as far as the (fake) agent.
+
+_crash_setup() { # args: tag. The fixture of _rlf_setup on a private tmux server, with leftovers
+    _rlf_setup "$1"
+    [[ -n "${CCTRL_TEST_TMUX_SHIM:-}" ]] || fail "tmux is required for crash coverage"
+    CRASH_SOCK="$(mktemp -d "$CCTRL_TEST_TMUX_TMPDIR/cr.XXXXXX")/sock"
+    printf '#!/usr/bin/env bash\nexec "%s" -S "%s" "$@"\n' "$CCTRL_TEST_TMUX_SHIM" "$CRASH_SOCK" > "$TMPDIR/tmux"
+    cat > "$TMPDIR/claude" <<SH
+#!/usr/bin/env bash
+printf '%s %s\n' "\$CCTRL_SESSION_NAME" "\$*" >> "$RLF_DIR/agents"
+printf '❯ \n'
+exec sleep 60
+SH
+    chmod +x "$TMPDIR/claude" "$TMPDIR/tmux"
+    : > "$RLF_DIR/agents"
+    local f left="$RLF_DIR/runtime/cctrl-$(id -u)/profile-settings"
+    mkdir -p "$left"; chmod 700 "$left"
+    for f in "$RLF_S" TMUX--ms--aaa TMUX--ms--zzz TMUX--ms--zzz--2; do
+        printf '{}\n' | tee "$left/$f.json" > "$left/$f.mcp.json"
+    done
+    CRASH_LEFT="$left"
+}
+_crash() { # a command with the crash fixture's environment and the startup check on
+    CCTRL_NO_HEALTH_CHECK='' CCTRL_RUNTIME_DIR="$RLF_DIR/runtime" "$@"
+}
+_crash_agent() { # args: what session text. The agent runs in that session, with that text in its arguments
+    "$TMPDIR/tmux" has-session -t "=$2" 2>/dev/null || fail "$1: no session $2: $CRASH_OUT"
+    [[ "$(grep -F -- "$2 " "$RLF_DIR/agents" || true)" == *"$3"* ]] || fail "$1: the agent never ran in $2: $CRASH_OUT"
+}
+_crash_end() { # close this test's sessions by exact name
+    local n
+    while IFS= read -r n; do
+        [[ -z "$n" ]] || "$TMPDIR/tmux" kill-session -t "=$n" 2>/dev/null || true
+    done < <("$TMPDIR/tmux" list-sessions -F '#{session_name}' 2>/dev/null || true)
+    rm -f "$TMPDIR/claude"
+}
+
+test_launches_work_right_after_a_crash() {
+    _crash_setup rlfcrash
+    local rc=0 s
+    RLF_ALSO="$RLF_OTHER" _rlf_snapshot
+    # Restore: both rows, on a server that does not run yet.
+    CRASH_OUT="$(RLF_ALSO="$RLF_OTHER" _crash _rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "restore: exit $rc: $CRASH_OUT"
+    _crash_agent restore "$RLF_S" "--resume $RLF_ID"
+    grep -qF -- "--resume conv-rlfcrash-other" "$RLF_DIR/agents" || fail "restore: the second row has no agent: $CRASH_OUT"
+    # Realign closes and relaunches under the same name.
+    : > "$RLF_DIR/agents"; rc=0
+    # shellcheck disable=SC2016
+    CRASH_OUT="$(PATH="$TMPDIR:$PATH" CCTRL_HOST_PREFIX=ms CCTRL_PURPOSE_PROMPT=never CCTRL_ATTACH_PROMPT=never CCTRL_NO_MAIN=1 \
+        _crash "$BASH" -c 'source "$0"; _session_realign "$@"' "$RF_COPY/cctrl" "$RLF_S" "$RF_PROJ" "$RLF_ID" "label one" </dev/null 2>&1)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "realign: exit $rc: $CRASH_OUT"
+    _crash_agent realign "$RLF_S" "--resume $RLF_ID"
+    # A new launch, with and without attaching afterwards.
+    for s in "start -d" start; do
+        rc=0
+        # shellcheck disable=SC2086
+        CRASH_OUT="$(cd "$RF_PROJ" && _crash _rf $s $([[ "$s" == start ]] || echo "$RF_PROJ") --agent claude --profile old)" || rc=$?
+        [[ "$rc" == 0 ]] || fail "$s: exit $rc: $CRASH_OUT"
+        _crash_agent "$s" "$(_rf_session "$CRASH_OUT")" "--settings"
+    done
+    [[ -f "$CRASH_LEFT/TMUX--ms--zzz.json" && -f "$CRASH_LEFT/TMUX--ms--zzz--2.mcp.json" ]] || fail "a young leftover was removed"
+    _crash_end
+    echo "ok: restore, realign and start work right after a crash, with young leftovers and a new tmux server"
+}
+
+test_start_reports_a_launch_that_ends_before_its_agent() {
+    _crash_setup rlfearly
+    local rc form sum
+    # The pane cannot write its MCP config file, so it ends without an agent.
+    printf 'not a directory\n' > "$RLF_DIR/file"
+    sum="$(_rlf_shape)"
+    while IFS= read -r form; do
+        rc=0
+        # shellcheck disable=SC2086
+        CRASH_OUT="$(cd "$RF_PROJ" && CCTRL_NO_HEALTH_CHECK='' CCTRL_RUNTIME_DIR="$RLF_DIR/file" _rf $form)" || rc=$?
+        [[ "$rc" == 1 && "$CRASH_OUT" != *"session started"* ]] || fail "$form: exit $rc: $CRASH_OUT"
+        assert_contains "$CRASH_OUT" "did not start"
+        [[ ! -s "$RLF_DIR/agents" ]] || fail "$form: the fixture ran an agent"
+        [[ "$(_rlf_shape)" == "$sum" ]] || fail "$form: the record kept the facts of a launch that never ran"
+    done <<FORMS
+start --agent claude --profile none --mcp none
+start --agent claude --profile new --mcp none -r $RLF_ID
+start --agent claude --profile none --mcp none --no-health-check
+start -d $RF_PROJ --agent claude --profile none --mcp none
+FORMS
+    _crash_end
+    echo "ok: a launch that ends before its agent starts is reported as failed"
+}
+
 test_failed_or_refused_resume_keeps_the_recorded_launch() {
     _rlf_setup rlffail
     local out before rc gone legacy

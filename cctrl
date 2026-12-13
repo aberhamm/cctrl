@@ -2506,6 +2506,9 @@ _codex_mcp_server_names() {
 # above means dead files now stick around for minutes rather than being swept
 # on first sight, so the backlog (and the per-file subprocess cost) can grow
 # across a long-running caller instead of staying near-empty.
+#
+# Best effort: a launch calls this on its way to the agent, so nothing it meets
+# (a file that vanishes, a failing rm or stat) may end its caller under set -e.
 _profile_settings_gc() {
     local dir
     dir="$(_profile_settings_dir)"
@@ -2517,7 +2520,7 @@ _profile_settings_gc() {
     local live_nl=$'\n'"$live"$'\n'
 
     local f key pid now mtime age
-    now="$(date +%s)"
+    now="$(date +%s)" || return 0
     for f in "$dir"/*.json; do
         [[ -e "$f" ]] || continue
         key="$(basename "$f" .json)"
@@ -2528,15 +2531,16 @@ _profile_settings_gc() {
         key="${key%.mcp}"
         if [[ "$key" =~ ^fg-([0-9]+)$ ]]; then
             pid="${BASH_REMATCH[1]}"
-            kill -0 "$pid" 2>/dev/null || rm -f "$f"
+            kill -0 "$pid" 2>/dev/null || rm -f "$f" 2>/dev/null || true
         else
             $tmux_reachable || continue
             [[ -n "$key" && "$live_nl" == *$'\n'"$key"$'\n'* ]] && continue
             mtime="$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null)" || continue
             age=$(( now - mtime ))
-            (( age >= 600 )) && rm -f "$f"
+            if (( age >= 600 )); then rm -f "$f" 2>/dev/null || true; fi
         fi
     done
+    return 0
 }
 
 _profile_summary() {
@@ -2648,6 +2652,26 @@ _launch_flags_has_codex_cd() {
     return 1
 }
 
+# A detached launch ends in two processes: the caller that creates the tmux
+# session, and cctrl itself in its pane. The pane says here that it got as far
+# as starting the agent; _launch_wait_for_pane is the caller's side.
+_launch_pane_started() {
+    tmux set-option -t "=${CCTRL_SESSION_NAME:-}:" -q @cctrl_agent_started 1 2>/dev/null || true
+}
+
+_launch_wait_for_pane() {
+    # args: session. 1 when the session ended before its agent was started. A
+    # pane that says nothing within about 5 s counts as started, as before.
+    local tries=0
+    while (( tries < 50 )); do
+        [[ -z "$(tmux show-options -t "=$1:" -qv @cctrl_agent_started 2>/dev/null || true)" ]] || return 0
+        tmux has-session -t "=$1" 2>/dev/null || return 1
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    return 0
+}
+
 _launch_exec_agent() {
     local agent="$1" pf="$2" cli_model="$3" launch_name="$4" no_bridge="$5"
     local resume="$6" resume_val="$7" final_prompt="$8" bridge_dir="${9:-$PWD}"
@@ -2657,7 +2681,7 @@ _launch_exec_agent() {
     # provider env, THEN apply the resolved profile's overlay -- before any
     # flag assembly below, so nothing here can observe a leaked host value.
     _launch_prepare_env "$agent" "$pf" "$profile_name" "$profile_source"
-    _profile_settings_gc
+    _profile_settings_gc || true
 
     export CCTRL_AGENT="$agent"
     if [[ "${CCTRL_SESSION_KIND:-}" != "tmux" ]]; then
@@ -2845,6 +2869,7 @@ _launch_exec_agent() {
             rm -f "$_restart_marker"
             export CCTRL_RESTART_MARKER="$_restart_marker"
             echo -e "${DIM}claude ${LAUNCH_FLAGS[*]}${RESET}"
+            _launch_pane_started
             _cctrl_user_umask  # the agent gets the caller's umask (plan 116 A0)
             exec "$SCRIPT_DIR/lib/session-wrapper.sh" claude "$_restart_marker" "${LAUNCH_FLAGS[@]}"
         else
@@ -2951,6 +2976,7 @@ _launch_exec_agent() {
         rm -f "$_restart_marker"
         export CCTRL_RESTART_MARKER="$_restart_marker"
         echo -e "${DIM}codex ${LAUNCH_FLAGS[*]} ${_codex_initial[*]:-}${RESET}"
+        _launch_pane_started
         _cctrl_user_umask  # the agent gets the caller's umask (plan 116 A0)
         exec "$SCRIPT_DIR/lib/session-wrapper.sh" codex "$_restart_marker" "${LAUNCH_FLAGS[@]}" \
             --cctrl-initial ${_codex_initial[@]+"${_codex_initial[@]}"}
@@ -8000,6 +8026,15 @@ _launch_detached() {
                 return 1
             fi
         fi
+    elif [[ "${CCTRL_NO_HEALTH_CHECK:-}" != "1" ]] && ! _launch_wait_for_pane "$session_name"; then
+        # Without the health check (attach-after, --no-health-check) a launch
+        # that ended before its agent still must not be reported as started.
+        _session_update_metadata_field "$session_name" health_status "exited" 2>/dev/null || true
+        _session_update_metadata_field "$session_name" health_reason "tmux session ended before the agent was started" 2>/dev/null || true
+        _launch_facts_put_back "$session_name" "$launch_rec" || true
+        echo -e "${RED}Detached session $session_name did not start: its pane ended before the agent was started.${RESET}" >&2
+        echo -e "${DIM}To see why, run the same command with --foreground.${RESET}" >&2
+        return 1
     fi
 
     if [[ -n "$fleet_succeeds_live" ]]; then

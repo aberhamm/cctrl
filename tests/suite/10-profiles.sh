@@ -139,6 +139,29 @@ test_profile_settings_gc_removes_dead_only_after_age_threshold() {
     [[ ! -f "$dir/TMUX--gc-old-dead.json" ]] || fail "GC should remove a dead session's file once it's old enough"
 }
 
+test_profile_settings_gc_never_fails_its_caller() {
+    # The launch path runs it as a bare command under set -e, inside the pane.
+    local case_ bin="$TMPDIR/settings-gc-bad-bin" runtime="$TMPDIR/settings-gc-bad-runtime" dir out
+    dir="$runtime/cctrl-$(id -u)/profile-settings"
+    mkdir -p "$bin" "$dir"
+    make_fake_tmux "$bin/tmux"
+    for case_ in young rm stat vanish date tmux; do
+        printf '{}\n' | tee "$dir/TMUX--gc-a.json" | tee "$dir/TMUX--gc-z.mcp.json" > "$dir/fg-999999.json"
+        case "$case_" in
+            young) ;;
+            rm) touch -t 202001010000 "$dir/TMUX--gc-a.json" "$dir/TMUX--gc-z.mcp.json"; printf '#!/bin/sh\necho "rm: denied" >&2\nexit 1\n' > "$bin/rm" ;;
+            stat) printf '#!/bin/sh\nexit 1\n' > "$bin/stat" ;;
+            vanish) printf '#!/bin/sh\nfor f; do :; done\n/bin/rm -f "$f"\nexit 1\n' > "$bin/stat" ;;
+            date|tmux) printf '#!/bin/sh\nexit 1\n' > "$bin/$case_" ;;
+        esac
+        chmod +x "$bin"/*
+        out="$(CCTRL_RUNTIME_DIR="$runtime" PATH="$bin:$PATH" cctrl_source_eval 'set -e; _profile_settings_gc; echo "went on"' 2>&1)" || true
+        [[ "$out" == "went on" ]] || fail "settings cleanup, $case_: '$out'"
+        rm -f "$bin/rm" "$bin/stat" "$bin/date"
+    done
+    echo "ok: the settings cleanup never fails a launch"
+}
+
 test_profile_settings_wrapper_removes_file_on_exit() {
     # D5: both the wrapper's signal trap and its normal exit path remove
     # the --settings overlay file so it doesn't outlive the session.

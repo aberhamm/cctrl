@@ -306,6 +306,8 @@ disconnects. Use `--foreground` or `--no-tmux` for quick direct one-offs.
 
 Add `-d` to start the tmux session and return without attaching. No GUI required — just tmux. An explicit detached launch requires an explicit target (a dir or `@shortcut`); defaulting to `$HOME` would drop a full-access agent into `~/.ssh`, `~/.aws`, etc.
 
+A launch whose session ends before the agent starts is reported as failed (exit 1), with or without `-d`. To see what the pane printed, run the same start with `--foreground`.
+
 When a directory launch (`cctrl start -d <dir>`) targets a directory that a configured shortcut points at, the session adopts that shortcut's short alias for its name — so `cctrl start -d ~/dev/my-portal` and `cctrl start -d @portal` produce the identical `TMUX--<device>--portal` name (and therefore the identical `--remote-control` bridge prefix). If several shortcuts point at the same directory, the first match by sorted key wins (deterministic), excluding any `fm-*` (fleet-manager) key — only an explicit `cctrl @fm-<x>` launch gets an `fm-` name. A directory with no matching non-`fm-` shortcut keeps its repo-folder slug (unchanged).
 
 #### Display names for repos (`repo_labels`)
