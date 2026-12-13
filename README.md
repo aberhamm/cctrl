@@ -951,10 +951,14 @@ cctrl session prune --older-than 24h --yes   # ...and close them
 of alignment with the tmux session name. `--fix` repairs what it can.
 
 `--fix` realigns such a session by closing it and resuming the conversation with
-its last launch's profile; a recorded `--profile none` stays `none`. If that profile (or the one a shortcut or the default
-would give) is missing, unreadable or invalid, the session is left running and
+its last launch's profile; a recorded `--profile none` stays `none`. What can be
+checked is checked before the close: the folder, the shortcut, the profile (also
+the one a shortcut or the default would give), the MCP mode, the role, the peer
+name and free memory. If the relaunch would be refused, the session is left running and
 unchanged, the reason and the next step go to stderr, and `--fix` exits 1 after
 the other sessions were handled. `--json` carries the reason in `realign_blocked`.
+A relaunch that still fails after the close also makes `--fix` exit 1; stderr and
+`realign_hint` then give the command that brings the session back.
 
 `session autoheal` is the unattended form: it repairs cleanly-dead bridges and
 refuses to touch anything ambiguous. It skips a session that is busy, in copy

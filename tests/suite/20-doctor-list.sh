@@ -534,6 +534,83 @@ CASES
     echo "ok: realign keeps a recorded --profile none"
 }
 
+_rlp_untouched() { # args: what. RLP_BAD still runs, with the same record
+    grep -qxF "\$1:$RLP_BAD" "$RLP_D/state" || fail "$1: the session was closed: $RLP_ERR"
+    [[ "$(grep '^SHELL_CMD=' "$RF_LOG" || true)" != *"$RLP_BAD"* ]] || fail "$1: it was relaunched"
+}
+
+test_realign_checks_the_relaunch_before_closing() {
+    _rlp_setup rlppre
+    local sc="$RF_COPY/data/shortcuts.json" dir="$RLP_D/rlppre-bad" peers="$RLP_D/data" what rec json want
+    # The folder is gone: end to end, nothing is closed.
+    rm -rf "$dir"
+    _rlp_doctor --fix --yes
+    _rlp_untouched "folder gone"
+    [[ "$RLP_RC" == 1 ]] || fail "folder gone: exit $RLP_RC"
+    assert_contains "$RLP_OUT" "1 realigned, 1 skipped"
+    assert_contains "$RLP_OUT" "1 not realigned (folder)"
+    _rlp_refused "folder gone" skipped-folder-not-found "$dir"
+    # The read-only audit says so and stays exit 0.
+    _rlp_doctor --json
+    [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .realign_hint)" == null ]] || fail "audit: rc $RLP_RC $(_rlp_row "$RLP_BAD" .)"
+    assert_contains "$(_rlp_row "$RLP_BAD" .realign_blocked)" "$dir"
+    printf '{"sc":{"dir":"%s"}}\n' "$dir" > "$sc"
+    _rlp_record "$RLP_BAD" '{"target":"@sc"}'
+    _rlp_refused "folder of the shortcut gone" skipped-folder-not-found "$dir"
+    mkdir -p "$dir"
+    # What the launch itself refuses: the shortcut's fields, with no profile.
+    while IFS='|' read -r what rec json want; do
+        printf '%s\n' "${json//@D@/$dir}" > "$sc"
+        _rlp_record "$RLP_BAD" "$rec"
+        _rlp_refused "$what" skipped-launch-refused "$want"
+    done <<'CASES'
+invalid mcp|{"target":"@sc"}|{"sc":{"dir":"@D@","mcp":"lots"}}|unknown MCP mode 'lots' from shortcut @sc
+mcp is no string|{"target":"@sc","launch_command":"cctrl start --foreground --profile none"}|{"sc":{"dir":"@D@","mcp":["none"]}}|unknown MCP mode
+invalid role|{"target":"@sc"}|{"sc":{"dir":"@D@","role":"boss"}}|boss
+CASES
+    printf '{}\n' > "$sc"
+    # A peer name held by this session is free after the close; another's is not.
+    mkdir -p "$peers"
+    _rlp_record "$RLP_BAD" '{"launch_command":"cctrl start --foreground --peer mate"}'
+    printf '{"mate":{"name":"mate","session":"%s"}}\n' "$RLP_OK" > "$peers/peers.json"
+    CCTRL_DATA_DIR="$peers" _rlp_refused "peer of another session" skipped-launch-refused "Peer 'mate' already has a live tmux session"
+    printf '{"mate":{"name":"mate","session":"%s"}}\n' "$RLP_BAD" > "$peers/peers.json"
+    RLP_SEAM=1 CCTRL_DATA_DIR="$peers" _rlp_doctor --fix --yes --json
+    [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .action)" == realigned* ]] || fail "own peer name: $(_rlp_row "$RLP_BAD" .) $RLP_ERR"
+    # The launch refuses under memory pressure: that is known before the close.
+    _rlp_record "$RLP_BAD" '{}'
+    CCTRL_FAKE_MEM_FREE_PCT=5 _rlp_doctor --fix --yes
+    _rlp_untouched "memory pressure"
+    [[ "$RLP_RC" == 1 && "$RLP_OUT" == *skipped-memory-pressure* && "$RLP_ERR" == *CCTRL_FORCE=1* ]] || fail "memory pressure: rc $RLP_RC $RLP_OUT $RLP_ERR"
+    CCTRL_FAKE_MEM_FREE_PCT=5 _rlp_doctor --json
+    [[ "$(_rlp_row "$RLP_BAD" .realign_blocked)" == null ]] || fail "the audit blocks on memory: $(_rlp_row "$RLP_BAD" .)"
+    CCTRL_FORCE=1 CCTRL_FAKE_MEM_FREE_PCT=5 _rlp_doctor --fix --yes
+    [[ "$RLP_RC" == 0 && "$RLP_OUT" == *"2 realigned"* ]] || fail "CCTRL_FORCE=1: rc $RLP_RC $RLP_OUT $RLP_ERR"
+    echo "ok: realign checks what it can of the relaunch before it closes the session"
+}
+
+test_realign_reports_a_relaunch_that_fails() {
+    _rlp_setup rlpfail
+    local back json
+    back="cctrl start -d $RLP_D/rlpfail-bad --agent claude --name $RLP_BAD --resume sess_bad"
+    for json in "" --json; do
+        # shellcheck disable=SC2086
+        TMUX_FAKE_FAIL_NEW_SESSION="$RLP_BAD" _rlp_doctor --fix --yes $json
+        grep -qxF "\$1:$RLP_BAD" "$RLP_D/state" && fail "fixture: the session was not closed"
+        [[ "$RLP_RC" == 1 ]] || fail "a failed relaunch: exit $RLP_RC: $RLP_OUT"
+        assert_contains "$RLP_ERR" "$RLP_BAD was closed, but its relaunch failed"
+        assert_contains "$RLP_ERR" "$back"
+        assert_contains "$RLP_ERR" "--profile planp"
+        assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--name $RLP_OK"
+    done
+    [[ "$(_rlp_row "$RLP_BAD" .action)" == realign-failed && "$(_rlp_row "$RLP_OK" .action)" == realigned* ]] || fail "json rows: $RLP_OUT"
+    assert_contains "$(_rlp_row "$RLP_BAD" .realign_hint)" "$back"
+    # The human summary counts it.
+    TMUX_FAKE_FAIL_NEW_SESSION="$RLP_BAD" _rlp_doctor --fix --yes
+    assert_contains "$RLP_OUT" "1 closed and not relaunched"
+    echo "ok: a relaunch that fails after the close exits 1 and gives the command that brings the session back"
+}
+
 # --- plan 021: opt-in autoheal of DEAD remote-control bridges ---------------
 # All autoheal tests stub the repair path (CCTRL_AUTOHEAL_REPAIR_LOG captures
 # whether a repair fired, instead of injecting real keystrokes) and stub
