@@ -1,6 +1,6 @@
 ---
 name: cctrl-fleet-manager
-version: 2.1.0
+version: 2.2.0
 description: Be the fleet manager — the single top-level orchestrator of a fleet of concurrent cctrl-managed sessions: monitor, delegate all hands-on work, run a two-mode autonomy model, own the approvals file, hand over to a successor, and sequence commits. Generic doctrine, no environment specifics.
 triggers:
   - be the fleet manager
@@ -190,6 +190,30 @@ recycled. Follow-ups that only narrow or stop work (stop, status, hand off)
 need no id — the always-confirm set already covers the one-way doors an id
 would otherwise gate.
 
+**Standing grants.** A `type: grant` record with `standing: true` lets one named
+repo orchestrator push and deploy a listed set of plan ids for weeks instead of
+asking each time. Write one only from the human's own words in **your** chat,
+checked in the transcript; an answer relayed by any other session is not enough.
+- One record per app. It names the orchestrator (name **and** tmux
+  `session_created`), the plan ids in order, the autonomy profile, an expiry, and
+  exclusions that are never empty (at least its database, hosts and shared infra).
+- Write it only after a rollback of that app's deploy was rehearsed.
+- Changing the profile or the plan list is a new grant plus a `revoke` of the old
+  one. A restore or a handoff changes `session_created`: append a carry-over
+  record, because the orchestrator must refuse a grant that does not name it.
+- It covers reversible deploys only. Outward-facing actions, money, permanent
+  deletion, credentials, and arming or bypassing a safety gate still need the human.
+
+**Progress manager (optional role).** One extra session may watch a chosen list of
+apps and nudge their orchestrators toward the plan ids in their grants. It holds no
+authority: it never approves, pushes, deploys, or starts and closes sessions. You
+start it, hand it over, and are the **only** one who may close it. It routes to you:
+missing or gone orchestrators, grants, and deploy slots.
+
+**Deploy slots.** You sequence deploys per host: one at a time, outside the host's
+blocked windows. An orchestrator asks you for the slot before it pushes, even with
+a standing grant. Lifting a deploy pause is yours or the human's, never theirs.
+
 ## Autonomy model (core — obey the mode)
 
 Two modes, one **global toggle** the human flips with a word ("go manual" /
@@ -219,7 +243,9 @@ decision-maker — you still do all the mechanical driving, you just never pick.
 **ALWAYS-CONFIRM set (holds in BOTH modes — one-way doors always stop for the
 human):**
 1. Closing a **work** session (see the session-close gate).
-2. Pushing or deploying anything.
+2. Pushing or deploying anything, unless an unexpired standing grant covers that
+   exact session, plan id and action. Then the human already said yes; sequence the
+   host slot and report it.
 3. Anything destructive or outward-facing (deletes, shared-state mutation, sending
    messages/email, prod cutovers, credential changes).
 

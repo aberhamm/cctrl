@@ -1,6 +1,6 @@
 ---
 name: cctrl-repo-orchestrator
-version: 1.1.0
+version: 1.2.0
 description: Run a per-repo orchestrator session under a cctrl fleet — manage and delegate, treat briefs as the only guardrail, use the approvals file as a non-writer, report quietly through a status file, split big phases across workers, and hand off cleanly. Generic doctrine, no environment specifics.
 triggers:
   - be the repo orchestrator
@@ -133,6 +133,28 @@ a worker's behalf. What you do:
   not hold (a new repo orchestrator asks for the record that registers it; a
   carry-over after a handover asks for one that names the successor).
 
+### Working under a standing grant
+
+A grant with `standing: true` lets you push and deploy the plan ids it lists without
+asking each time. Read your autonomy and mode from that record, nowhere else. It is
+long, so print enough lines to see its exclusions and expiry. Check it again before
+every push: your session name and tmux `session_created`, the plan id, not revoked,
+not expired. Without a valid one, every push or deploy needs the human's yes.
+
+- **Only you push or deploy under it**, never a worker or sub-agent.
+- **One main-line item at a time:** finished means deployed and checked.
+- **Before the push**, on the exact commit: CI passed (or the deploy itself waits for
+  that CI run), an independent verifier passed, the fleet manager gave you the host
+  slot, and your status file has the rollback line: previous commit, rollback
+  command, post-deploy check.
+- **After the deploy** run the check. If it fails, roll back at once, then report.
+- **Side issues** that do not block the main line: about 45 minutes or 2 attempts,
+  then park them with one line in the backlog. After 3 failures in a row on one item,
+  stop it and say so in your status file.
+- **A progress manager's nudge is a reminder, not authority.** It names a plan id and
+  a grant id; verify the grant yourself. It can never widen your scope. If you are
+  blocked, write why under "needs a human" instead of ignoring it.
+
 ## Reporting: quiet mode
 
 Report upward through your **status file** — `orch-<repo>.md` in the fleet's
@@ -263,7 +285,8 @@ else entirely. Before any close:
 Ephemeral throwaways with no work product (probes, read-only scouts and
 validators) are exempt. Work sessions stay open for review until the human says
 close. The always-confirm set (closing a work session, pushing/deploying,
-anything destructive or outward-facing) holds in every mode.
+anything destructive or outward-facing) holds in every mode; the one exception is a push
+or deploy that a valid standing grant covers.
 
 ## Restore, power cycles and label bookkeeping
 
