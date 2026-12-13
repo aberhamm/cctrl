@@ -20775,6 +20775,70 @@ _session_repair_bridge() {
     return 1
 }
 
+_profile_file_problem() {
+    # args: profile file, MCP mode the launch is given (may be empty), the
+    # shortcut's mcp field (may be empty). Print why a Claude launch could not
+    # use the file as written and return 1. The launch path reads most of it
+    # leniently: a broken file means no permission mode and no account settings.
+    local pf="$1" why
+    local -a LAUNCH_PROFILE_ARGS=() LAUNCH_FLAGS=()  # filled by the launch helper below
+    [[ -r "$pf" ]] || { printf 'cannot be read (%s)' "$pf"; return 1; }
+    jq -es '
+        def is(t): . == null or type == t;
+        def part: (.env | is("object")) and (.model | is("string"));
+        length == 1 and (.[0] | type == "object" and part and (.agents | is("object"))
+            and (.agents.claude | is("object")) and ((.agents.claude // {}) | part and (.args | is("array"))))
+    ' "$pf" >/dev/null 2>&1 || { printf 'is not a valid profile file (%s)' "$pf"; return 1; }
+    why="$( { _launch_apply_profile_args claude "$pf" \
+        && _mcp_mode_resolve "${2:-}" "${3:-}" claude "$pf" "" parent >/dev/null; } 2>&1 )" \
+        || { printf 'cannot be used (%s): %s' "$pf" "$(_strip_sgr "$why")"; return 1; }
+}
+
+_session_realign_blocked() {
+    # args: session, launch target. A realign closes the session before it
+    # relaunches it, so the profile of the relaunch is checked first: the
+    # recorded one, else the one the launch would take from the shortcut or the
+    # default. Without its profile the conversation could come back with more
+    # permissions or on another account. Print "<action><TAB><reason>" and
+    # return 1 when it cannot be used; change nothing.
+    local name="$1" target="$2" rec out='{}' profile mcp key="" sc_profile="" sc_mcp="" label pf why
+    rec="$(_session_live_record_file "$name" || true)"
+    [[ -z "$rec" ]] || out="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" launch-flags --record "$rec" 2>/dev/null)" || out='{}'
+    profile="$(jq -r '.profile // empty' <<< "$out" 2>/dev/null || true)"
+    mcp="$(jq -r '.mcp_mode // empty' <<< "$out" 2>/dev/null || true)"
+    if [[ "$target" == @* ]]; then
+        key="$(_shortcut_lookup_key "${target#@}" || true)"
+        [[ -n "$key" ]] || { printf 'skipped-shortcut-not-found\tShortcut %s not found.' "$target"; return 1; }
+        sc_mcp="$(jq -r --arg k "$key" '.[$k].mcp // empty' "$SHORTCUTS_FILE" 2>/dev/null || true)"
+    elif [[ -d "${target/#\~/$HOME}" ]]; then
+        key="$(_shortcut_for_dir "$(cd "${target/#\~/$HOME}" && pwd)" || true)"
+    fi
+    [[ "$profile" != none ]] || profile=""  # _session_realign_flags passes none of it on either
+    label="Profile '$profile'"
+    if [[ -z "$profile" ]]; then
+        [[ -z "$key" ]] || sc_profile="$(jq -r --arg k "$key" '.[$k].profile // empty' "$SHORTCUTS_FILE" 2>/dev/null || true)"
+        if [[ -n "$sc_profile" ]]; then
+            profile="$sc_profile"; label="Profile '$profile' (shortcut @$key)"
+        else
+            profile="$(_default_profile_name 2>/dev/null || true)"; label="Default profile '$profile'"
+        fi
+        [[ -n "$profile" && "$profile" != none ]] || return 0
+    fi
+    pf="$(_profile_find "$profile" || true)"
+    [[ -n "$pf" ]] || { printf 'skipped-profile-not-found\t%s not found.' "$label"; return 1; }
+    why="$(_profile_file_problem "$pf" "$mcp" "$sc_mcp")" || { printf 'skipped-profile-invalid\t%s %s.' "$label" "$why"; return 1; }
+}
+
+_session_realign_blocked_say() { # args: session, target, conversation id, output of _session_realign_blocked
+    local what="profile" list="cctrl profile ls"
+    [[ "$4" != skipped-shortcut-* ]] || { what="shortcut"; list="cctrl @ ls"; }
+    {
+        printf '%b %s\n' "${RED}Not realigning $1:${RESET}" "${4#*$'\t'} The session keeps running and nothing was changed."
+        echo "  Next: put the $what back (see: $list) and run cctrl session doctor --fix again."
+        [[ "$what" != profile ]] || echo "  To use another profile, close the session and run: cctrl start -d $(printf '%q' "$2") --resume $(printf '%q' "$3") --profile NAME"
+    } >&2
+}
+
 _session_realign_flags() {
     # Plan 071 phase 6: the realign relaunch must not silently drop the old
     # session's profile/model/peer/no-bridge -- read them back through the
@@ -20794,12 +20858,10 @@ _session_realign_flags() {
         [[ -z "$note" ]] || echo "Realigning $old_name with stricter access: $note" >&2
     fi
     profile="$(jq -r '.profile // empty' <<< "$out" 2>/dev/null)"
-    # The caller kills the old tmux session before relaunching; a profile
-    # since renamed or deleted must not turn that into a hard failure after
-    # the kill (_launch_detached fails closed on an unknown --profile). Drop
-    # it instead and let the relaunch fall through to the configured default,
-    # same as this session originally would have if it had never had one.
-    if [[ -n "$profile" ]] && ! _profile_exists "$profile"; then
+    # A recorded "none" is left out, as before. A profile that no longer
+    # exists is passed on, never dropped: the launch then refuses, and
+    # _session_realign_blocked stops a realign before anything is closed.
+    if [[ "$profile" == none ]]; then
         out="$(jq 'del(.profile)' <<< "$out" 2>/dev/null)"
     fi
     jq -r '
@@ -20859,6 +20921,11 @@ _session_realign() {
     # than one server (which copy would die is a guess); rc 75.
     _tmux_refuse_placeholder "$name" realign || return $?
     _tmux_refuse_ambiguous "$name" realign || return $?
+    local blocked
+    blocked="$(_session_realign_blocked "$name" "$target")" || {
+        _session_realign_blocked_say "$name" "$target" "$sid" "$blocked"
+        return 64
+    }
     if [[ -n "${CCTRL_DOCTOR_RELAUNCH_LOG:-}" ]]; then
         _session_realign_cmd "$name" "$target" "$sid" "$purpose" with-role >> "$CCTRL_DOCTOR_RELAUNCH_LOG"
         printf '\n' >> "$CCTRL_DOCTOR_RELAUNCH_LOG"
@@ -20901,7 +20968,8 @@ _session_doctor() {
                 echo "              relaunch detached with the corrected --name, --resume-ing"
                 echo "              the same conversation). Also quarantines orphan Codex"
                 echo "              writer locks. Skips busy/copy-mode sessions; confirms each"
-                echo "              (unless --yes)."
+                echo "              (unless --yes). A session whose profile is missing or"
+                echo "              unusable is left running and makes the exit code 1."
                 echo "    --yes     Repair/realign without per-session confirmation."
                 echo "    --json    Machine-readable output."
                 return 0 ;;
@@ -20931,7 +20999,7 @@ _session_doctor() {
 
     local -a json_items=()
     local name cmd pid bridge prefix expected aligned copy_mode st verdict repaired detail do_fix ans newid
-    local sid mrec mtarget mpurpose realign_cmd
+    local sid mrec mtarget mpurpose realign_cmd blocked n_blocked=0
     local n_total=0 n_live=0 n_dead=0 n_off=0 n_misnamed=0 n_fixed=0 n_realigned=0 n_skipped=0 n_collision=0
     local n_orphan_locks=0 n_locks_quarantined=0 n_locks_skipped=0
     local n_na=0 n_na_inferred=0 n_unknown=0
@@ -20977,7 +21045,7 @@ _session_doctor() {
         # hint) and, under --fix, actually realign. There is NO in-session
         # rename: the app-name prefix is baked into the launch argv, so realign
         # is a kill+relaunch that --resume-s the same conversation.
-        sid=""; mtarget=""; mpurpose=""; realign_cmd=""
+        sid=""; mtarget=""; mpurpose=""; realign_cmd=""; blocked=""
         if [[ "$aligned" == "MISMATCH" ]]; then
             sid="$(_session_id "$name")"
             # The running conversation's own record: with another one's, the
@@ -20986,8 +21054,11 @@ _session_doctor() {
             mtarget="$(_session_metadata_field "$name" target "$mrec")"
             [[ -n "$mtarget" ]] || mtarget="$(_session_metadata_field "$name" cwd "$mrec")"
             mpurpose="$(_session_metadata_field "$name" purpose "$mrec")"
-            [[ -n "$sid" && -n "$mtarget" ]] && \
+            # Without its profile a session is not realigned, and no command
+            # is offered for it either.
+            if [[ -n "$sid" && -n "$mtarget" ]] && blocked="$(_session_realign_blocked "$name" "$mtarget")"; then
                 realign_cmd="$(_session_realign_cmd "$name" "$mtarget" "$sid" "$mpurpose")"
+            fi
         fi
 
         # Exactly one repair action per session under --fix: a MISMATCH is fixed
@@ -21000,6 +21071,9 @@ _session_doctor() {
                 repaired="skipped-no-session-id"; n_skipped=$((n_skipped+1))
             elif [[ -z "$mtarget" ]]; then
                 repaired="skipped-no-target"; n_skipped=$((n_skipped+1))
+            elif [[ -n "$blocked" ]]; then
+                repaired="${blocked%%$'\t'*}"; n_skipped=$((n_skipped+1)); n_blocked=$((n_blocked+1))
+                _session_realign_blocked_say "$name" "$mtarget" "$sid" "$blocked"
             elif [[ "$st" == "busy" ]]; then
                 repaired="skipped-busy"; n_skipped=$((n_skipped+1))
             elif [[ "${copy_mode:-0}" == "1" ]]; then
@@ -21059,8 +21133,8 @@ _session_doctor() {
                 --arg s "$name" --arg pid "$pid" --arg rc "$verdict" \
                 --arg bridge "$bridge" --arg prefix "$prefix" --arg expected "$expected" \
                 --arg aligned "$aligned" --arg cm "${copy_mode:-0}" --arg st "$st" \
-                --arg repaired "$repaired" --arg hint "$hint_out" \
-                '{session:$s, pid:$pid, remote_control:$rc, bridge:(if $bridge=="" then null else $bridge end), app_name_prefix:(if $prefix=="" then null else $prefix end), expected_prefix:$expected, name_aligned:($aligned=="ok"), copy_mode:($cm=="1"), status:$st, action:(if $repaired=="" then null else $repaired end), realign_hint:(if $hint=="" then null else $hint end)}')")
+                --arg repaired "$repaired" --arg hint "$hint_out" --arg blocked "${blocked#*$'\t'}" \
+                '{session:$s, pid:$pid, remote_control:$rc, bridge:(if $bridge=="" then null else $bridge end), app_name_prefix:(if $prefix=="" then null else $prefix end), expected_prefix:$expected, name_aligned:($aligned=="ok"), copy_mode:($cm=="1"), status:$st, action:(if $repaired=="" then null else $repaired end), realign_hint:(if $hint=="" then null else $hint end), realign_blocked:(if $blocked=="" then null else $blocked end)}')")
         else
             # Human display only -- JSON above always carries the raw verdict
             # word for stable automation. na/na-inferred render as "n/a" with
@@ -21085,6 +21159,7 @@ _session_doctor() {
             [[ "${copy_mode:-0}" == "1" ]] && detail="${detail:+$detail; }copy-mode"
             [[ -n "$repaired" ]] && detail="${detail:+$detail; }$repaired"
             [[ -n "$hint_out" ]] && detail="${detail:+$detail; }realign: $hint_out"
+            [[ -n "$blocked" ]] && detail="${detail:+$detail; }cannot realign: ${blocked#*$'\t'}"
             printf '%-22s %-6s %-8s %-9s %s\n' "$name" "$rc_display" "$st" "$aligned" "$detail"
         fi
     done
@@ -21109,6 +21184,7 @@ _session_doctor() {
 
     if $json; then
         if [[ ${#json_items[@]} -eq 0 ]]; then echo "[]"; else printf '%s\n' "${json_items[@]}" | jq -s '.'; fi
+        [[ "$n_blocked" -eq 0 ]] || return 1
         return 0
     fi
 
@@ -21121,6 +21197,7 @@ _session_doctor() {
     [[ "$n_fixed" -gt 0 ]] && summary+=", ${n_fixed} fixed"
     [[ "$n_realigned" -gt 0 ]] && summary+=", ${n_realigned} realigned"
     [[ "$n_skipped" -gt 0 ]] && summary+=", ${n_skipped} skipped"
+    [[ "$n_blocked" -gt 0 ]] && summary+="; ${n_blocked} not realigned (profile)"
     [[ "$n_misnamed" -gt 0 ]] && summary+="; ${n_misnamed} app/tmux name mismatch(es)"
     [[ "$n_orphan_locks" -gt 0 ]] && summary+="; ${n_orphan_locks} orphan Codex writer lock(s)"
     [[ "$n_locks_quarantined" -gt 0 ]] && summary+=", ${n_locks_quarantined} quarantined"
@@ -21157,6 +21234,7 @@ _session_doctor() {
             echo -e "${DIM}Snapshot stale ($(( _snap_age / 60 ))m old). Check: launchctl list com.cctrl.session-snapshot${RESET}"
         fi
     fi
+    [[ "$n_blocked" -eq 0 ]] || return 1
     return 0
 }
 _snapshot_history_files() {

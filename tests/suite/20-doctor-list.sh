@@ -334,6 +334,177 @@ test_session_doctor_realign_uses_the_running_conversations_record() {
     echo "ok: realign uses the record of the running conversation, or skips"
 }
 
+# A session whose profile cannot be used again must not be relaunched without
+# it: that could mean another permission mode, or another account.
+_rlp_setup() { # args: tag. Two mismatched sessions: RLP_BAD (first) and RLP_OK, which uses a good profile.
+    unset TMUX TMUX_PANE
+    _rf_setup "$1" '{}'
+    RLP_D="$TMPDIR/rlp-$1"; RLP_BAD="TMUX--ms--$1-bad"; RLP_OK="TMUX--ms--$1-ok"
+    mkdir -p "$RLP_D/bin" "$RLP_D/sessions" "$RLP_D/meta" "$RLP_D/profiles" "$RLP_D/$1-bad" "$RLP_D/$1-ok"
+    ln -s "$ROOT/lib" "$RF_COPY/lib"
+    mv "$TMPDIR/tmux" "$RLP_D/bin/tmux-one"
+    cat > "$RLP_D/bin/tmux" <<SH
+#!/usr/bin/env bash
+[[ "\$*" != *"=$RLP_OK:"* ]] || export TMUX_FAKE_PANE_PID=4343
+exec "$RLP_D/bin/tmux-one" "\$@"
+SH
+    cat > "$RLP_D/bin/ps" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" != *4242* && "$*" != *4343* ]] || { echo "claude --remote-control --remote-control-session-name-prefix TMUX--ms--old-"; exit 0; }
+exec /bin/ps "$@"
+SH
+    chmod +x "$RLP_D/bin/tmux" "$RLP_D/bin/ps"
+    printf '{"pid":4242,"status":"idle","sessionId":"sess_bad","bridgeSessionId":"bridge_bad"}\n' > "$RLP_D/sessions/4242.json"
+    printf '{"pid":4343,"status":"idle","sessionId":"sess_ok","bridgeSessionId":"bridge_ok"}\n' > "$RLP_D/sessions/4343.json"
+    printf '{"agents":{"claude":{"args":["--permission-mode","plan"]}}}\n' | tee "$RLP_D/profiles/good.json" > "$RLP_D/profiles/planp.json"
+    _rlp_record "$RLP_OK" '{"profile":"good"}'
+    _rlp_record "$RLP_BAD" '{"profile":"planp","profile_source":"explicit"}'
+}
+_rlp_record() { # args: session extra-fields
+    jq -n --arg s "$1" --arg t "$RLP_D/${1#TMUX--ms--}" --argjson x "$2" \
+        '{name:$s, tmux_session:$s, target:$t, cwd:$t, purpose:("label " + $s), launch_command:"cctrl start --foreground"} + $x' > "$RLP_D/meta/$1.json"
+}
+_rlp_doctor() { # args: doctor flags -> RLP_OUT, RLP_ERR, RLP_RC; RLP_SEAM=1 only logs the relaunch
+    printf '$1:%s\n$2:%s\n' "$RLP_BAD" "$RLP_OK" > "$RLP_D/state"
+    : > "$RF_LOG"; : > "$RLP_D/relaunch"; RLP_RC=0
+    RLP_OUT="$(PATH="$RLP_D/bin:$PATH" TMUX_LOG="$RF_LOG" TMUX_FAKE_STATE="$RLP_D/state" TMUX_FAKE_PANE_PID=4242 CCTRL_HOST_PREFIX=ms \
+        CCTRL_PROFILES_DIR="$RLP_D/profiles" CCTRL_CLAUDE_SESSIONS_DIR="$RLP_D/sessions" CCTRL_SESSION_METADATA_DIR="$RLP_D/meta" \
+        CCTRL_PURPOSE_PROMPT=never CCTRL_ATTACH_PROMPT=never CCTRL_DOCTOR_RELAUNCH_LOG="${RLP_SEAM:+$RLP_D/relaunch}" \
+        "$RF_COPY/cctrl" session doctor "$@" 2>"$RLP_D/err" </dev/null)" || RLP_RC=$?
+    RLP_ERR="$(cat "$RLP_D/err")"
+}
+_rlp_row() { jq -r --arg s "$1" ".[] | select(.session == \$s) | $2" <<< "$RLP_OUT"; }
+_rlp_refused() { # args: case action text... : only RLP_BAD is refused, and the reason is said
+    local what="$1" action="$2" t; shift 2
+    RLP_SEAM=1 _rlp_doctor --fix --yes --json
+    [[ "$(grep -c -- "--name $RLP_BAD" "$RLP_D/relaunch" || true)" == 0 ]] || fail "$what: relaunched without its profile: $(cat "$RLP_D/relaunch")"
+    [[ "$(_rlp_row "$RLP_BAD" .action)" == "$action" ]] || fail "$what: action $(_rlp_row "$RLP_BAD" .action), want $action"
+    [[ "$(_rlp_row "$RLP_OK" .action)" == realigned* ]] || fail "$what: the other session was not realigned: $RLP_OUT"
+    [[ "$RLP_RC" == 1 ]] || fail "$what: exit $RLP_RC, want 1"
+    for t in "$RLP_BAD" "$@" "Next:"; do assert_contains "$RLP_ERR" "$t"; done
+}
+
+test_realign_refuses_a_session_whose_profile_is_gone() {
+    # End to end, without the capture seam: nothing is closed or written for it.
+    _rlp_setup rlpgone
+    rm -f "$RLP_D/profiles/planp.json"
+    local sum line
+    sum="$(cksum < "$RLP_D/meta/$RLP_BAD.json")"
+    _rlp_doctor --fix --yes
+    grep -qxF "\$1:$RLP_BAD" "$RLP_D/state" || fail "the session was stopped: $(grep '^SHELL_CMD=' "$RF_LOG")"
+    while IFS= read -r line; do
+        [[ "$line" != *"$RLP_BAD"* || ! "$line" =~ (kill-session|new-session|set-option|rename|send-keys|respawn) ]] || fail "a tmux command changed it: $line"
+    done < "$RF_LOG"
+    [[ "$(cksum < "$RLP_D/meta/$RLP_BAD.json")" == "$sum" ]] || fail "its record changed: $(cat "$RLP_D/meta/$RLP_BAD.json")"
+    [[ "$(grep -lr sess_bad "$RLP_D/meta" | wc -l | tr -d ' ')" == 0 ]] || fail "a new record was written for it"
+    line="$(grep '^SHELL_CMD=' "$RF_LOG")"
+    assert_contains "$line" "--name $RLP_OK"
+    assert_contains "$line" "--profile good"
+    [[ "$RLP_RC" == 1 ]] || fail "exit $RLP_RC, want 1"
+    assert_contains "$RLP_ERR" "Profile 'planp' not found"
+    assert_contains "$RLP_ERR" "$RLP_BAD"
+    assert_contains "$RLP_ERR" "Next:"
+    assert_contains "$RLP_OUT" "skipped-profile-not-found"
+    assert_contains "$RLP_OUT" "1 realigned, 1 skipped"
+    assert_contains "$RLP_OUT" "1 not realigned (profile)"
+    # The read-only audit says so too, offers no relaunch command and stays exit 0.
+    _rlp_doctor --json
+    [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" '[.action, .realign_hint] | tostring')" == '[null,null]' ]] || fail "audit: rc $RLP_RC $(_rlp_row "$RLP_BAD" .)"
+    assert_contains "$(_rlp_row "$RLP_BAD" .realign_blocked)" "Profile 'planp' not found"
+    [[ "$(_rlp_row "$RLP_OK" .realign_blocked)" == null ]] || fail "audit: $(_rlp_row "$RLP_OK" .)"
+    # A direct caller gets the same answer, before the kill.
+    line="$(PATH="$RLP_D/bin:$PATH" TMUX_LOG="$RF_LOG" TMUX_FAKE_STATE="$RLP_D/state" TMUX_FAKE_PANE_PID=4242 CCTRL_HOST_PREFIX=ms CCTRL_NO_MAIN=1 \
+        CCTRL_PROFILES_DIR="$RLP_D/profiles" CCTRL_CLAUDE_SESSIONS_DIR="$RLP_D/sessions" CCTRL_SESSION_METADATA_DIR="$RLP_D/meta" \
+        "$BASH" -c 'source "$0"; rc=0; _session_realign "$1" "$2" sess_bad "" || rc=$?; echo "rc=$rc"' "$RF_COPY/cctrl" "$RLP_BAD" "$RLP_D/rlpgone-bad" 2>&1 </dev/null)"
+    assert_contains "$line" "rc=64"
+    grep -qxF "\$1:$RLP_BAD" "$RLP_D/state" || fail "_session_realign stopped it: $line"
+    echo "ok: realign leaves a session alone when its profile is gone, and still realigns the others"
+}
+
+test_realign_refuses_an_unusable_profile_file() {
+    _rlp_setup rlpbad
+    local pf="$RLP_D/profiles/planp.json" out
+    # Every way a file can be broken, and files that must stay usable.
+    out="$(CCTRL_NO_MAIN=1 "$BASH" -c 'source "$0"; n=0
+        while IFS= read -r line; do
+            want="${line%% *}"; text="${line#* }"; [[ "$text" != EMPTY ]] || text=""; printf "%s" "$text" > "$1"; got=good
+            _profile_file_problem "$1" >/dev/null || got=bad
+            [[ "$got" == "$want" ]] || echo "WRONG ($got): $line"
+            n=$((n+1))
+        done; echo "checked $n"' "$RF_COPY/cctrl" "$RLP_D/one.json" 2>&1 <<'CASES'
+bad {"agents":
+bad EMPTY
+bad []
+bad {} {}
+bad {"agents":[]}
+bad {"agents":{"claude":"x"}}
+bad {"agents":{"claude":{"args":"--permission-mode plan"}}}
+bad {"agents":{"claude":{"env":[]}}}
+bad {"agents":{"claude":{"model":["x"]}}}
+bad {"env":"x"}
+good {}
+good {"model":"m","env":{"A":"1","B":true}}
+good {"agents":{"codex":{"model":"m"}}}
+good {"agents":{"claude":{"args":["--permission-mode","plan"],"model":null,"mcp":"none"}},"defaultAgent":null}
+CASES
+)"
+    [[ "$out" == "checked 14" ]] || fail "profile file check: $out"
+    printf '{"agents":' > "$pf"
+    _rlp_refused "a truncated file" skipped-profile-invalid "Profile 'planp'" "$pf"
+    printf '{"agents":{"claude":{"args":["--permission-mode"]}}}' > "$pf"
+    _rlp_refused "an argument without its value" skipped-profile-invalid "--permission-mode needs a value"
+    printf '{"agents":{"claude":{"mcp":"lots"}}}' > "$pf"
+    _rlp_refused "an unknown MCP mode" skipped-profile-invalid "unknown MCP mode"
+    # With a recorded MCP mode the launcher itself would not read the file first.
+    _rlp_record "$RLP_BAD" '{"profile":"planp","mcp_mode":"none"}'
+    printf 'not json' > "$pf"
+    _rlp_refused "a broken file next to --mcp" skipped-profile-invalid "Profile 'planp'"
+    if [[ "$(id -u)" != 0 ]]; then
+        chmod 000 "$pf"
+        _rlp_refused "an unreadable file" skipped-profile-invalid "cannot be read"
+        chmod 600 "$pf"
+    fi
+    echo "ok: realign refuses a profile file that cannot be read or is not valid"
+}
+
+test_realign_checks_profiles_from_shortcuts() {
+    _rlp_setup rlpsc
+    local sc="$RF_COPY/data/shortcuts.json" dir="$RLP_D/rlpsc-bad"
+    # Recorded at launch from a shortcut that has another profile by now.
+    jq -n --arg d "$dir" '{sc:{dir:$d, profile:"good"}}' > "$sc"
+    _rlp_record "$RLP_BAD" '{"target":"@sc","profile":"gone","profile_source":"shortcut"}'
+    _rlp_refused "recorded from a shortcut" skipped-profile-not-found "Profile 'gone' not found"
+    # Nothing recorded: the relaunch would take the shortcut's, by name or by folder.
+    jq -n --arg d "$dir" '{sc:{dir:$d, profile:"gone"}}' > "$sc"
+    _rlp_record "$RLP_BAD" '{"target":"@sc"}'
+    _rlp_refused "taken from @sc" skipped-profile-not-found "Profile 'gone' (shortcut @sc) not found"
+    _rlp_record "$RLP_BAD" '{}'
+    _rlp_refused "taken from the folder's shortcut" skipped-profile-not-found "Profile 'gone' (shortcut @sc) not found"
+    printf 'not json' > "$RLP_D/profiles/gone.json"
+    _rlp_refused "a broken shortcut profile" skipped-profile-invalid "Profile 'gone' (shortcut @sc)"
+    _rlp_record "$RLP_BAD" '{"target":"@nosuch"}'
+    _rlp_refused "a shortcut that is gone" skipped-shortcut-not-found "Shortcut @nosuch not found"
+    echo "ok: realign checks the profile a shortcut gives"
+}
+
+test_realign_without_a_profile_is_unchanged() {
+    _rlp_setup rlpnone
+    local x line
+    for x in '{}' '{"profile":null}' '{"launch_command":"cctrl start --foreground --profile none"}' '{"profile":"planp"}'; do
+        _rlp_record "$RLP_BAD" "$x"
+        RLP_SEAM=1 _rlp_doctor --fix --yes --json
+        line="$(grep -- "--name $RLP_BAD" "$RLP_D/relaunch" || true)"
+        [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .action)" == realigned* ]] || fail "$x: rc $RLP_RC $(_rlp_row "$RLP_BAD" .) $RLP_ERR"
+        if [[ "$x" == *planp* ]]; then assert_contains "$line" "--profile planp"; else assert_not_contains "$line" "--profile"; fi
+    done
+    # A configured default that does not exist is only a warning at launch.
+    printf '{"defaultProfile":"gone"}\n' > "$RF_COPY/data/config.json"
+    _rlp_record "$RLP_BAD" '{}'
+    RLP_SEAM=1 _rlp_doctor --fix --yes --json
+    [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .action)" == realigned* ]] || fail "missing default: rc $RLP_RC $RLP_ERR"
+    echo "ok: realign of a session without a profile is unchanged"
+}
+
 # --- plan 021: opt-in autoheal of DEAD remote-control bridges ---------------
 # All autoheal tests stub the repair path (CCTRL_AUTOHEAL_REPAIR_LOG captures
 # whether a repair fired, instead of injecting real keystrokes) and stub

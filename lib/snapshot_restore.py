@@ -456,8 +456,7 @@ def record_flags(record: dict[str, Any]) -> dict[str, Any]:
     # -- it is recorded directly rather than reconstructed from argv, and a
     # pre-change record (no such field) still falls back to the argv parse
     # above. The caller is still responsible for handling a profile that has
-    # since been renamed or deleted (e.g. the realign path drops it rather
-    # than forwarding a name that would now fail closed).
+    # since been renamed or deleted (a restore and a realign both refuse).
     record_profile = record.get("profile")
     if isinstance(record_profile, str) and record_profile:
         flags["profile"] = record_profile

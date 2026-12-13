@@ -942,6 +942,12 @@ cctrl session prune --older-than 24h --yes   # ...and close them
 `live`, `dead`, or `off`, and flags sessions whose bridge prefix has drifted out
 of alignment with the tmux session name. `--fix` repairs what it can.
 
+`--fix` realigns such a session by closing it and resuming the conversation with
+its last launch's profile. If that profile (or the one a shortcut or the default
+would give) is missing, unreadable or invalid, the session is left running and
+unchanged, the reason and the next step go to stderr, and `--fix` exits 1 after
+the other sessions were handled. `--json` carries the reason in `realign_blocked`.
+
 `session autoheal` is the unattended form: it repairs cleanly-dead bridges and
 refuses to touch anything ambiguous. It skips a session that is busy, in copy
 mode, or has an unsent draft sitting in its input line, because repairing means
