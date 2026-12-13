@@ -2179,9 +2179,9 @@ JSON
 {"agents":{"claude":{"model":"new-model","env":{"CLAUDE_CODE_USE_BEDROCK":"1"}},"codex":{"model":"new-model"}}}
 JSON
     local out
-    local -a mode=(--permission-mode plan --mcp none)
-    [[ "$RLF_AGENT" == claude ]] || mode=(--sandbox read-only)
-    out="$(_rlf -r "$RLF_ID" --profile old --model flag-model "${mode[@]}" --peer "peer-$1" --role orchestrator --orch-kind repo --purpose "label one" "$RF_PROJ")"
+    local -a seed_flags=(--permission-mode plan --mcp none)
+    [[ "$RLF_AGENT" == claude ]] || seed_flags=(--sandbox read-only)
+    out="$(_rlf -r "$RLF_ID" --profile old --model flag-model "${seed_flags[@]}" --peer "peer-$1" --role orchestrator --orch-kind repo --purpose "label one" "$RF_PROJ")"
     RLF_S="$(_rf_session "$out")"
     RLF_REC="$(_lrec_file "$RLF_ID")"
     [[ -n "$RLF_S" && -f "$RLF_REC" ]] || fail "seed launch failed: $out"
@@ -2192,7 +2192,8 @@ JSON
     [[ "$(_rlf_facts)" == "old old-model/flag-model" || "$(_rlf_facts)" == "old flag-model" ]] || fail "fixture facts: $(_rlf_facts)"
     : > "$RF_LOG"
 }
-_rlf() { TMUX_FAKE_PANE_ID=%9 _p2 start -d --agent "$RLF_AGENT" "$@"; }
+# The Codex title poll only waits here: there is no rollout to find.
+_rlf() { CCTRL_CODEX_TITLE_POLL_TIMEOUT=0 TMUX_FAKE_PANE_ID=%9 _p2 start -d --agent "$RLF_AGENT" "$@"; }
 _rlf_facts() { jq -r '[.profile // "-", .requested_model // "-"] | join(" ")' "$RLF_REC"; }
 _rlf_shape() { # the launch facts of a record, without its history
     jq -cS '{profile,profile_source,auth_backend,requested_model,profile_file,claude_config_dir,launch_command,mcp_mode,peer,cwd,target,target_kind,display_label,role,orch_kind,succeeds,purpose,label_names_known, has:[has("profile"),has("mcp_mode")]}' "$RLF_REC"
@@ -2227,7 +2228,7 @@ _rlf_snap_env() {
         CCTRL_SNAPSHOT_CATALOGUE_FILE="$RLF_DIR/catalogue.json" CCTRL_SNAPSHOT_PROCESS_FILE="$RLF_DIR/process.json" \
         CCTRL_RESTORE_CATALOGUE_FILE="$RLF_DIR/catalogue.json" CCTRL_RESTORE_PROCESS_FILE="$RLF_DIR/process.json" CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$RLF_DIR/codex.json" \
         CCTRL_FAKE_MEM_FREE_PCT=80 CCTRL_FAKE_SWAP_MB=0 CCTRL_FAKE_LOAD1=1 CCTRL_FAKE_COMPRESSED_PCT=1 CCTRL_FAKE_SWAPINS=0 CCTRL_RESTORE_GATE_SAMPLE=0 \
-        CCTRL_RESTORE_WAVE_PAUSE=0 TMUX_FAKE_PANE_ID=%9 _p2 "$@"
+        CCTRL_RESTORE_WAVE_PAUSE=0 CCTRL_CODEX_TITLE_POLL_TIMEOUT=0 TMUX_FAKE_PANE_ID=%9 _p2 "$@"
 }
 _rlf_snapshot() { # [directory]
     printf '[]\n' > "$RLF_DIR/sessions.json"
@@ -2406,6 +2407,145 @@ test_promoted_relaunch_updates_the_launch_command_too() {
     rm -f "$rec2"
     [[ "$(_rlf_shape)" == "$before" ]] || fail "an older launch replaced the newer one: $before -> $(_rlf_shape)"
     echo "ok: a relaunch that learns its conversation later records its whole launch"
+}
+
+_rlf_failing_health() { # args: shell code run while the failing launch waits for its agent
+    if [[ -L "$RF_COPY/lib" ]]; then rm -f "$RF_COPY/lib"; mkdir "$RF_COPY/lib"; fi
+    ln -sf "$ROOT"/lib/*.py "$RF_COPY/lib/"
+    printf '_health_check_run() {\n%s\nreturn 1\n}\n' "$1" > "$RF_COPY/lib/health-check.sh"
+}
+
+test_restore_keeps_codex_sandbox_and_approval() {
+    local out form want
+    _rlf_setup rlfsb codex
+    while IFS='|' read -r form want; do
+        # shellcheck disable=SC2086
+        out="$(_rlf -r "$RLF_ID" $form "$RF_PROJ")"
+        [[ -n "$(_rf_session "$out")" ]] || fail "launch with $form failed: $out"
+        [[ "$(_rlf_flags | jq -r '[.sandbox // "-", .ask_for_approval // "-"] | join(" ")')" == "$want" ]] \
+            || fail "after a launch with $form a restore would use: $(_rlf_flags)"
+    done <<'FORMS'
+-s read-only|read-only -
+-sread-only -a untrusted|read-only untrusted
+--sandbox=workspace-write --ask-for-approval=on-request|workspace-write on-request
+--yolo -s read-only|read-only -
+--yolo|- -
+-a never -s read-only|read-only never
+FORMS
+    _rlf_snapshot
+    out="$(_rlf_restored)"
+    assert_contains "$out" "--sandbox read-only"
+    assert_contains "$out" "--ask-for-approval never"
+    # A setting the restore cannot replay: the strict one, and it says so.
+    out="$(_rlf -r "$RLF_ID" -a never --config=sandbox_workspace_write.network_access=false "$RF_PROJ")"
+    _rlf_snapshot
+    out="$(_rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || fail "restore failed: $out"
+    assert_contains "$out" "-c sandbox_workspace_write.network_access"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--sandbox read-only"
+    echo "ok: a restore starts Codex with the recorded sandbox and approval, never with --yolo instead"
+}
+
+test_replay_keeps_claude_permission_mode() {
+    _rlf_setup rlfpm
+    local out s
+    out="$(_rlf -r "$RLF_ID" --permission-mode=plan --permission-mode acceptEdits "$RF_PROJ")"
+    _rlf_snapshot
+    out="$(_rlf_restored)"
+    assert_contains "$out" "--permission-mode=plan"
+    out="$(_rlf -r "$RLF_ID" '--disallowedTools=Bash' "$RF_PROJ")"
+    s="$(_rf_session "$out")"
+    _rlf_snapshot
+    out="$(_rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || fail "restore failed: $out"
+    assert_contains "$out" "--disallowedTools"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--permission-mode=plan"
+    # A realign reads the same flags, from the record as it was launched.
+    out="$(_rlf -r "$RLF_ID" '--disallowedTools=Bash' "$RF_PROJ")"
+    s="$(_rf_session "$out")"
+    out="$(PATH="$TMPDIR:$PATH" TMUX_LOG="$RF_LOG" CCTRL_HOST_PREFIX=ms CCTRL_NO_MAIN=1 \
+        "$BASH" -c 'source "$0"; _session_realign_flags "$1" no-role' "$RF_COPY/cctrl" "$s" 2>&1 </dev/null)" || fail "realign flags: $out"
+    assert_contains "$out" "--permission-mode=plan"
+    assert_contains "$out" "--disallowedTools"
+    echo "ok: a restore and a realign never start Claude with more permissions than its last launch"
+}
+
+test_fork_leaves_the_forked_record_alone() {
+    _rlf_setup rlffork
+    local out sum form prov
+    sum="$(cksum < "$RLF_REC")"
+    for form in "-r $RLF_ID --fork-session" "--fork-session --resume=$RLF_ID"; do
+        # shellcheck disable=SC2086
+        out="$(_rlf $form --profile new --yolo --mcp minimal -n "my fork" "$RF_PROJ")"
+        [[ -n "$(_rf_session "$out")" ]] || fail "fork failed: $out"
+        [[ "$(cksum < "$RLF_REC")" == "$sum" ]] || fail "a fork ($form) wrote into the record of the conversation it forks: $(_rlf_shape)"
+        prov="$CCTRL_SESSION_METADATA_DIR/$(grep -l '"purpose": "my fork"' "$CCTRL_SESSION_METADATA_DIR"/launch-*.json | head -n 1 | sed 's|.*/||')"
+        [[ "$(jq -r '[.profile,.mcp_mode,.lineage.forked_from_id] | join("|")' "$prov")" == "new|minimal|$RLF_ID" ]] || fail "the fork has no record of its own: $(jq -c . "$prov")"
+        # Not even when the fork is taken for the conversation it started from.
+        if cctrl_source_eval '_task_record_promote_legacy "$1" "$2"' "$prov" "$RLF_ID" >/dev/null 2>&1; then fail "the fork was merged into the forked record"; fi
+        [[ "$(cksum < "$RLF_REC")" == "$sum" ]] || fail "promoting the fork changed the forked record"
+        out="$(cctrl_source_eval '_task_record_promote_legacy "$1" "$2"' "$prov" "conv-fork-${#form}")" || fail "the fork could not get its own id"
+        [[ "$(jq -r .profile "$out")" == new ]] || fail "fork record: $(jq -c . "$out")"
+        rm -f "$out"
+    done
+    echo "ok: a fork gets a record of its own and leaves the forked one byte-identical"
+}
+
+test_failed_launch_puts_back_only_its_own_writes() {
+    _rlf_setup rlfrace
+    local out before want
+    # Another launch of the conversation records itself while this one fails.
+    # It is the same command, so only the record of the launch tells them apart.
+    _rlf_failing_health 'CCTRL_NO_HEALTH_CHECK=1 "$SCRIPT_DIR/cctrl" start -d --agent claude -r '"$RLF_ID"' --profile new --model loser "'"$RF_PROJ"'" >/dev/null 2>&1 </dev/null'
+    out="$(CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --profile new --model loser "$RF_PROJ" || true)"
+    assert_contains "$out" "did not start"
+    [[ "$(_rlf_facts)" == "new loser" ]] || fail "a failed launch overwrote the launch that runs: $(_rlf_facts)"
+    # The other launch records itself just before this one writes: that is what
+    # goes back, not what this launch saw when it began.
+    _rlf_failing_health ':'
+    mkdir -p "$RLF_DIR/bin"
+    cat > "$RLF_DIR/bin/jq" <<SHIM
+#!/bin/bash
+if [[ "\$*" == *"--arg launch_command "* && -e "$RLF_DIR/hook" ]]; then
+    rm -f "$RLF_DIR/hook"
+    CCTRL_NO_HEALTH_CHECK=1 "$RF_COPY/cctrl" start -d --agent claude -r "$RLF_ID" --profile old --model second "$RF_PROJ" >/dev/null 2>&1 </dev/null
+fi
+exec "$(command -v jq)" "\$@"
+SHIM
+    chmod +x "$RLF_DIR/bin/jq"; cp "$RLF_DIR/bin/jq" "$TMPDIR/jq"; : > "$RLF_DIR/hook"
+    out="$(CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --profile new --model loser "$RF_PROJ" || true)"
+    rm -f "$TMPDIR/jq"
+    [[ ! -e "$RLF_DIR/hook" ]] || fail "the second launch did not run: $out"
+    assert_contains "$out" "did not start"
+    [[ "$(_rlf_facts)" == "old second" ]] || fail "the launch recorded just before was lost: $(_rlf_facts)"
+    # A label and a role given while the launch fails stay; the rest goes back.
+    before="$(_rlf_shape)"
+    _rlf_failing_health '_session_update_metadata_field "$1" purpose "renamed" "$launch_rec"; _session_update_metadata_field "$1" role worker "$launch_rec"; _session_update_metadata_field "$1" orch_kind "" "$launch_rec"'
+    out="$(CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --profile new --mcp minimal -n "label two" "$RF_PROJ" || true)"
+    want="$(jq -cS '.purpose="renamed" | .role="worker" | .orch_kind=null' <<< "$before")"
+    [[ "$(_rlf_shape)" == "$want" ]] || fail "a label or role given during the failed launch was lost: $want -> $(_rlf_shape)"
+    echo "ok: a failed launch takes back only what it wrote itself"
+}
+
+test_failed_first_launch_keeps_a_record_another_launch_uses() {
+    _rlf_setup rlffirst
+    local id="conv-rlffirst-new" out rec f
+    mkdir "$RLF_DIR/fake"
+    for f in "$TMPDIR"/tmux*; do [[ ! -f "$f" ]] || cp "$f" "$RLF_DIR/fake/"; done  # other tests leave tmux* directories here
+    cat > "$TMPDIR/tmux" <<SHIM
+#!/bin/bash
+if [[ "\$*" == *new-session* && -e "$RLF_DIR/hook" ]]; then
+    rm -f "$RLF_DIR/hook"
+    "$RF_COPY/cctrl" start -d --agent claude -r "$id" --profile new "$RF_PROJ" >/dev/null 2>&1 </dev/null
+    exit 1
+fi
+exec "$RLF_DIR/fake/tmux" "\$@"
+SHIM
+    : > "$RLF_DIR/hook"
+    out="$(_rlf -r "$id" --profile old "$RF_PROJ" || true)"
+    cp "$RLF_DIR/fake/tmux" "$TMPDIR/tmux"
+    assert_contains "$out" "could not start tmux session"
+    rec="$(_lrec_file "$id" || true)"
+    [[ -f "$rec" && "$(jq -r .profile "$rec")" == new ]] || fail "the failed launch removed the record of the one that runs: $out"
+    echo "ok: a failed first launch keeps the record once another launch uses it"
 }
 
 _d10b_fixture() {

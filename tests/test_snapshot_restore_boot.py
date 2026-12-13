@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import no_real_tmux  # noqa: E402,F401  side effect: no real tmux is reachable when this file is run directly
 
+sys.path.insert(0, str(ROOT / "lib"))
+import snapshot_restore as restore  # noqa: E402
+
 LIB = ROOT / "lib" / "snapshot_restore.py"
 HOST = "0123456789abcdef0123456789abcdef"
 NOW = "2026-11-01T12:00:00Z"
@@ -538,6 +541,88 @@ class LaunchFlagsOwnerTests(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout), self.B, done.stderr)
         done = fx.run("launch-flags", "--metadata-dir", str(meta), "--name", self.NAME)
         self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {}))
+
+
+class ReplayedAccessTests(unittest.TestCase):
+    """A restore never starts an agent with more permissions than its last launch."""
+
+    def flags(self, agent, args, **record):
+        return restore.record_flags({"agent": agent, "launch_command": f"cd /tmp/x && A=b /x/cctrl start --foreground --name T {args}", **record})
+
+    def access(self, agent, args):
+        flags = self.flags(agent, args)
+        keys = ("sandbox", "ask_for_approval") if agent == "codex" else ("permission_mode", "permission_mode_inline")
+        return tuple(flags.get(k) for k in keys) + ("access_note" in flags,)
+
+    def test_codex(self):
+        for args, want in (
+            ("", (None, None, False)),
+            ("--yolo", (None, None, False)),
+            ("-s read-only", ("read-only", None, False)),
+            ("-sread-only -anever", ("read-only", "never", False)),
+            ("-s=read-only -a=untrusted", ("read-only", "untrusted", False)),
+            ("--sandbox read-only --ask-for-approval on-request", ("read-only", "on-request", False)),
+            ("--sandbox=workspace-write --ask-for-approval=never", ("workspace-write", "never", False)),
+            ("--yolo -s read-only", ("read-only", None, False)),
+            ("-s read-only --dangerously-bypass-approvals-and-sandbox", ("read-only", None, False)),
+            ("--full-auto", ("workspace-write", "on-request", False)),
+            ("-s danger-full-access --full-auto", ("workspace-write", "on-request", False)),
+            # Codex reads these from -c; a flag wins over them.
+            ("-a never -c 'sandbox_mode=\"read-only\"'", ("read-only", "never", False)),
+            ("-c approval_policy=untrusted -csandbox_mode=read-only", ("read-only", "untrusted", False)),
+            ("-s workspace-write --config=sandbox_mode=read-only", ("workspace-write", None, False)),
+            ("-c model_reasoning_effort=high", (None, None, False)),
+            # Not replayable: the strictest setting, and a note.
+            ("-a never -c sandbox_workspace_write.network_access=false", ("read-only", "never", True)),
+            ("-a never -p locked", ("read-only", "never", True)),
+            ("--sandbox=", ("read-only", "untrusted", True)),
+            ("-c 'sandbox_mode=[1]'", ("read-only", "untrusted", True)),
+            ("--yolo -p locked", (None, None, False)),
+            # Values and prompt words are not flags.
+            ("-s read-only -m '-s danger-full-access'", ("read-only", None, False)),
+            ("-s read-only -m --sandbox=danger-full-access", ("read-only", None, False)),
+            ("-s read-only --purpose --sandbox=danger-full-access", ("read-only", None, False)),
+            ("-s read-only -- -s danger-full-access", ("read-only", None, False)),
+            # What printf %q writes for a prompt with a newline and a quote.
+            ("-s read-only -m $'it\\'s\\nhere'", ("read-only", None, False)),
+            ("-m $'it\\'s\\nhere' -s read-only", ("read-only", None, False)),
+            ("-s read-only -m 'cut off", ("read-only", "untrusted", True)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.access("codex", args), want)
+
+    def test_claude(self):
+        for args, want in (
+            ("", (None, None, False)),
+            ("--yolo", (None, None, False)),
+            ("--permission-mode plan", ("plan", None, False)),
+            ("--permission-mode=plan", (None, "plan", False)),
+            # Claude takes the last one, and cctrl passes the inline form last.
+            ("--permission-mode=plan --permission-mode acceptEdits", (None, "plan", False)),
+            ("--yolo --permission-mode plan", ("plan", None, False)),
+            ("--dangerously-skip-permissions", (None, None, False)),
+            ("-c --permission-mode plan", ("plan", None, False)),
+            ("-p --permission-mode plan", ("plan", None, False)),
+            ("--allowedTools=Bash", (None, None, False)),
+            ("--disallowedTools=Bash", (None, "plan", True)),
+            ("--disallowed-tools Bash --permission-mode acceptEdits", (None, "plan", True)),
+            ("--settings /tmp/s.json", (None, "plan", True)),
+            ("--tools=Read --permission-mode plan", ("plan", None, False)),
+            ("--permission-mode=", (None, "plan", True)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.access("claude", args), want)
+
+    def test_bypass_is_not_replayed_next_to_the_strict_setting(self):
+        flags = self.flags("codex", "-s read-only --permission-mode=bypassPermissions -c sandbox_permissions=x")
+        self.assertEqual((flags["sandbox"], flags.get("permission_mode"), flags.get("permission_mode_inline")), ("read-only", None, None))
+
+    def test_flags_of_unknown_owner_keep_their_access_limits(self):
+        fx = Fixture(self)
+        fx.record("0-b", "conv-b", "TMUX--dup", "claude --model b")
+        saved = {"model": "x", "permission_mode": "plan", "sandbox": "read-only"}
+        _, doc = fx.plan([snap_task("conv-a", "TMUX--dup", launch_flags=saved)], [claim("conv-a", "TMUX--dup")], records=True)
+        self.assertEqual(doc["rows"][0]["launch_flags"], {"permission_mode": "plan"})
 
 
 class PaneReceiptTests(unittest.TestCase):

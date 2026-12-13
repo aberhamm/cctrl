@@ -5064,13 +5064,24 @@ for field, value in updates.items():
     if field == "registered_by_cctrl" and record.get(field) is True and value is not True:
         print("registered_by_cctrl cannot be downgraded", file=sys.stderr); raise SystemExit(2)
     record[field] = value
-# A failed relaunch puts the previous launch facts back, and takes out the ones
-# an older record did not have.
-for field in payload.get("unset") or []:
-    if field in {"profile", "profile_source", "auth_backend", "requested_model", "claude_config_dir", "profile_file",
-                 "launch_command", "mcp_mode", "peer", "cwd", "target_kind", "target", "display_label",
-                 "role", "orch_kind", "succeeds", "purpose"}:
-        record.pop(field, None)
+# A failed launch takes its facts out again (`launch_undo`, see _launch_undo_note):
+# nothing when another launch has recorded itself since, and otherwise only the
+# groups of fields that all still hold what the failed launch wrote.
+undo = payload.get("launch_undo")
+if undo is not None:
+    if cursor_value is None or not isinstance(undo, dict):
+        print("launch_undo needs an object and a sequence", file=sys.stderr); raise SystemExit(2)
+    launches = [e for e in record.get("ownership_evidence") or [] if isinstance(e, dict) and e.get("source") == "cctrl-launch"]
+    if any(e not in undo["launches"] for e in launches):
+        emit("superseded", original)
+    for group in (("profile", "profile_source", "auth_backend", "requested_model", "claude_config_dir", "profile_file",
+                   "launch_command", "mcp_mode"),
+                  ("cwd", "target_kind", "target", "display_label"), ("role", "orch_kind"), ("succeeds",), ("peer",), ("purpose",)):
+        if any(record.get(f) != undo["after"].get(f) for f in group):
+            continue
+        for f in group:
+            if f in undo["before"]: record[f] = undo["before"][f]
+            else: record.pop(f, None)
 
 if lifecycle_observation is not None:
     lifecycle_observations = list(record.get("lifecycle_observations") or [])
@@ -5156,6 +5167,9 @@ _task_registry_apply_event() {
                     rc=76
                 else
                     mv "$output_file" "$record_file" || rc=1
+                    if (( rc == 0 )) && [[ -n "${_TASK_UNDO_FILE:-}" ]]; then
+                        _launch_undo_note "$input_file" "$record_file" "$_TASK_UNDO_FILE" || : > "$_TASK_UNDO_FILE"
+                    fi
                 fi
             fi
         fi
@@ -5252,6 +5266,11 @@ PYRECEIPT
         echo "Stable provider task identity is required before metadata mutation." >&2
         return 1
     }
+    if [[ "$source" != "$SESSION_METADATA_DIR"/task-*.json \
+          && "$(jq -r '.lineage.forked_from_id? // empty' <<< "$normalized")" == "$provider_task_id" ]]; then
+        echo "Refusing to merge a fork into the conversation it started from ($provider_task_id)." >&2
+        return 1
+    fi
     if [[ "$source" == "$SESSION_METADATA_DIR"/task-*.json ]]; then
         local existing_source_id
         existing_source_id="$(jq -r '.provider_task_id // empty' "$source" 2>/dev/null || true)"
@@ -5430,33 +5449,84 @@ _session_update_metadata_field() {
          host_id:$host,source:"cctrl-metadata",source_instance_id:$instance,
          source_sequence:$sequence,source_cursor:null,expected_record_digest:null,observed_at:$observed,
          payload:({authority_class:"authoritative"} + (
-            if $field == "_launch_facts" then ($value | fromjson)
+            if $field == "_launch_undo" then {launch_undo:($value | fromjson)}
             else {set:(if $field == "_terminal_anchor_receipt" then ($value | fromjson) else {($field):(if $value == "" then null else $value end)} end)} end))}
     ' > "$event_file" || { rm -f "$event_file"; return 1; }
     result="$(_task_registry_apply_event "$record_key" "$event_file")" || { rm -f "$event_file"; return 1; }
     rm -f "$event_file"
-    [[ "$(jq -r '.status' <<< "$result")" == "applied" ]]
+    case "$(jq -r '.status' <<< "$result")" in
+        applied) return 0 ;;
+        superseded) return 3 ;;
+        *) return 1 ;;
+    esac
 }
 
-# What a launch changes in the record of a conversation it resumes. Prints
-# {set:{...},unset:[...]}: applied as `_launch_facts` after a failed launch, it
-# puts the fields back as they were in RECORD_FILE.
-_launch_facts_saved() { # args: record_file
-    jq -c '. as $r | ["profile","profile_source","auth_backend","requested_model","claude_config_dir","profile_file",
-        "launch_command","mcp_mode","peer","cwd","target_kind","target","display_label","role","orch_kind","succeeds","purpose"]
-        | {set:(map(select(. as $f | $r | has($f)) | {key:., value:$r[.]}) | from_entries),
-           unset:map(select(. as $f | $r | has($f) | not))}' "$1" 2>/dev/null
+# What a launch wrote into the record of a conversation, so that a launch that
+# fails can take exactly that out again. _launch_undo_note runs inside the
+# record lock after each write of the launch (_task_registry_apply_event), so
+# UNDO_FILE holds what was really replaced, also when another launch wrote
+# just before:
+#   {created, launches:[cctrl-launch evidence after the launch was recorded],
+#    before:{field:value}, after:{field:value}}
+_launch_undo_note() { # args: record_before record_after undo_file
+    local out
+    out="$(jq -nc --slurpfile i "$1" --slurpfile o "$2" --slurpfile u "$3" '
+        ["profile","profile_source","auth_backend","requested_model","claude_config_dir","profile_file",
+         "launch_command","mcp_mode","peer","cwd","target_kind","target","display_label","role","orch_kind","succeeds","purpose"] as $fields
+        | def facts: . as $r | reduce $fields[] as $f ({}; if ($r | type == "object" and has($f)) then .[$f] = $r[$f] else . end);
+          ($i[0] | facts) as $old | ($o[0] | facts) as $new
+        | if ($u | length) == 0 then
+            {created:($i[0] == null), launches:[$o[0].ownership_evidence[]? | select(.source == "cctrl-launch")], before:$old, after:$new}
+          else reduce $fields[] as $f ($u[0];
+            if $old[$f] == $new[$f] then .
+            else (if .after[$f] == $old[$f] then . elif ($old | has($f)) then .before[$f] = $old[$f] else del(.before[$f]) end)
+                 | .after[$f] = $new[$f] end)
+          end' 2>/dev/null)" && [[ -n "$out" ]] && printf '%s\n' "$out" > "$3"
 }
 
-_launch_facts_put_back() { # args: session record_file saved launch_command
+_launch_recorded() { # args: command... -> runs a record write of a launch and adds it to _LAUNCH_UNDO
+    # A plain local, seen by the functions below and not by any program they run.
+    local undo_file rc=0 _TASK_UNDO_FILE=""
+    _cctrl_data_mkdir "$SESSION_METADATA_DIR" 700 || return 1
+    undo_file="$(mktemp "$SESSION_METADATA_DIR/.launch-undo.XXXXXX")" || return 1
+    [[ -z "${_LAUNCH_UNDO:-}" ]] || printf '%s\n' "$_LAUNCH_UNDO" > "$undo_file"
+    _TASK_UNDO_FILE="$undo_file"
+    "$@" || rc=$?
+    _LAUNCH_UNDO="$(cat "$undo_file" 2>/dev/null || true)"
+    rm -f "$undo_file"
+    return "$rc"
+}
+
+_launch_facts_put_back() { # args: session record_file [remove-created]; uses _LAUNCH_UNDO
     # A launch that failed did not change what the conversation last ran with.
-    # Nothing is put back when a later launch has written the record since.
-    local session_name="$1" file="$2" saved="$3" command="$4"
-    [[ -n "$saved" && -f "$file" ]] || return 0
-    jq -e --arg c "$command" '.launch_command == $c' "$file" >/dev/null 2>&1 || return 0
-    _session_update_metadata_field "$session_name" _launch_facts "$saved" "$file" 2>/dev/null \
-        || echo -e "${YELLOW}cctrl: the launch failed, but its settings could not be taken out of the record $file.${RESET}" >&2
+    # rc 3: another launch has recorded itself since, so nothing was changed.
+    # A record this launch created has no earlier facts: it stays as it is, or
+    # is removed when the caller asks for that.
+    # Limit: a launcher that is killed, or the host going down, between the
+    # record write and the tmux start leaves the new facts in the record.
+    local session_name="$1" file="$2" rc=0
+    [[ -n "${_LAUNCH_UNDO:-}" && -f "$file" ]] || return 0
+    if [[ "$(jq -r .created <<< "$_LAUNCH_UNDO" 2>/dev/null)" == true ]]; then
+        [[ "${3:-}" == remove-created ]] || return 0
+        _launch_created_record_remove "$file" || rc=$?
+    else
+        _session_update_metadata_field "$session_name" _launch_undo "$_LAUNCH_UNDO" "$file" 2>/dev/null || rc=$?
+    fi
+    if (( rc != 0 && rc != 3 )); then
+        echo -e "${YELLOW}cctrl: the launch failed, but its settings could not be taken out of the record $file.${RESET}" >&2
+    fi
+    return "$rc"
 }
+
+_launch_created_record_remove() ( # args: record_file; check and delete inside the record lock
+    key="${1##*/}"; key="${key%.json}"
+    _task_registry_lock_acquire "$key" || exit 1
+    trap '_task_registry_lock_release "$TASK_REGISTRY_LOCK_FILE" "$TASK_REGISTRY_LOCK_TOKEN"' EXIT
+    [[ -f "$1" && ! -L "$1" ]] || exit 0
+    others="$(jq --argjson u "$_LAUNCH_UNDO" '[.ownership_evidence[]? | select(.source == "cctrl-launch") | select(. as $e | $u.launches | index([$e]) | not)] | length' "$1" 2>/dev/null)" || exit 1
+    [[ "$others" == 0 ]] || exit 3
+    rm -f "$1"
+)
 
 _task_record_transition() {
     local session_name="$1" file
@@ -5672,6 +5742,11 @@ _session_write_metadata() {
     # Plan 100: role (orchestrator|worker), orch_kind (fleet|repo|empty), and
     # the optional succeeds label. Empty stores null; a pre-plan record has none.
     local role="${19:-}" orch_kind="${20:-}" succeeds="${21:-}" resuming="${22:-}"
+    # A fork names the conversation it starts from. The launch nonce tells two
+    # launches of one conversation apart that are otherwise identical. Evidence is
+    # ordered by its JSON text, so the nonce key must sort after source_instance:
+    # readers of the last launch rely on that order within one second.
+    local mcp_mode="${23:-inherit}" fork_of="${24:-}" launch_nonce=""
     _cctrl_data_mkdir "$SESSION_METADATA_DIR" 700 || return 1
     # Plan 100 D11: a fresh launch knows the label it launched with. A resumed
     # launch (conversation id given) never seeds the set from the purpose alone:
@@ -5700,6 +5775,7 @@ _session_write_metadata() {
     lifecycle_state="active"
     if [[ -n "$provider_task_id" ]]; then
         output_file="$(_task_record_file "$provider" "$host_id" "$provider_task_id")" || { rm -f "$tmp"; return 1; }
+        launch_nonce="$(openssl rand -hex 8 2>/dev/null || uuidgen 2>/dev/null || true)"
     else
         lifecycle_state="provisional"
         launch_id="${CCTRL_PENDING_LAUNCH_ID:-}"
@@ -5742,6 +5818,9 @@ _session_write_metadata() {
         --arg orch_kind "$orch_kind" \
         --arg succeeds "$succeeds" \
         --arg names_known "$names_known" \
+        --arg mcp_mode "$mcp_mode" \
+        --arg fork_of "$fork_of" \
+        --arg nonce "$launch_nonce" \
         '{
             schema_version: $schema_version,
             provider: $provider,
@@ -5756,7 +5835,7 @@ _session_write_metadata() {
             restore_strategy: "tmux",
             last_observed_at: $created_at,
             lineage: {
-                forked_from_id: null,
+                forked_from_id: (if $fork_of == "" then null else $fork_of end),
                 parent_thread_id: null,
                 derived_root_id: null,
                 derived_root_basis: null
@@ -5771,7 +5850,7 @@ _session_write_metadata() {
                 observed_state: $lifecycle_state,
                 observed_at: $created_at,
                 reason: "cctrl launched the terminal writer"
-            }],
+            } + (if $nonce == "" then {} else {writer_launch: $nonce} end)],
             provisional_launch_id: (if $launch_id == "" then null else $launch_id end),
             name: $name,
             created_at: $created_at,
@@ -5804,7 +5883,7 @@ _session_write_metadata() {
             pane_started: null,
             wrapper_pid: null,
             cctrl_managed: true
-        }' > "$tmp" || { rm -f "$tmp"; return 1; }
+        } + (if $mcp_mode == "inherit" then {} else {mcp_mode: $mcp_mode} end)' > "$tmp" || { rm -f "$tmp"; return 1; }
     _task_record_normalize_json "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
     if [[ -n "$provider_task_id" ]]; then
         # Canonical schema-v2 creation and merge both cross the registry event
@@ -7229,6 +7308,20 @@ _launch_detached() {
         echo -e "${DIM}cctrl: a bare --resume cannot keep a recorded name; to resume a known session under its name use: cctrl start -r <id> (ids: cctrl session ls --json).${RESET}" >&2
     fi
 
+    # A fork is a new conversation: it must not touch the record of the one it
+    # starts from. From here on it is recorded like a launch without an id, and
+    # its own id is learned after the launch.
+    local fork_of="" _fork_arg
+    if [[ -n "$resume_id" ]]; then
+        for _fork_arg in "${passthrough[@]}"; do
+            [[ "$_fork_arg" != "--" ]] || break
+            if [[ "$_fork_arg" == --fork-session ]]; then
+                fork_of="$resume_id"; resume_id=""
+                break
+            fi
+        done
+    fi
+
     if ! command -v tmux &>/dev/null; then
         echo -e "${RED}tmux not found.${RESET} Install with: brew install tmux" >&2
         return 1
@@ -7601,11 +7694,11 @@ _launch_detached() {
     # second time. The record's own name and pane anchor can describe an
     # earlier execution (an older cctrl, a failed receipt), so look at every
     # live session (index or pane), not at the recorded name. Independent of CCTRL_RESUME_KEEP_NAME: it is a safety check.
-    if [[ -z "${_CCTRL_REPLAY:-}" && -n "$resume_id" && "$role_kind" != fleet ]]; then
+    if [[ -z "${_CCTRL_REPLAY:-}" && -n "$resume_id$fork_of" && "$role_kind" != fleet ]]; then
         local live_holder=""
-        if live_holder="$(_launch_resume_live_holder "$detach_agent" "$resume_id")"; then
+        if live_holder="$(_launch_resume_live_holder "$detach_agent" "$resume_id$fork_of")"; then
             [[ -n "$fleet_lock_runtime" ]] && _fleet_lock_release "$fleet_lock_runtime"
-            echo -e "${RED}Refusing to launch: conversation $resume_id is already live in $live_holder. Attach: cctrl session attach $live_holder${RESET}" >&2
+            echo -e "${RED}Refusing to launch: conversation $resume_id$fork_of is already live in $live_holder. Attach: cctrl session attach $live_holder${RESET}" >&2
             return 65
         fi
     fi
@@ -7731,11 +7824,9 @@ _launch_detached() {
     # D10b 3.5: remember what this call is about to overwrite, so a failed
     # new-session below only ever undoes what THIS call wrote. A resume merges
     # into the conversation's canonical task-*.json and repoints the index.
-    local _prev_index_ref="" _rec_preexisted=false _prev_facts=""
+    local _prev_index_ref=""
     CCTRL_LAST_LAUNCH_RECORD=""
     if [[ -n "$resume_id" ]]; then
-        _launch_resume_record_file "$detach_agent" "$resume_id" >/dev/null && _rec_preexisted=true
-        [[ -n "$resume_rec" ]] && _prev_facts="$(_launch_facts_saved "$resume_rec" || true)"
         # A replay passes the recorded profile as a flag; where it came from
         # originally stays recorded.
         if [[ -n "${_CCTRL_REPLAY:-}" && -n "$resume_rec" ]]; then
@@ -7745,9 +7836,10 @@ _launch_detached() {
         fi
         _prev_index_ref="$(head -1 "$(_session_record_index_file "$session_name" 2>/dev/null)" 2>/dev/null || true)"
     fi
-    if ! _session_write_metadata "$session_name" "$metadata_cwd" "$target_kind" "$metadata_target" "$display_label" "$final_purpose" "$initial_prompt" "$shell_cmd" "$peer_name" "$detach_agent" "$resume_id" "" \
+    local _LAUNCH_UNDO=""
+    if ! _launch_recorded _session_write_metadata "$session_name" "$metadata_cwd" "$target_kind" "$metadata_target" "$display_label" "$final_purpose" "$initial_prompt" "$shell_cmd" "$peer_name" "$detach_agent" "$resume_id" "" \
         "$resolved_profile" "$resolved_profile_source" "$resolved_auth_backend" "$resolved_requested_model" "$resolved_claude_config_dir" "$resolved_profile_file" \
-        "${ROLE_RESOLVED:-worker}" "$ORCH_KIND_RESOLVED" "$succeeds_flag" "$resuming" 2>/dev/null; then
+        "${ROLE_RESOLVED:-worker}" "$ORCH_KIND_RESOLVED" "$succeeds_flag" "$resuming" "$mcp_mode" "$fork_of" 2>/dev/null; then
         echo -e "${YELLOW}⚠  Could not write session metadata.${RESET}" >&2
         echo -e "${DIM}   Path: $(_session_metadata_file "$session_name")${RESET}" >&2
         if [[ -n "$peer_name" ]]; then
@@ -7763,8 +7855,6 @@ _launch_detached() {
     # launch's record is found by name (a hook can promote it at any moment).
     local launch_rec=""
     [[ -n "$resume_id" ]] && launch_rec="${CCTRL_LAST_LAUNCH_RECORD:-$resume_rec}"
-    [[ "$mcp_mode" == inherit || ( -n "$resume_id" && -z "$launch_rec" ) ]] \
-        || _session_update_metadata_field "$session_name" mcp_mode "$mcp_mode" "$launch_rec" 2>/dev/null || true
     # The caller's umask, not cctrl's 077, for the session: if no server is
     # running, this call starts one, and every pane inherits the server's.
     local _new_session_rc=0
@@ -7775,13 +7865,17 @@ _launch_detached() {
         # D10b 3.5: remove only a provisional launch-*.json this call wrote.
         # A resume's canonical task-*.json holds the conversation's role,
         # history and evidence: it is never deleted here (R5).
-        local _failed_rec="${CCTRL_LAST_LAUNCH_RECORD:-}"
+        # A record that another launch has written since stays as it is, and so
+        # does the name it uses.
+        local _failed_rec="${CCTRL_LAST_LAUNCH_RECORD:-}" _undone=0
         case "${_failed_rec##*/}" in
             launch-*.json) rm -f "$_failed_rec" 2>/dev/null || true ;;
             task-*.json)
-                if [[ "$_rec_preexisted" == true ]]; then
+                _launch_facts_put_back "$session_name" "$_failed_rec" remove-created || _undone=$?
+                if [[ "$_undone" == 3 ]]; then
+                    echo -e "${YELLOW}cctrl: could not start tmux session $session_name; another launch of ${resume_id:-this conversation} has recorded itself since, so its record was left as it is.${RESET}" >&2
+                elif [[ -e "$_failed_rec" ]]; then
                     # The conversation's own record is never deleted here (R5).
-                    _launch_facts_put_back "$session_name" "$_failed_rec" "$_prev_facts" "$shell_cmd"
                     echo -e "${YELLOW}cctrl: could not start tmux session $session_name (not live); the record of ${resume_id:-this conversation} was kept, not deleted.${RESET}" >&2
                     if [[ -n "$_prev_index_ref" && -f "$SESSION_METADATA_DIR/$_prev_index_ref" ]]; then
                         _session_record_index_update "$session_name" "$SESSION_METADATA_DIR/$_prev_index_ref" 2>/dev/null || true
@@ -7806,7 +7900,6 @@ _launch_detached() {
                             rm -f "$_idx_file" 2>/dev/null || true
                         fi
                     fi
-                    rm -f "$_failed_rec" 2>/dev/null || true
                     echo -e "${YELLOW}cctrl: could not start tmux session $session_name; the new record of ${resume_id:-this conversation} was removed.${RESET}" >&2
                 fi
                 ;;
@@ -7823,7 +7916,7 @@ _launch_detached() {
     # Write by conversation, not by tmux name: the record keeps its first name,
     # so this session's name can find another conversation's record.
     if [[ -n "$resume_rec" && -z "${_CCTRL_REPLAY:-}" && -n "$final_purpose" && "$final_purpose" != "$recorded_purpose" ]]; then
-        _session_update_metadata_field "$session_name" purpose "$final_purpose" "$resume_rec" 2>/dev/null || true
+        _launch_recorded _session_update_metadata_field "$session_name" purpose "$final_purpose" "$resume_rec" 2>/dev/null || true
     fi
     # Display hints only -- metadata (just written above) stays authoritative;
     # tmux options are restorable, mutable state a user or another tool could
@@ -7867,7 +7960,7 @@ _launch_detached() {
                 source "$SCRIPT_DIR/lib/health-check.sh"
             fi
             if ! _health_check_run "$session_name" "$detach_agent" "$health_check_timeout"; then
-                _launch_facts_put_back "$session_name" "$launch_rec" "$_prev_facts" "$shell_cmd"
+                _launch_facts_put_back "$session_name" "$launch_rec" || true
                 echo -e "${RED}Detached session $session_name did not start: the agent exited during startup.${RESET}" >&2
                 return 1
             fi
@@ -7902,7 +7995,8 @@ _launch_detached() {
                 sleep "$_poll_interval"
                 _elapsed=$((_elapsed + _poll_interval))
                 _sid="$(_session_id "$session_name" 2>/dev/null)"
-                if [[ -n "$_sid" ]]; then
+                # A fork can still show the id it started from: wait for its own.
+                if [[ -n "$_sid" && "$_sid" != "$fork_of" ]]; then
                     local _tpath
                     _tpath="$(_session_transcript_path "$session_name" 2>/dev/null)"
                     # Guard: verify the record still belongs to this launch
@@ -20690,10 +20784,14 @@ _session_realign_flags() {
     # failure here must never block the realign itself.
     # The flags are those of the conversation running in the session, never of
     # another one recorded under its name (without a record: none).
-    local old_name="$1" out='{}' profile role role_info role_kind role_src rec
+    local old_name="$1" out='{}' profile role role_info role_kind role_src rec note
     rec="$(_session_live_record_file "$old_name" || true)"
     if [[ -n "$rec" ]]; then
-        out="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" launch-flags --record "$rec" 2>/dev/null)" || return 0
+        # Flags that cannot be read never mean more access than before.
+        out="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" launch-flags --record "$rec" 2>/dev/null)" \
+            || out='{"permission_mode_inline":"plan","access_note":"the launch flags in its record could not be read; using the strict --permission-mode plan"}'
+        note="$(jq -r '.access_note // empty' <<< "$out" 2>/dev/null)"
+        [[ -z "$note" ]] || echo "Realigning $old_name with stricter access: $note" >&2
     fi
     profile="$(jq -r '.profile // empty' <<< "$out" 2>/dev/null)"
     # The caller kills the old tmux session before relaunching; a profile
@@ -20708,6 +20806,7 @@ _session_realign_flags() {
         (if .profile then ["--profile", .profile] else [] end)
         + (if .model then ["--model", .model] else [] end)
         + (if .permission_mode then ["--permission-mode", .permission_mode] else [] end)
+        + (if .permission_mode_inline then ["--permission-mode=" + .permission_mode_inline] else [] end)
         + (if .peer then ["--peer", .peer] else [] end)
         + (if .no_bridge == true then ["--no-bridge"] else [] end)
         + (if (.mcp_mode == "none" or .mcp_mode == "minimal") then ["--mcp", .mcp_mode] else [] end)
@@ -22226,6 +22325,9 @@ _restore_do_row() {
             model) launch_argv+=(--model "$value") ;;
             profile) launch_argv+=(--profile "$value") ;;
             permission_mode) launch_argv+=(--permission-mode "$value") ;;
+            # Claude's own form: it also wins over a permission mode in the profile.
+            permission_mode_inline) launch_argv+=("--permission-mode=$value") ;;
+            access_note) echo "Restoring ${recorded:-$resume} with stricter access: $value" >&2 ;;
             sandbox) launch_argv+=(--sandbox "$value") ;;
             ask_for_approval) launch_argv+=(--ask-for-approval "$value") ;;
             peer) launch_argv+=(--peer "$value") ;;

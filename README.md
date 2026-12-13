@@ -1162,7 +1162,28 @@ the earlier launch, and that is what is recorded. Pass `--profile` again to stay
 on a profile that is not your default. The peer name changes only when a launch
 gives `--peer`; the label and role keep their own rules. A resume that is
 refused, that tmux cannot start, or whose agent exits during startup leaves all
-of these as they were.
+of these as they were: it takes back only what it wrote itself, and nothing once
+another launch of the conversation has recorded itself. Two limits: a launcher
+that is killed after it wrote the record and before tmux starts leaves its
+settings there, and when two launches of one conversation overlap and both fail,
+the record can end with the settings of the first of them.
+
+**A replay never starts with more permissions than the last launch had.** Codex
+sandbox and approval are read in every form (`-s X`, `-sX`, `--sandbox=X`,
+`-a X`, `--ask-for-approval X`, `--full-auto`, `-c sandbox_mode=X`,
+`-c approval_policy=X`); next to `--yolo`, or when two values are given, the
+stricter one is replayed. Claude's `--permission-mode` is read in both forms.
+When the last launch had a limit that a replay cannot repeat (Codex
+`-c sandbox_workspace_write.*` or `-p NAME`, Claude `--disallowedTools`,
+`--tools` or `--settings`, an unreadable launch command), `session restore` uses
+`--sandbox read-only` (with the given approval policy, else `untrusted`) or
+`--permission-mode plan` and says so on stderr; `session doctor --fix` does the
+same for Claude.
+
+**A fork is a new conversation.** `cctrl start -d -r <id> --fork-session` gets a
+record of its own, with `<id>` in `lineage.forked_from_id`, and leaves the record
+of `<id>` unchanged. It takes neither the label, the role nor the tmux name
+recorded there; pass `-n` and `--role` if you want them.
 
 Several open records can claim one tmux name that is not live (a resume leaves
 its predecessor open). `session snapshot` now settles that when the evidence is

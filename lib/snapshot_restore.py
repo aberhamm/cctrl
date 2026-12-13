@@ -268,43 +268,189 @@ def replay_flags(row: dict[str, Any], metadata_dir: str | None, host_id: str) ->
     if not saved or row.get("launch_flags_own") is True:
         return saved, None
     if any(_claims_name(r, name) for r in launch_records(metadata_dir)):
-        return {}, "the snapshot's launch flags may be another conversation's, and this one has no launch record; they are not used"
+        # Access limits are kept: the row must not start with more permissions
+        # than the snapshot says only because their origin is not certain.
+        limits = ("sandbox", "ask_for_approval") if provider == "codex" else ("permission_mode", "permission_mode_inline")
+        kept = {k: saved[k] for k in (*limits, "access_note") if k in saved}
+        return kept, ("the snapshot's launch flags may be another conversation's, and this one has no launch record; "
+                      + ("only the access limits are kept, the rest is not used" if kept else "they are not used"))
     return saved, None
+
+
+# One shell word part: an escaped character, '...', "...", or $'...' (group 1),
+# which printf %q writes for a value with a newline and shlex does not know.
+_SHELL_PART = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\$'((?:[^'\\]|\\.)*)'""", re.S)
+
+
+def split_launch_command(command: str) -> list[str] | None:
+    """The words of a recorded launch command, None when it cannot be split.
+    Escapes inside $'...' stay as written: no launch flag needs them."""
+    try:
+        return shlex.split(_SHELL_PART.sub(lambda m: m[0] if m[1] is None else shlex.quote(m[1]), command))
+    except ValueError:
+        return None
+
+
+PLAIN_FLAGS = {"--model": "model", "--profile": "profile", "--peer": "peer", "--agent": "agent"}
+# Options whose value is text, a path or a name. The value is skipped, so a
+# prompt or label that looks like a flag is not read as one.
+VALUE_OPTIONS = {
+    "-m", "--message", "--prompt", "--purpose", "-n", "--name", "--role", "--orch-kind", "--succeeds", "--mcp",
+    "--health-check-timeout", "--remote", "--remote-auth-token-env", "--add-dir", "--system-prompt",
+    "--append-system-prompt",
+}
+CODEX_VALUE_OPTIONS = {"-C", "--cd", "-i", "--image", "--enable", "--disable"}
+# From strict to wide. The first one is what a restore uses when it cannot tell.
+SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+APPROVALS = ("untrusted", "on-request", "on-failure", "never")
+# Claude options that limit what the agent may do and that a restore does not repeat.
+CLAUDE_LIMITS = ("--disallowedTools", "--disallowed-tools", "--tools", "--settings", "--setting-sources")
+
+
+def _strictest(values: list[str], order: tuple[str, ...]) -> str | None:
+    """The value to replay, None when it cannot be told."""
+    if not values or not all(values):
+        return None
+    if len(set(values)) == 1:
+        return values[0]  # also one this version does not know: the agent judges it
+    return min(values, key=order.index) if set(values) <= set(order) else None
+
+
+def _codex_access(args: list[str], has_profile: bool) -> dict[str, Any]:
+    """Sandbox and approval of a Codex launch, never wider than it had.
+
+    cctrl starts Codex with --yolo unless a sandbox or approval flag is given,
+    so no key here means full access. A setting that cannot be repeated gives
+    the strict one and an `access_note`."""
+    given: dict[str, list[str]] = {"sandbox": [], "approval": []}
+    config: dict[str, list[str]] = {"sandbox": [], "approval": []}
+    unclear: list[str] = []
+    forms = (("--sandbox", "sandbox"), ("-s", "sandbox"), ("--ask-for-approval", "approval"), ("-a", "approval"))
+    index = 0
+    while index < len(args):
+        token, index = args[index], index + 1
+        if token in VALUE_OPTIONS or token in CODEX_VALUE_OPTIONS or token in PLAIN_FLAGS:
+            index += 1
+            continue
+        if token == "--full-auto":
+            given["sandbox"].append("workspace-write")
+            given["approval"].append("on-request")
+            continue
+        matched = False
+        for option, kind in forms:
+            if token == option:
+                given[kind].append(args[index] if index < len(args) else "")
+                index += 1
+            elif token.startswith(option + "="):
+                given[kind].append(token[len(option) + 1:])
+            elif len(option) == 2 and token.startswith(option):
+                given[kind].append(token[2:])
+            else:
+                continue
+            matched = True
+            break
+        if matched:
+            continue
+        if token == "-p" or (token.startswith("-p") and not token.startswith("--")):
+            unclear.append("-p (a Codex config profile)")
+            index += token == "-p"
+            continue
+        if token in ("-c", "--config"):
+            setting = args[index] if index < len(args) else ""
+            index += 1
+        elif token.startswith("--config="):
+            setting = token[len("--config="):]
+        elif token.startswith("-c") and not token.startswith("--"):
+            setting = token[2:].removeprefix("=")
+        else:
+            continue
+        key, _, value = setting.partition("=")
+        key, value = key.strip(), value.strip()
+        if key in ("sandbox_mode", "approval_policy"):
+            plain = re.fullmatch(r"""(["']?)([a-z-]+)\1""", value)
+            config["sandbox" if key == "sandbox_mode" else "approval"].append(plain[2] if plain else "")
+        elif re.search(r"sandbox|approv|permission|^profile", key):
+            unclear.append(f"-c {key}")
+    result: dict[str, Any] = {}
+    for kind, order, key, name in (("sandbox", SANDBOXES, "sandbox", "--sandbox"), ("approval", APPROVALS, "ask_for_approval", "--ask-for-approval")):
+        values = given[kind] or config[kind]  # a flag wins over -c
+        value = _strictest(values, order)
+        if value:
+            result[key] = value
+        elif values:
+            unclear.append(f"a {name} value")
+    explicit = any(given.values()) or any(config.values()) or has_profile
+    if unclear and explicit:
+        result["sandbox"] = SANDBOXES[0]
+        result.setdefault("ask_for_approval", APPROVALS[0])
+        result["access_note"] = (f"its last launch used {', '.join(dict.fromkeys(unclear))}, which cannot be repeated; using the strict "
+                                 f"--sandbox {result['sandbox']} --ask-for-approval {result['ask_for_approval']} instead")
+    return result
+
+
+def _claude_access(args: list[str]) -> dict[str, Any]:
+    """Permission mode of a Claude launch, never wider than it had.
+
+    cctrl passes `--permission-mode=MODE` on after its own flag and after the
+    profile's, so that form wins and is replayed as such. No key means cctrl's
+    default, bypassPermissions."""
+    separate: str | None = None
+    inline: str | None = None
+    unclear: list[str] = []
+    index = 0
+    while index < len(args):
+        token, index = args[index], index + 1
+        if token in VALUE_OPTIONS or token in PLAIN_FLAGS:
+            index += 1
+        elif token == "--permission-mode":
+            separate = args[index] if index < len(args) else ""
+            index += 1
+        elif token.startswith("--permission-mode="):
+            inline = token.split("=", 1)[1]
+        elif token.split("=", 1)[0] in CLAUDE_LIMITS:
+            unclear.append(token.split("=", 1)[0])
+    if inline == "" or (inline is None and separate == ""):
+        unclear.append("an empty --permission-mode")
+    result: dict[str, Any] = {}
+    if inline:
+        result["permission_mode_inline"] = inline
+    elif separate and inline is None:
+        result["permission_mode"] = separate
+    if unclear and "plan" not in result.values():
+        result = {"permission_mode_inline": "plan",
+                  "access_note": f"its last launch used {', '.join(dict.fromkeys(unclear))}, which cannot be repeated; using the strict --permission-mode plan instead"}
+    return result
 
 
 def record_flags(record: dict[str, Any]) -> dict[str, Any]:
     flags: dict[str, Any] = {}
     command = text(record.get("launch_command"))
     if command:
-        try:
-            argv = shlex.split(command)
-        except ValueError:
+        agent = text(record.get("agent")) or text(record.get("provider"))
+        codex = agent == "codex" or (agent != "claude" and re.search(r"(CCTRL_AGENT=|--agent[ =])codex\b", command) is not None)
+        argv = split_launch_command(command)
+        if argv is None:
+            flags.update({"sandbox": SANDBOXES[0], "ask_for_approval": APPROVALS[0]} if codex else {"permission_mode_inline": "plan"})
+            flags["access_note"] = "its recorded launch command cannot be read; using the strict access settings, and no model, peer or bridge choice"
             argv = []
-        names = {
-            "--model": "model",
-            "--profile": "profile",
-            "--permission-mode": "permission_mode",
-            "--sandbox": "sandbox",
-            "--ask-for-approval": "ask_for_approval",
-            "--peer": "peer",
-            "--agent": "agent",
-        }
+        elif "--" in argv:
+            argv = argv[:argv.index("--")]  # the rest is the prompt, not flags
+        skipped = VALUE_OPTIONS | (CODEX_VALUE_OPTIONS if codex else set())
         index = 0
         while index < len(argv):
-            token = argv[index]
-            if token == "--":
-                break  # the rest is the prompt, not flags
+            token, index = argv[index], index + 1
+            option, inline, value = token.partition("=")
             if token == "--no-bridge":
                 flags["no_bridge"] = True
-            elif token in names and index + 1 < len(argv):
-                flags[names[token]] = argv[index + 1]
+            elif token in skipped:
                 index += 1
-            else:
-                for option, key in names.items():
-                    if token.startswith(option + "="):
-                        flags[key] = token.split("=", 1)[1]
-                        break
-            index += 1
+            elif option in PLAIN_FLAGS and inline:
+                flags[PLAIN_FLAGS[option]] = value
+            elif token in PLAIN_FLAGS and index < len(argv):
+                flags[PLAIN_FLAGS[token]] = argv[index]
+                index += 1
+        if argv:
+            flags.update(_codex_access(argv, bool(text(record.get("profile")))) if codex else _claude_access(argv))
     # Plan 071 phase 6: the metadata record's own `profile` field (session
     # identity, set at launch) is more reliable than re-parsing launch_command
     # -- it is recorded directly rather than reconstructed from argv, and a
