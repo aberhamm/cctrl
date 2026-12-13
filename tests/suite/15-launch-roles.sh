@@ -1766,6 +1766,10 @@ _lrr_conv() { # args: session conversation -> as after /clear or an in-app resum
 _lrr() {
     CCTRL_CLAUDE_SESSIONS_DIR="$LRR_DIR/sessions" CCTRL_CLAUDE_PROJECTS_DIR="$LRR_DIR/projects" CCTRL_HOST_PREFIX=ms "$ROOT/cctrl" "$@" 2>&1 </dev/null
 }
+_lrr_split() { # as _lrr, with stdout and stderr in files
+    CCTRL_CLAUDE_SESSIONS_DIR="$LRR_DIR/sessions" CCTRL_CLAUDE_PROJECTS_DIR="$LRR_DIR/projects" CCTRL_HOST_PREFIX=ms \
+        "$ROOT/cctrl" "$@" > "$LRR_DIR/out" 2> "$LRR_DIR/err" </dev/null
+}
 _lrr_role() { # args: session [listing flag] -> role/kind as a listing shows it
     _lrr session ls "${2:---json}" | jq -r --arg n "$1" '.[] | select(.name == $n) | (.role // "") + "/" + (.orch_kind // "")'
 }
@@ -1954,6 +1958,41 @@ test_handover_shows_that_the_predecessor_has_no_record() {
     assert_contains "$out" "succeeds $LR_S"
     assert_contains "$out" "no cctrl record"
     echo "ok: a handover passes on that the predecessor's conversation has no record"
+}
+
+test_rename_refuses_an_empty_label() {
+    # A usage error (64) on stderr, with --self too, and nothing is touched: the
+    # record with its known names, the tmux options, the transcript, the pane.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _lrr_setup rnempty
+    local form label before out rc
+    local -a args=()
+    _lrec_write "$LRR_X" conv-rnempty "label A" claude worker ""
+    mkdir -p "$LRR_DIR/projects/p"
+    printf '%s\n' '{"type":"user","message":{"content":"hi"}}' > "$LRR_DIR/projects/p/conv-rnempty.jsonl"
+    _lrr_start "$LRR_X" conv-rnempty
+    _rnempty_state() {
+        cat "$(_lrec_file conv-rnempty)" "$LRR_DIR/projects/p/conv-rnempty.jsonl"
+        tmux show-options -t "=$LRR_X:"
+        tmux capture-pane -p -t "=$LRR_X:"
+    }
+    out="$(_lrr rename "$LRR_X" "good words")" || fail "rename: $out"
+    before="$(_rnempty_state)"
+    [[ "$(grep -c 'good words' <<< "$before")" -ge 3 ]] || fail "fixture: the label must be in the record, the options and the transcript: $before"
+    for form in named self; do
+        for label in "" "   " $'\t \n'; do
+            if [[ "$form" == self ]]; then args=(--self "$label"); else args=("$LRR_X" "$label"); fi
+            rc=0
+            CCTRL_SESSION_KIND=tmux CCTRL_SESSION_NAME="$LRR_X" _lrr_split rename "${args[@]}" || rc=$?
+            [[ "$rc" == 64 ]] || fail "rename ($form, $(printf '%q' "$label")) gave rc $rc: $(cat "$LRR_DIR/out" "$LRR_DIR/err")"
+            [[ ! -s "$LRR_DIR/out" ]] || fail "the refusal belongs on stderr: $(cat "$LRR_DIR/out")"
+            assert_contains "$(cat "$LRR_DIR/err")" "Usage: cctrl rename"
+            [[ "$(_rnempty_state)" == "$before" ]] || fail "rename ($form) changed something: $(_rnempty_state)"
+        done
+    done
+    _lrr_end
+    echo "ok: rename refuses an empty label and changes nothing"
 }
 
 test_d10b_failed_new_session_keeps_canonical_record() {

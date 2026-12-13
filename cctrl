@@ -25448,6 +25448,12 @@ cmd_rename() {
 
     local target="$1" new_label="$2"
 
+    if [[ -z "${new_label//[[:space:]]/}" ]]; then
+        echo "cctrl rename: the new label is empty; nothing was changed." >&2
+        echo "Usage: cctrl rename <session>|--self \"new label\"" >&2
+        return 64
+    fi
+
     if ! tmux has-session -t "=$target" 2>/dev/null; then
         echo -e "${RED}No session named '$target'.${RESET}" >&2
         return 1
