@@ -2206,21 +2206,21 @@ _rlf_same_identity() { # label, role and the other record are untouched
 }
 _rlf_snap_env() {
     # args: command... -> run the copy's CLI on fixed evidence: the registry
-    # row of the conversation, nothing live.
+    # row of the conversation (and of the record in RLF_ALSO), nothing live.
     local host
     host="$(jq -r .host_id "$RLF_REC")"
     printf '%s\n' "$host" > "$RLF_DIR/host-id"
     printf '%s\n' '{"schema_version":1,"status":"available","observed_at":"2026-08-05T12:00:00Z","source_cursor":"p","processes":[],"error":null}' > "$RLF_DIR/process.json"
     # A Codex owner is proven per restore (codex.json); the registry alone says unknown.
-    jq --arg tp "$RLF_AGENT/$2" '{schema_version:2, host_id, source_status:{registry:"available",tmux:"available",codex_provider:"available"}, source_errors:[],
-        rows:[{task_key:("provider:"+.provider+":"+.host_id+":"+.provider_task_id), provider, provider_task_id, host_id, origin,
+    jq -s --arg tp "$RLF_AGENT/$2" '{schema_version:2, host_id:.[0].host_id, source_status:{registry:"available",tmux:"available",codex_provider:"available"}, source_errors:[],
+        rows:[.[] | {task_key:("provider:"+.provider+":"+.host_id+":"+.provider_task_id), provider, provider_task_id, host_id, origin,
                execution_runtime:(if $tp == "codex/restore" then "unknown" else "tmux" end), control_owner:(if $tp == "codex/restore" then "unknown" else "cctrl" end),
                lifecycle_state:(if $tp == "codex/restore" then "inactive" else "active" end), restore_strategy, registered_by_cctrl, launched_by_cctrl,
                registration_provenance:[{source:"registry"}], launch_provenance:[{source:"launch-receipt"}], lineage, ownership_evidence:[], cwd,
                display_title:.display_label, tmux_session, action_capabilities:{tmux_attach:{supported:false,reason:"no-live-cctrl-tmux-owner"}}}]}' \
-        "$RLF_REC" > "$RLF_DIR/catalogue.json"
+        "$RLF_REC" ${RLF_ALSO:+"$RLF_ALSO"} > "$RLF_DIR/catalogue.json"
     jq -n --arg id "$RLF_ID" --arg host "$host" '{schema_version:1, kind:"codex_reconcile_result_v1", errors:[],
-        records:[{provider_task_id:$id, host_id:$host,
+        records:[($id, "'"${RLF_ID%-0001}-other"'") | {provider_task_id:., host_id:$host,
           sources:({registry:"available",app_server:"confirmed-absence",tmux:"confirmed-absence",process_table:"confirmed-absence"} | map_values({status:.,source_cursor:"c",error:null})),
           chosen_outcome:{control_owner:"unknown",execution_runtime:"unknown",lifecycle_state:"inactive",restore_strategy:"tmux-resume"}}]}' > "$RLF_DIR/codex.json"
     : > "$RF_LOG"
@@ -2330,6 +2330,75 @@ test_codex_resume_with_another_profile_updates_the_record() {
     assert_contains "$out" "--profile new"
     assert_contains "$out" "--sandbox workspace-write"
     echo "ok: a Codex resume with another --profile is what the record and a restore hold"
+}
+
+_rlf_broken_restore() { # args: what. Restore both rows as --json; only the conversation of RLF_REC may fail -> RLF_ROW
+    local out rc=0
+    out="$(RLF_ALSO="$RLF_OTHER" _rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes --json)" || rc=$?
+    assert_not_contains "$(grep '^SHELL_CMD=' "$RF_LOG" || true)" "$RLF_ID"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG" || true)" "${RLF_ID%-0001}-other"
+    RLF_ROW="$rc $(sed -n '/^{/,$p' <<< "$out" | jq -c --arg id "$RLF_ID" '[.. | objects | select(.provider_task_id? == $id and has("result")) | {result,reason}] | unique')"
+    [[ "$RLF_ROW" == "1 "* && "$RLF_ROW" == *'"result":"failed"'* && "$RLF_ROW" == *"rofile 'new'"* ]] || fail "$1: exit and row: $RLF_ROW"
+}
+
+test_restore_refuses_a_row_whose_profile_is_broken() {
+    local agent case_ flags good bad sum
+    while IFS='|' read -r agent case_ flags good; do
+        _rlf_setup "rlfbp$case_" "$agent"
+        printf '%s\n' "$good" > "$RF_COPY/profiles/new.json"
+        # shellcheck disable=SC2086
+        _rlf -r "$RLF_ID" --profile new $flags "$RF_PROJ" >/dev/null || fail "$case_: launch failed"
+        RLF_ALSO="$RLF_OTHER" _rlf_snapshot
+        rm -f "$RF_COPY/profiles/new.json"
+        _rlf_broken_restore "$case_, profile gone"
+        [[ "$RLF_ROW" == *"not found"* ]] || fail "$case_: reason for a missing profile: $RLF_ROW"
+        sum="$(cksum < "$RLF_REC")"
+        for bad in '{"agents":' '{"agents":{"'"$agent"'":{"args":"x"}}}'; do
+            printf '%s' "$bad" > "$RF_COPY/profiles/new.json"
+            _rlf_broken_restore "$case_, profile file '$bad'"
+            [[ "$(cksum < "$RLF_REC")" == "$sum" ]] || fail "$case_: the record changed"
+        done
+    done <<'CASES'
+claude|plan|--mcp minimal|{"agents":{"claude":{"args":["--permission-mode","plan"]}}}
+claude|bedrock|--mcp none|{"agents":{"claude":{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}}}
+claude|nomcp||{"agents":{"claude":{"args":["--permission-mode","plan"]}}}
+codex|codex|--mcp none|{"agents":{"codex":{"args":["--sandbox","read-only"]}}}
+CASES
+    echo "ok: a restore refuses a row whose profile file is broken, like a missing one, and restores the others"
+}
+
+test_start_never_runs_without_the_profile_it_was_asked_for() {
+    _rlf_setup rlfask
+    local out rc form n
+    printf '{"asked":{"dir":"%s","profile":"new"}}\n' "$RF_PROJ" > "$RF_COPY/data/shortcuts.json"
+    printf '#!/bin/sh\ntouch "%s/ran"\n' "$RLF_DIR" | tee "$TMPDIR/claude" > "$TMPDIR/codex"
+    chmod +x "$TMPDIR/claude" "$TMPDIR/codex"
+    printf '{"agents":' > "$RF_COPY/profiles/new.json"
+    n="$(_rf_records)"
+    while IFS= read -r form; do
+        rc=0; : > "$RF_LOG"
+        # shellcheck disable=SC2086
+        out="$(cd "$RF_PROJ" && _p2 $form)" || rc=$?
+        [[ "$rc" == 64 && "$out" == *"rofile 'new'"* ]] || fail "$form: exit $rc: $out"
+        [[ "$(grep -c '^SHELL_CMD=' "$RF_LOG" || true)" == 0 && ! -e "$RLF_DIR/ran" ]] || fail "$form: started anyway: $(cat "$RF_LOG")"
+        [[ "$(_rf_records)" == "$n" ]] || fail "$form: wrote a record"
+    done <<FORMS
+start -d --agent claude --profile new --mcp none $RF_PROJ
+start -d --agent claude --profile new --mcp inherit -r $RLF_ID $RF_PROJ
+start -d --agent codex --profile new --mcp minimal $RF_PROJ
+start --agent claude --profile new --mcp none
+start --foreground --agent claude --profile new --mcp none -r $RLF_ID
+start --foreground --agent codex --profile new --mcp none
+start -d --agent claude --mcp none $RF_PROJ
+@asked --agent claude --mcp none
+@asked --foreground --agent claude --mcp none
+start --agent codex --app-owned --profile new $RF_PROJ
+FORMS
+    rm -f "$TMPDIR/claude" "$TMPDIR/codex"
+    # --profile none is the way to launch without it.
+    out="$(_rlf --profile none --mcp none "$RF_PROJ")"
+    [[ -n "$(_rf_session "$out")" ]] || fail "--profile none was refused: $out"
+    echo "ok: a launch that was asked for a profile never runs without it"
 }
 
 test_failed_or_refused_resume_keeps_the_recorded_launch() {

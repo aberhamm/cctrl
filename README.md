@@ -157,6 +157,12 @@ cctrl @myapp                       # a shortcut applies its profile the same way
 model as `--model` (CLI `--model` still wins). It does **not** touch global
 state, so two windows can run different profiles simultaneously without conflict.
 
+A launch that has a profile never runs without it. When the profile file (named
+with `--profile`, or given by a shortcut or the default) cannot be read or is not
+valid, `start`, `start -r` and `cctrl @key` exit `64`, name the profile and start
+nothing; `session restore` counts that row as failed, as for a profile that no
+longer exists, and restores the others. `--profile none` launches without one.
+
 Every launch is hermetic: before applying the profile overlay (or launching
 with none), cctrl scrubs every exported `CLAUDE_*`/`ANTHROPIC_*`/`CLAUDECODE`
 env var inherited from your shell or a leaky tmux server env (e.g. a Claude

@@ -2269,6 +2269,38 @@ _mcp_mode_resolve() {
     esac
 }
 
+_profile_file_problem() {
+    # args: profile file, MCP mode the launch is given (may be empty), the
+    # shortcut's mcp field (may be empty), agent (default claude). Print why a
+    # launch could not use the file as written and return 1. The readers of a
+    # profile are lenient: a broken file means no permission mode, no sandbox
+    # and no account settings.
+    local pf="$1" agent="${4:-claude}" why
+    local -a LAUNCH_PROFILE_ARGS=() LAUNCH_FLAGS=()  # filled by the launch helper below
+    [[ -r "$pf" ]] || { printf 'cannot be read (%s)' "$pf"; return 1; }
+    jq -es --arg a "$agent" '
+        def is(t): . == null or type == t;
+        def part: (.env | is("object")) and (.model | is("string"));
+        length == 1 and (.[0] | type == "object" and part and (.agents | is("object"))
+            and (.agents[$a] | is("object")) and ((.agents[$a] // {}) | part and (.args | is("array"))))
+    ' "$pf" >/dev/null 2>&1 || { printf 'is not a valid profile file (%s)' "$pf"; return 1; }
+    why="$( { _launch_apply_profile_args "$agent" "$pf" \
+        && _mcp_mode_resolve "${2:-}" "${3:-}" "$agent" "$pf" "" parent >/dev/null; } 2>&1 )" \
+        || { printf 'cannot be used (%s): %s' "$pf" "$(_strip_sgr "$why")"; return 1; }
+}
+
+_launch_profile_usable() {
+    # args: profile name, profile file (both empty without a profile), agent,
+    # resolved MCP mode. A launch that has a profile never runs without it:
+    # 64 and the reason when the file cannot be used. _mcp_mode_resolve reads
+    # the file only when nothing else gives the mode, so it is no such check.
+    [[ -n "$1" ]] || return 0
+    local why
+    why="$(_profile_file_problem "$2" "$4" "" "$3")" && return 0
+    echo -e "${RED}Profile '$1' $why.${RESET}" >&2
+    return 64
+}
+
 # The operator's keep list for --mcp minimal: mcp.minimal.<agent> (array of
 # server names) in the cctrl config files. Names only; anything outside
 # [A-Za-z0-9_-]+ is counted and ignored, and cctrl's own servers are never
@@ -3935,6 +3967,7 @@ _launch_app_owned_codex() {
     [[ "$profile" == "none" ]] && profile=""
     if [[ -n "$profile" ]] && _profile_exists "$profile"; then
         pf="$(_profile_find "$profile")"
+        _launch_profile_usable "$profile" "$pf" codex inherit || return $?
         profile_model="$(_profile_model_for_agent codex "$pf")"
         profile_effort="$(jq -r '.agents.codex.reasoningEffort // .agents.codex.reasoning_effort // empty' "$pf" 2>/dev/null)"
         local -a pargs=()
@@ -4275,6 +4308,7 @@ cmd_start() {
     local pf=""
     [[ -n "$profile" ]] && pf="$(_profile_find "$profile")"
     LAUNCH_MCP_MODE="$(_mcp_mode_resolve "$mcp_flag" "" "$agent" "$pf")" || return $?
+    _launch_profile_usable "$profile" "$pf" "$agent" "$LAUNCH_MCP_MODE" || return $?
     # Narrow peer-path overlay (matches the one _launch_detached keeps, per
     # plan 071 phase 4): a profile may set CCTRL_DATA_DIR/
     # CCTRL_SESSION_METADATA_DIR to namespace its own peer registry, and the
@@ -7444,6 +7478,7 @@ _launch_detached() {
     [[ -n "$resolved_profile" ]] && resolved_profile_file="$(_profile_find "$resolved_profile")"
     resolved_auth_backend="$(_profile_auth_backend "$detach_agent" "$resolved_profile_file")"
     mcp_mode="$(_mcp_mode_resolve "$mcp_flag" "${shortcut_mcp:-}" "$detach_agent" "$resolved_profile_file" "${shortcut_canonical:-}" parent)" || return $?
+    _launch_profile_usable "$resolved_profile" "$resolved_profile_file" "$detach_agent" "$mcp_mode" || return $?
     local cli_model_for_metadata="" _pt_i
     for (( _pt_i = 0; _pt_i < ${#passthrough[@]}; _pt_i++ )); do
         # Stop at a literal "--": everything after it is the initial prompt
@@ -20775,25 +20810,6 @@ _session_repair_bridge() {
     return 1
 }
 
-_profile_file_problem() {
-    # args: profile file, MCP mode the launch is given (may be empty), the
-    # shortcut's mcp field (may be empty). Print why a Claude launch could not
-    # use the file as written and return 1. The launch path reads most of it
-    # leniently: a broken file means no permission mode and no account settings.
-    local pf="$1" why
-    local -a LAUNCH_PROFILE_ARGS=() LAUNCH_FLAGS=()  # filled by the launch helper below
-    [[ -r "$pf" ]] || { printf 'cannot be read (%s)' "$pf"; return 1; }
-    jq -es '
-        def is(t): . == null or type == t;
-        def part: (.env | is("object")) and (.model | is("string"));
-        length == 1 and (.[0] | type == "object" and part and (.agents | is("object"))
-            and (.agents.claude | is("object")) and ((.agents.claude // {}) | part and (.args | is("array"))))
-    ' "$pf" >/dev/null 2>&1 || { printf 'is not a valid profile file (%s)' "$pf"; return 1; }
-    why="$( { _launch_apply_profile_args claude "$pf" \
-        && _mcp_mode_resolve "${2:-}" "${3:-}" claude "$pf" "" parent >/dev/null; } 2>&1 )" \
-        || { printf 'cannot be used (%s): %s' "$pf" "$(_strip_sgr "$why")"; return 1; }
-}
-
 _session_realign_blocked() {
     # args: session, launch target. A realign closes the session before it
     # relaunches it, so the profile of the relaunch is checked first: the
@@ -29328,6 +29344,7 @@ _shortcut_jump() {
     local pf=""
     [[ -n "$profile" ]] && pf="$(_profile_find "$profile")"
     LAUNCH_MCP_MODE="$(_mcp_mode_resolve "$mcp_flag" "$shortcut_mcp" "$agent" "$pf" "$key")" || return $?
+    _launch_profile_usable "$profile" "$pf" "$agent" "$LAUNCH_MCP_MODE" || return $?
     _apply_profile_overlay "$agent" "$pf"
     _peer_refresh_paths
     _session_refresh_paths
