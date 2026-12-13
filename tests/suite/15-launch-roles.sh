@@ -2419,7 +2419,8 @@ exec sleep 60
 SH
     chmod +x "$TMPDIR/claude" "$TMPDIR/tmux"
     : > "$RLF_DIR/agents"
-    local f left="$RLF_DIR/runtime/cctrl-$(id -u)/profile-settings"
+    local f left
+    left="$RLF_DIR/runtime/cctrl-$(id -u)/profile-settings"
     mkdir -p "$left"; chmod 700 "$left"
     for f in "$RLF_S" TMUX--ms--aaa TMUX--ms--zzz TMUX--ms--zzz--2; do
         printf '{}\n' | tee "$left/$f.json" > "$left/$f.mcp.json"
@@ -2444,6 +2445,7 @@ _crash_end() { # close this test's sessions by exact name
 test_launches_work_right_after_a_crash() {
     _crash_setup rlfcrash
     local rc=0 s
+    local -a form
     RLF_ALSO="$RLF_OTHER" _rlf_snapshot
     # Restore: both rows, on a server that does not run yet.
     CRASH_OUT="$(RLF_ALSO="$RLF_OTHER" _crash _rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || rc=$?
@@ -2459,9 +2461,9 @@ test_launches_work_right_after_a_crash() {
     _crash_agent realign "$RLF_S" "--resume $RLF_ID"
     # A new launch, with and without attaching afterwards.
     for s in "start -d" start; do
-        rc=0
-        # shellcheck disable=SC2086
-        CRASH_OUT="$(cd "$RF_PROJ" && _crash _rf $s $([[ "$s" == start ]] || echo "$RF_PROJ") --agent claude --profile old)" || rc=$?
+        rc=0; form=(start)
+        [[ "$s" == start ]] || form=(start -d "$RF_PROJ")
+        CRASH_OUT="$(cd "$RF_PROJ" && _crash _rf "${form[@]}" --agent claude --profile old)" || rc=$?
         [[ "$rc" == 0 ]] || fail "$s: exit $rc: $CRASH_OUT"
         _crash_agent "$s" "$(_rf_session "$CRASH_OUT")" "--settings"
     done
@@ -2492,6 +2494,55 @@ start -d $RF_PROJ --agent claude --profile none --mcp none
 FORMS
     _crash_end
     echo "ok: a launch that ends before its agent starts is reported as failed"
+}
+
+test_start_believes_only_a_confirmed_end_of_its_session() {
+    _rlf_setup rlfconfirm
+    local rc out what fails msg want state="$RLF_DIR/ask"
+    mkdir -p "$state"
+    # From new-session on, the first ASK_FAILS questions about the session fail
+    # with ASK_MSG. The pane says that its agent runs once one was answered.
+    mv "$TMPDIR/tmux-lrec" "$TMPDIR/tmux-fake-lrec"; mv "$TMPDIR/tmux" "$TMPDIR/tmux-fake"
+    cat > "$TMPDIR/tmux" <<SH
+#!/usr/bin/env bash
+case "\$1" in
+    new-session) : > "$state/new" ;;
+    has-session)
+        if [[ -e "$state/new" ]]; then
+            echo x >> "$state/asked"
+            if (( \$(wc -l < "$state/asked") <= ASK_FAILS )); then
+                [[ -z "\$ASK_MSG" ]] || echo "\$ASK_MSG" >&2
+                exit 1
+            fi
+            : > "$state/answered"
+            exit 0
+        fi ;;
+    show-options) [[ "\$*" != *@cctrl_agent_started* ]] || { [[ ! -e "$state/answered" ]] || echo 1; exit 0; } ;;
+esac
+exec "$TMPDIR/tmux-fake" "\$@"
+SH
+    chmod +x "$TMPDIR/tmux"
+    while IFS='|' read -r what fails msg want; do
+        rm -f "$state/new" "$state/asked" "$state/answered"
+        jq 'del(.health_status,.health_reason)' "$RLF_REC" > "$RLF_REC.tmp" && mv "$RLF_REC.tmp" "$RLF_REC"
+        rc=0; out="$(ASK_FAILS="$fails" ASK_MSG="$msg" CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --no-health-check --profile new "$RF_PROJ")" || rc=$?
+        [[ -s "$state/asked" ]] || fail "$what: the fixture injected nothing: $out"
+        if [[ "$want" == ended ]]; then
+            [[ "$rc" == 1 && "$out" == *"did not start"* && "$(jq -r .health_status "$RLF_REC")" == exited ]] || fail "$what: rc $rc, $(jq -c .health_status "$RLF_REC"): $out"
+            continue
+        fi
+        [[ "$rc" == 0 && "$out" == *"session started"* ]] || fail "$what: a live session was reported as not started, rc $rc: $out"
+        [[ "$(jq -r '.health_status // "-"' "$RLF_REC") $(_rlf_facts)" == "- new new-model" ]] || fail "$what: the record was changed: $(jq -c .health_status "$RLF_REC") $(_rlf_facts)"
+        if [[ "$want" == unknown ]]; then assert_contains "$out" "tmux did not answer"; else assert_not_contains "$out" "tmux did not answer"; fi
+    done <<'CASES'
+one failure without a word|1||started
+one wrong answer|1|can't find session: x|started
+one refused connection|1|no server running on /tmp/x|started
+tmux never answers|999|server exited unexpectedly|unknown
+the session is gone|999|can't find session: x|ended
+the server is gone|999|error connecting to /tmp/x (No such file or directory)|ended
+CASES
+    echo "ok: a launch counts as ended only when tmux confirms that its session is gone"
 }
 
 test_failed_or_refused_resume_keeps_the_recorded_launch() {

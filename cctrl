@@ -2660,16 +2660,38 @@ _launch_pane_started() {
 }
 
 _launch_wait_for_pane() {
-    # args: session. 1 when the session ended before its agent was started. A
-    # pane that says nothing within about 5 s counts as started, as before.
-    local tries=0
+    # args: session. 1 when the session ended before its agent was started. That
+    # needs two answers in a row, a pause apart, that the session or its server
+    # is gone: one failed call proves nothing, and any other error is no answer.
+    # 2 when tmux gave no clear answer up to the end. A pane that says nothing
+    # within about 5 s counts as started, as before.
+    local tries=0 gone=0 answer=""
     while (( tries < 50 )); do
         [[ -z "$(tmux show-options -t "=$1:" -qv @cctrl_agent_started 2>/dev/null || true)" ]] || return 0
-        tmux has-session -t "=$1" 2>/dev/null || return 1
+        if answer="$(_launch_ask_session "$1" 2>&1)"; then
+            gone=0; answer=""
+        else
+            case "$answer" in
+                *"can't find session"*|*"no server running"*|*"error connecting to "*"(No such file or directory)"*|*"error connecting to "*"(Connection refused)"*)
+                    gone=$((gone + 1))
+                    (( gone < 2 )) || return 1
+                    sleep 0.2 ;;
+                *) gone=0; answer="${answer:-no reason given}" ;;
+            esac
+        fi
         sleep 0.1
         tries=$((tries + 1))
     done
+    [[ -z "$answer" ]] || return 2
     return 0
+}
+
+# With routing on, ask the primary itself, where every launch is created: the
+# router asks another server when the primary does not answer.
+_launch_ask_session() {
+    if _tmux_routing_active; then command tmux -S "$_CCTRL_TMUX_PRIMARY" has-session -t "=$1"
+    else tmux has-session -t "=$1"
+    fi
 }
 
 _launch_exec_agent() {
@@ -8034,15 +8056,22 @@ _launch_detached() {
                 return 1
             fi
         fi
-    elif [[ "${CCTRL_NO_HEALTH_CHECK:-}" != "1" ]] && ! _launch_wait_for_pane "$session_name"; then
+    elif [[ "${CCTRL_NO_HEALTH_CHECK:-}" != "1" ]]; then
         # Without the health check (attach-after, --no-health-check) a launch
         # that ended before its agent still must not be reported as started.
-        _session_update_metadata_field "$session_name" health_status "exited" 2>/dev/null || true
-        _session_update_metadata_field "$session_name" health_reason "tmux session ended before the agent was started" 2>/dev/null || true
-        _launch_facts_put_back "$session_name" "$launch_rec" || true
-        echo -e "${RED}Detached session $session_name did not start: its pane ended before the agent was started.${RESET}" >&2
-        echo -e "${DIM}To see why, run the same command with --foreground.${RESET}" >&2
-        return 1
+        local _pane_rc=0
+        _launch_wait_for_pane "$session_name" || _pane_rc=$?
+        if (( _pane_rc == 1 )); then
+            _session_update_metadata_field "$session_name" health_status "exited" 2>/dev/null || true
+            _session_update_metadata_field "$session_name" health_reason "tmux session ended before the agent was started" 2>/dev/null || true
+            _launch_facts_put_back "$session_name" "$launch_rec" || true
+            echo -e "${RED}Detached session $session_name did not start: its pane ended before the agent was started.${RESET}" >&2
+            echo -e "${DIM}To see why, run the same command with --foreground.${RESET}" >&2
+            return 1
+        elif (( _pane_rc != 0 )); then
+            # tmux created the session: without proof of its end it counts as running.
+            echo -e "${YELLOW}⚠  Could not confirm that the agent of $session_name started: tmux did not answer. Check it with: cctrl session ls${RESET}" >&2
+        fi
     fi
 
     if [[ -n "$fleet_succeeds_live" ]]; then
