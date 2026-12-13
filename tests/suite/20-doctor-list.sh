@@ -127,10 +127,11 @@ PY
 _doctor_realign_fixture() {
     # args: bindir sessdir prefix status
     local bin="$1" sdir="$2" prefix="$3" status="$4"
-    # Earlier launch tests intentionally reuse TMUX--ms--portal. Keep doctor
-    # fixtures in their own registry so a newer canonical task record cannot
-    # shadow the legacy metadata this fixture is explicitly exercising.
-    export CCTRL_SESSION_METADATA_DIR="$TMPDIR/doctor-realign-metadata"
+    # Earlier launch tests intentionally reuse TMUX--ms--portal, and a realign
+    # that really relaunches leaves a canonical record for sess_uuid_1. Give
+    # every caller its own registry, so no such record shadows the legacy
+    # metadata this fixture is explicitly exercising.
+    export CCTRL_SESSION_METADATA_DIR="$TMPDIR/doctor-realign-metadata/${bin##*/}"
     mkdir -p "$bin" "$sdir" "$CCTRL_SESSION_METADATA_DIR" "$TMPDIR/rl-proj"
     make_fake_tmux "$bin/tmux"
     cat > "$bin/ps" <<SH

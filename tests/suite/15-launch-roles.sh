@@ -1775,6 +1775,30 @@ _lrr_role() { # args: session [listing flag] -> role/kind as a listing shows it
 }
 _lrr_end() { tmux kill-session -t "=$LRR_X" 2>/dev/null || true; tmux kill-session -t "=$LRR_Y" 2>/dev/null || true; }
 
+test_fleet_guard_next_step_settles_an_unreadable_record() {
+    # The refusal names a check and a command; after that command it is over.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _lrr_setup lrrbad
+    local out rc=0 f
+    _lrec_write "$LRR_X" conv-lrrbad-x "label X" claude worker ""
+    _lrec_write "$LRR_Y" conv-lrrbad-y "label Y" claude worker ""
+    f="$(_lrec_file conv-lrrbad-x)"
+    printf '{"schema_version":2,"role":' > "$f"
+    _lrr_start "$LRR_X" conv-lrrbad-x
+    _lrr_start "$LRR_Y" conv-lrrbad-y
+    out="$(_lrr session set-role "$LRR_Y" orchestrator --orch-kind fleet)" || rc=$?
+    [[ "$rc" == 65 ]] || fail "an unreadable record read as no fleet manager (rc $rc): $out"
+    _guard_unsure_text "$out" tag claude
+    assert_contains "$out" "live session $LRR_X cannot be read: $f"
+    assert_contains "$out" "cctrl session set-role $LRR_X worker"
+    out="$(_lrr session set-role "$LRR_X" worker)" || fail "the named next step: $out"
+    out="$(_lrr session set-role "$LRR_Y" orchestrator --orch-kind fleet)" || fail "still refused after the next step: $out"
+    _lrr_end
+    rm -f "$f"  # later tests share this registry
+    echo "ok: the next step named in the refusal settles it"
+}
+
 test_fleet_guard_sees_a_role_kept_only_in_tmux_options() {
     # After /clear the live id has no record, so set-role can only write the
     # tmux options. The guard and every listing must read what it wrote.
@@ -1892,6 +1916,13 @@ SH
     chmod +x "$TMPDIR/tmux"
 }
 
+_guard_unsure_text() { # OUTPUT ACTION [RUNTIME]: the refusal of a guard that cannot tell
+    assert_contains "$1" "Refusing to $2: cannot tell whether a ${3:-codex} fleet manager is live"
+    assert_contains "$1" "Next step:  do the check named above"
+    assert_contains "$1" "Do not set the override."
+    assert_contains "$1" "a person's decision only, after checking by hand"
+}
+
 test_fleet_guard_refuses_when_it_cannot_tell() {
     unset TMUX TMUX_PANE
     local out rc=0 f
@@ -1900,13 +1931,17 @@ test_fleet_guard_refuses_when_it_cannot_tell() {
     _guard_tmux "lost server"
     out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ")" || rc=$?
     [[ "$rc" == 65 && "$(_p2_new_count)" == 0 ]] || fail "launched a fleet manager without a session list (rc $rc): $out"
-    assert_contains "$out" "cannot tell"
+    _guard_unsure_text "$out" launch
+    assert_contains "$out" "did not list its sessions: lost server"
+    [[ "$out" =~ tmux\ -S\ /[^\ ]+\ list-sessions ]] || fail "the refusal does not name the tmux socket: $out"
     [[ ! -d "$(_p2_lock_dir codex)" ]] || fail "the fleet lock was left behind"
     _p2_live TMUX--ms--gcant-w
     _p2_record TMUX--ms--gcant-w worker "" codex
     rc=0
     out="$(_p2 session set-role TMUX--ms--gcant-w orchestrator --orch-kind fleet)" || rc=$?
     [[ "$rc" == 65 ]] || fail "set-role fleet accepted without a session list (rc $rc): $out"
+    _guard_unsure_text "$out" tag
+    assert_contains "$out" "did not list its sessions: lost server"
     # No tmux server at all is a clear answer: the first launch still works.
     _p2_setup gnone '{}'
     _guard_tmux "error connecting to /tmp/x/default (No such file or directory)"
@@ -1920,7 +1955,9 @@ test_fleet_guard_refuses_when_it_cannot_tell() {
     rc=0
     out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ")" || rc=$?
     [[ "$rc" == 65 && "$(_p2_new_count)" == 0 ]] || fail "an unreadable record read as no fleet manager (rc $rc): $out"
-    assert_contains "$out" "TMUX--ms--gbad-w"
+    _guard_unsure_text "$out" launch
+    assert_contains "$out" "live session TMUX--ms--gbad-w cannot be read: $f"
+    assert_not_contains "$out" "already live"
     rm -f "$f"
     echo "ok: the fleet guard refuses when it cannot tell"
 }

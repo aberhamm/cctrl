@@ -1201,6 +1201,7 @@ test_realign_of_tagged_orchestrator_keeps_recorded_name() {
         "$ROOT/cctrl" session doctor --fix --yes --json >/dev/null 2>&1 </dev/null || true
     assert_contains "$(cat "$log")" "new-session -d -s TMUX--ms--portal"
     assert_not_contains "$(cat "$log")" "new-session -d -s TMUX--ms--orch-"
+    assert_contains "$(cat "$log")" "@cctrl_role orchestrator"
     echo "ok: a realign of a tagged orchestrator keeps the recorded tmux name"
 }
 

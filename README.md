@@ -1492,7 +1492,8 @@ session ls` prints a footer line for orchestrators of unknown kind and a
 warning when two fleet managers of a runtime are live. The guard counts a
 session by its tmux options and by the record of the conversation running in it.
 When it cannot tell (a tmux server that does not answer, a record that cannot be
-read) the launch or `set-role` is refused with exit 65.
+read) the launch or `set-role` is refused with exit 65; the message names the
+socket or the record file and the check to do before running it again.
 
 `session set-role` sets the `@cctrl_role` / `@cctrl_orch_kind` tmux options, then
 writes the record of the conversation that runs in the session. If that

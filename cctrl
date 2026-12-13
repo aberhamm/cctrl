@@ -6421,7 +6421,7 @@ _session_set_role() {
         sr_live="$(_fleet_live_managers "$sr_agent" "$session" strict)" || sr_guard_rc=$?
         if (( sr_guard_rc != 0 )) && [[ "${CCTRL_ALLOW_SECOND_FLEET_MANAGER:-}" != 1 ]]; then
             [[ -n "$sr_lock_runtime" ]] && _fleet_lock_release "$sr_lock_runtime"
-            echo -e "${RED}Refusing to tag: cannot tell whether a $sr_agent fleet manager is live (the tmux sessions could not be listed).${RESET}" >&2
+            _fleet_refuse_unsure "$sr_agent" tag "$sr_guard_rc"
             return 65
         fi
         if [[ -n "$sr_live" ]]; then
@@ -6524,7 +6524,8 @@ _fleet_session_rows() {
     # [strict]: one "role|kind|agent|name" line per live session, the first
     # three from its tmux options, in one tmux call per server. A fake tmux that
     # ignores -F prints bare names. strict: return 1 when a server could not be
-    # asked; a server that does not run is an answer (it holds no session).
+    # asked, and name it on stderr; a server that does not run is an answer (it
+    # holds no session).
     local fmt='#{@cctrl_role}|#{@cctrl_orch_kind}|#{@cctrl_agent}|#{session_name}' out s rc=0 failed=0
     if [[ "${1:-}" != strict ]]; then
         tmux list-sessions -F "$fmt" 2>/dev/null || true
@@ -6542,19 +6543,24 @@ _fleet_session_rows() {
         case "$out" in
             *"no server running"*|*"no sessions"*) ;;
             *"error connecting to "*"(No such file or directory)"*|*"error connecting to "*"(Connection refused)"*) ;;
-            *) failed=1 ;;
+            *)
+                failed=1
+                [[ -n "$s" ]] || { s="${TMUX:-}"; s="${s%%,*}"; }
+                [[ -n "$s" ]] || s="${TMUX_TMPDIR:-/tmp}/tmux-$UID/default"
+                printf 'cctrl: the tmux server on %s did not list its sessions: %s\n' "$s" "${out%%$'\n'*}" >&2
+                printf '  Check it by hand: tmux -S %q list-sessions\n' "$s" >&2 ;;
         esac
     done < <(if _tmux_routing_active; then _tmux_servers; else echo; fi)
     return "$failed"
 }
 
 _fleet_record_unreadable() {
-    # 0 when a record file is stored for session NAME but cannot be read.
+    # Print the record file stored for session NAME that cannot be read; 1 if none.
     local base f
     base="$(head -1 "$(_session_record_index_file "$1" 2>/dev/null)" 2>/dev/null || true)"
     for f in ${base:+"$SESSION_METADATA_DIR/${base##*/}"} "$(_session_legacy_metadata_file "$1")"; do
         [[ -e "$f" ]] || continue
-        jq -e 'type == "object"' "$f" >/dev/null 2>&1 || return 0
+        jq -e 'type == "object"' "$f" >/dev/null 2>&1 || { printf '%s' "$f"; return 0; }
     done
     return 1
 }
@@ -6567,11 +6573,12 @@ _fleet_live_managers() {
     # strict is for the guard, which must not read "cannot tell" as "none":
     # return 1 when the sessions cannot be listed, and, for a session without
     # the role option, also count the record of the conversation running in it
-    # and a record that cannot be read.
-    local runtime="$1" exclude="${2:-}" strict="${3:-}" name line info role kind src agent opt_agent file rows rc=0 doubt
+    # and a record that cannot be read. Return 2 when every session printed is
+    # one of the latter. Both name on stderr what failed.
+    local runtime="$1" exclude="${2:-}" strict="${3:-}" name line info role kind src agent opt_agent file rows rc=0 doubt found=false doubtful=""
     rows="$(_fleet_session_rows "$strict")" || rc=1
     while IFS= read -r line; do
-        opt_agent=""; doubt=false
+        opt_agent=""; doubt=""
         _RO_ROLE=""; _RO_KIND=""
         if [[ "$line" == *'|'*'|'*'|'* ]]; then
             name="${line#*|*|*|}"
@@ -6593,31 +6600,36 @@ _fleet_live_managers() {
                     if [[ -n "$file" && "$(_session_metadata_field "$name" role "$file" 2>/dev/null || true)" == orchestrator \
                           && "$(_session_metadata_field "$name" orch_kind "$file" 2>/dev/null || true)" == fleet ]]; then
                         role=orchestrator; kind=fleet
-                    elif [[ "$src" != record ]] && _fleet_record_unreadable "$name"; then
-                        doubt=true
+                    elif [[ "$src" != record ]]; then
+                        doubt="$(_fleet_record_unreadable "$name" || true)"
                     fi
                 fi ;;
         esac
         agent="$opt_agent"
-        if [[ "$role" == orchestrator && "$kind" == fleet ]] || $doubt; then
+        if [[ ( "$role" == orchestrator && "$kind" == fleet ) || -n "$doubt" ]]; then
             [[ -n "$agent" ]] || agent="$(tmux show-option -qv -t "=$name:" @cctrl_agent 2>/dev/null || true)"
             if [[ -z "$agent" || "$agent" == "1" ]]; then
                 agent="$(_session_metadata_field "$name" agent 2>/dev/null || true)"
             fi
-            if $doubt; then
+            if [[ -n "$doubt" ]]; then
                 [[ -z "$agent" || "$agent" == "$runtime" ]] || continue
-                echo -e "${YELLOW}cctrl: the record of $name cannot be read, so it may be a fleet manager (if not: cctrl session set-role $name worker).${RESET}" >&2
-                printf '%s\n' "$name"
+                printf 'cctrl: the record file of the live session %s cannot be read: %s\n' "$name" "$doubt" >&2
+                printf '  Look at what runs in %s, then record its role:\n' "$name" >&2
+                printf '    it is the fleet manager:  cctrl session set-role %s orchestrator --orch-kind fleet\n' "$name" >&2
+                printf '    it is not:                cctrl session set-role %s worker\n' "$name" >&2
+                doubtful+="$name"$'\n'
                 continue
             fi
             [[ -n "$agent" ]] || agent=claude
-            if [[ "$agent" == "$runtime" ]]; then printf '%s\n' "$name"; fi
+            if [[ "$agent" == "$runtime" ]]; then printf '%s\n' "$name"; found=true; fi
         elif [[ "$src" == default ]]; then
             case "$name" in
-                TMUX--*--fleet-"$runtime"|TMUX--*--fleet-"$runtime"--[0-9]*) printf '%s\n' "$name" ;;
+                TMUX--*--fleet-"$runtime"|TMUX--*--fleet-"$runtime"--[0-9]*) printf '%s\n' "$name"; found=true ;;
             esac
         fi
     done <<< "$rows"
+    printf '%s' "$doubtful"
+    [[ -z "$doubtful" || "$rc" != 0 ]] || $found || rc=2
     return "$rc"
 }
 
@@ -6686,6 +6698,20 @@ _fleet_refuse() {
         echo "  Handover:                 --orch-kind fleet --succeeds $live" >&2
     fi
     echo "  Override:                 CCTRL_ALLOW_SECOND_FLEET_MANAGER=1" >&2
+}
+
+_fleet_refuse_unsure() {
+    # <runtime> <launch|tag> <rc of the strict _fleet_live_managers>: the guard
+    # could not tell. What failed is on stderr already, by name. The override is
+    # no way past this for an agent, so it is not listed as an option.
+    local runtime="$1" action="$2" why="a tmux server did not answer"
+    [[ "$3" != 2 ]] || why="the record of a live session cannot be read"
+    echo -e "${RED}Refusing to $action: cannot tell whether a $runtime fleet manager is live ($why, see above).${RESET}" >&2
+    echo "There is at most one fleet manager per runtime on this machine." >&2
+    echo "  Next step:  do the check named above, then run this command again." >&2
+    echo "  Agents:     if you cannot settle it, stop and report this message. Do not set the override." >&2
+    echo "  Override:   a person's decision only, after checking by hand that no $runtime fleet manager is live" >&2
+    echo "              (CCTRL_ALLOW_SECOND_FLEET_MANAGER=1)." >&2
 }
 
 # D10b: a manual resume by id keeps the conversation's recorded tmux name.
@@ -7449,9 +7475,10 @@ _launch_detached() {
             # Re-read under the lock: the winner of a race may have just created it.
             local fleet_guard_rc=0
             fleet_live="$(_fleet_live_managers "$detach_agent" "" strict)" || fleet_guard_rc=$?
-            if (( fleet_guard_rc != 0 )); then
+            # A handover from the one session in doubt names it, so it may go on.
+            if (( fleet_guard_rc == 1 )) || { (( fleet_guard_rc != 0 )) && [[ -z "$succeeds_flag" || "$fleet_live" != "$succeeds_flag" ]]; }; then
                 _fleet_lock_release "$fleet_lock_runtime"
-                echo -e "${RED}Refusing to launch: cannot tell whether a $detach_agent fleet manager is live (the tmux sessions could not be listed).${RESET}" >&2
+                _fleet_refuse_unsure "$detach_agent" launch "$fleet_guard_rc"
                 return 65
             fi
             if [[ -n "$succeeds_flag" ]]; then
