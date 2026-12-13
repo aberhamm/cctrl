@@ -4937,6 +4937,27 @@ else:
                 and incoming.get("control_surface") == "tmux" and incoming.get("role")):
             for field in ("role", "orch_kind", "succeeds"):
                 merged[field] = incoming.get(field)
+        # A restore or realign replays the recorded launch, so the record holds
+        # the conversation's LAST launch, not its first one. This covers a
+        # launch by id (no provisional launch id) and a provisional record
+        # merged later. Only a record written by a launch counts, and never an
+        # older one than the last recorded launch.
+        if (event["source"] == "legacy-promotion" and incoming.get("launched_by_cctrl") is True
+                and incoming.get("control_surface") == "tmux" and incoming_created >= last_launch
+                and any(isinstance(e, dict) and e.get("source") == "cctrl-launch" for e in incoming.get("ownership_evidence") or [])):
+            for field in ("profile", "profile_source", "auth_backend", "requested_model", "claude_config_dir",
+                          "profile_file", "launch_command", "mcp_mode"):
+                if field in merged or incoming.get(field) is not None:
+                    merged[field] = incoming.get(field)
+            # The peer name is the address others write to: only a launch that
+            # gives one changes it.
+            if incoming.get("peer"):
+                merged["peer"] = incoming["peer"]
+            # The same folder can be recorded under a shortcut a replay does
+            # not name, so these change only with the folder.
+            if incoming.get("cwd") and incoming.get("cwd") != record.get("cwd"):
+                for field in ("cwd", "target_kind", "target", "display_label"):
+                    merged[field] = incoming.get(field)
         combined = list(record.get("ownership_evidence") or []) + list(incoming.get("ownership_evidence") or [])
         if reclaim:
             combined.append({"source": "cctrl-reclaim", "source_instance": str(incoming.get("tmux_session")),
@@ -5043,6 +5064,13 @@ for field, value in updates.items():
     if field == "registered_by_cctrl" and record.get(field) is True and value is not True:
         print("registered_by_cctrl cannot be downgraded", file=sys.stderr); raise SystemExit(2)
     record[field] = value
+# A failed relaunch puts the previous launch facts back, and takes out the ones
+# an older record did not have.
+for field in payload.get("unset") or []:
+    if field in {"profile", "profile_source", "auth_backend", "requested_model", "claude_config_dir", "profile_file",
+                 "launch_command", "mcp_mode", "peer", "cwd", "target_kind", "target", "display_label",
+                 "role", "orch_kind", "succeeds", "purpose"}:
+        record.pop(field, None)
 
 if lifecycle_observation is not None:
     lifecycle_observations = list(record.get("lifecycle_observations") or [])
@@ -5401,11 +5429,33 @@ _session_update_metadata_field() {
         {version:1,event_id:$id,event_type:"observe",provider:$provider,provider_task_id:$task,
          host_id:$host,source:"cctrl-metadata",source_instance_id:$instance,
          source_sequence:$sequence,source_cursor:null,expected_record_digest:null,observed_at:$observed,
-         payload:{authority_class:"authoritative",set:(if $field == "_terminal_anchor_receipt" then ($value | fromjson) else {($field):(if $value == "" then null else $value end)} end)}}
+         payload:({authority_class:"authoritative"} + (
+            if $field == "_launch_facts" then ($value | fromjson)
+            else {set:(if $field == "_terminal_anchor_receipt" then ($value | fromjson) else {($field):(if $value == "" then null else $value end)} end)} end))}
     ' > "$event_file" || { rm -f "$event_file"; return 1; }
     result="$(_task_registry_apply_event "$record_key" "$event_file")" || { rm -f "$event_file"; return 1; }
     rm -f "$event_file"
     [[ "$(jq -r '.status' <<< "$result")" == "applied" ]]
+}
+
+# What a launch changes in the record of a conversation it resumes. Prints
+# {set:{...},unset:[...]}: applied as `_launch_facts` after a failed launch, it
+# puts the fields back as they were in RECORD_FILE.
+_launch_facts_saved() { # args: record_file
+    jq -c '. as $r | ["profile","profile_source","auth_backend","requested_model","claude_config_dir","profile_file",
+        "launch_command","mcp_mode","peer","cwd","target_kind","target","display_label","role","orch_kind","succeeds","purpose"]
+        | {set:(map(select(. as $f | $r | has($f)) | {key:., value:$r[.]}) | from_entries),
+           unset:map(select(. as $f | $r | has($f) | not))}' "$1" 2>/dev/null
+}
+
+_launch_facts_put_back() { # args: session record_file saved launch_command
+    # A launch that failed did not change what the conversation last ran with.
+    # Nothing is put back when a later launch has written the record since.
+    local session_name="$1" file="$2" saved="$3" command="$4"
+    [[ -n "$saved" && -f "$file" ]] || return 0
+    jq -e --arg c "$command" '.launch_command == $c' "$file" >/dev/null 2>&1 || return 0
+    _session_update_metadata_field "$session_name" _launch_facts "$saved" "$file" 2>/dev/null \
+        || echo -e "${YELLOW}cctrl: the launch failed, but its settings could not be taken out of the record $file.${RESET}" >&2
 }
 
 _task_record_transition() {
@@ -7306,10 +7356,10 @@ _launch_detached() {
         # Stop at a literal "--": everything after it is the initial prompt
         # text, not flags, and must never be scanned for "--model" by value.
         [[ "${passthrough[$_pt_i]}" == "--" ]] && break
-        if [[ "${passthrough[$_pt_i]}" == "--model" ]]; then
-            cli_model_for_metadata="${passthrough[$((_pt_i + 1))]:-}"
-            break
-        fi
+        case "${passthrough[$_pt_i]}" in
+            --model) cli_model_for_metadata="${passthrough[$((_pt_i + 1))]:-}"; break ;;
+            --model=*) cli_model_for_metadata="${passthrough[$_pt_i]#--model=}"; break ;;
+        esac
     done
     resolved_requested_model="$(_resolve_model "$detach_agent" "$cli_model_for_metadata" "$resolved_profile_file")"
     if [[ -n "$peer_identity" ]]; then
@@ -7681,10 +7731,18 @@ _launch_detached() {
     # D10b 3.5: remember what this call is about to overwrite, so a failed
     # new-session below only ever undoes what THIS call wrote. A resume merges
     # into the conversation's canonical task-*.json and repoints the index.
-    local _prev_index_ref="" _rec_preexisted=false
+    local _prev_index_ref="" _rec_preexisted=false _prev_facts=""
     CCTRL_LAST_LAUNCH_RECORD=""
     if [[ -n "$resume_id" ]]; then
         _launch_resume_record_file "$detach_agent" "$resume_id" >/dev/null && _rec_preexisted=true
+        [[ -n "$resume_rec" ]] && _prev_facts="$(_launch_facts_saved "$resume_rec" || true)"
+        # A replay passes the recorded profile as a flag; where it came from
+        # originally stays recorded.
+        if [[ -n "${_CCTRL_REPLAY:-}" && -n "$resume_rec" ]]; then
+            local _replay_source
+            _replay_source="$(jq -r --arg p "$resolved_profile" 'select((.profile // "") == $p) | .profile_source // empty' "$resume_rec" 2>/dev/null || true)"
+            [[ -n "$_replay_source" ]] && resolved_profile_source="$_replay_source"
+        fi
         _prev_index_ref="$(head -1 "$(_session_record_index_file "$session_name" 2>/dev/null)" 2>/dev/null || true)"
     fi
     if ! _session_write_metadata "$session_name" "$metadata_cwd" "$target_kind" "$metadata_target" "$display_label" "$final_purpose" "$initial_prompt" "$shell_cmd" "$peer_name" "$detach_agent" "$resume_id" "" \
@@ -7723,6 +7781,7 @@ _launch_detached() {
             task-*.json)
                 if [[ "$_rec_preexisted" == true ]]; then
                     # The conversation's own record is never deleted here (R5).
+                    _launch_facts_put_back "$session_name" "$_failed_rec" "$_prev_facts" "$shell_cmd"
                     echo -e "${YELLOW}cctrl: could not start tmux session $session_name (not live); the record of ${resume_id:-this conversation} was kept, not deleted.${RESET}" >&2
                     if [[ -n "$_prev_index_ref" && -f "$SESSION_METADATA_DIR/$_prev_index_ref" ]]; then
                         _session_record_index_update "$session_name" "$SESSION_METADATA_DIR/$_prev_index_ref" 2>/dev/null || true
@@ -7808,6 +7867,7 @@ _launch_detached() {
                 source "$SCRIPT_DIR/lib/health-check.sh"
             fi
             if ! _health_check_run "$session_name" "$detach_agent" "$health_check_timeout"; then
+                _launch_facts_put_back "$session_name" "$launch_rec" "$_prev_facts" "$shell_cmd"
                 echo -e "${RED}Detached session $session_name did not start: the agent exited during startup.${RESET}" >&2
                 return 1
             fi
@@ -20647,6 +20707,7 @@ _session_realign_flags() {
     jq -r '
         (if .profile then ["--profile", .profile] else [] end)
         + (if .model then ["--model", .model] else [] end)
+        + (if .permission_mode then ["--permission-mode", .permission_mode] else [] end)
         + (if .peer then ["--peer", .peer] else [] end)
         + (if .no_bridge == true then ["--no-bridge"] else [] end)
         + (if (.mcp_mode == "none" or .mcp_mode == "minimal") then ["--mcp", .mcp_mode] else [] end)

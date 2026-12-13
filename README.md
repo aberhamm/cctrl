@@ -1152,6 +1152,18 @@ changes the role family, which gives a new name). A bare `--resume` (picker) can
 unchanged. `CCTRL_RESUME_KEEP_NAME=0` turns the whole behaviour off. A failed `tmux new-session` no longer deletes the
 resumed conversation's task record.
 
+**The record holds the conversation's last launch.** A resume replaces the
+recorded profile (with its billing and profile file), model, launch command
+(permission mode, sandbox, `--no-bridge`), MCP mode and folder with what it
+really launched with, so a later `session restore` or `session doctor --fix`
+comes back the same way. This also holds for a resume WITHOUT `--profile`: it
+runs with the shortcut's or the default profile, or none, not with the one of
+the earlier launch, and that is what is recorded. Pass `--profile` again to stay
+on a profile that is not your default. The peer name changes only when a launch
+gives `--peer`; the label and role keep their own rules. A resume that is
+refused, that tmux cannot start, or whose agent exits during startup leaves all
+of these as they were.
+
 Several open records can claim one tmux name that is not live (a resume leaves
 its predecessor open). `session snapshot` now settles that when the evidence is
 clear: the claim with the newest transcript activity wins if it leads the next by

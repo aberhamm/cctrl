@@ -2158,6 +2158,256 @@ test_d10b_failed_new_session_keeps_canonical_record() {
     echo "ok: a failed new-session keeps the canonical record and still removes a fresh launch record"
 }
 
+# ── A resume records what it launched with ─────────────────────────────────
+# The record keeps the launch facts of a conversation's LAST launch (profile,
+# billing, model, launch command, MCP mode): a restore or a realign replays
+# them, so a stale profile could bring a session back on another account.
+
+_rlf_setup() {
+    # args: tag [agent]. Conversation RLF_ID was launched with profile old and
+    # every launch flag; RLF_OTHER is another conversation's record.
+    unset TMUX TMUX_PANE
+    _p2_setup "$1" '{}'
+    _lrec_tmux
+    RLF_AGENT="${2:-claude}"; RLF_ID="conv-$1-0001"; RLF_DIR="$TMPDIR/rlf-$1"
+    mkdir -p "$RLF_DIR/data"
+    ln -s "$ROOT/lib" "$RF_COPY/lib"
+    cat > "$RF_COPY/profiles/old.json" <<'JSON'
+{"agents":{"claude":{"model":"old-model","env":{"ANTHROPIC_API_KEY":"fixture"}},"codex":{"model":"old-model"}}}
+JSON
+    cat > "$RF_COPY/profiles/new.json" <<'JSON'
+{"agents":{"claude":{"model":"new-model","env":{"CLAUDE_CODE_USE_BEDROCK":"1"}},"codex":{"model":"new-model"}}}
+JSON
+    local out
+    local -a mode=(--permission-mode plan --mcp none)
+    [[ "$RLF_AGENT" == claude ]] || mode=(--sandbox read-only)
+    out="$(_rlf -r "$RLF_ID" --profile old --model flag-model "${mode[@]}" --peer "peer-$1" --role orchestrator --orch-kind repo --purpose "label one" "$RF_PROJ")"
+    RLF_S="$(_rf_session "$out")"
+    RLF_REC="$(_lrec_file "$RLF_ID")"
+    [[ -n "$RLF_S" && -f "$RLF_REC" ]] || fail "seed launch failed: $out"
+    out="$(_rlf -r "conv-$1-other" --profile old --purpose "label other" "$RF_PROJ")"
+    RLF_OTHER="$(_lrec_file "conv-$1-other")"
+    [[ -f "$RLF_OTHER" ]] || fail "second seed launch failed: $out"
+    RLF_OTHER_SUM="$(cksum < "$RLF_OTHER")"
+    [[ "$(_rlf_facts)" == "old old-model/flag-model" || "$(_rlf_facts)" == "old flag-model" ]] || fail "fixture facts: $(_rlf_facts)"
+    : > "$RF_LOG"
+}
+_rlf() { TMUX_FAKE_PANE_ID=%9 _p2 start -d --agent "$RLF_AGENT" "$@"; }
+_rlf_facts() { jq -r '[.profile // "-", .requested_model // "-"] | join(" ")' "$RLF_REC"; }
+_rlf_shape() { # the launch facts of a record, without its history
+    jq -cS '{profile,profile_source,auth_backend,requested_model,profile_file,claude_config_dir,launch_command,mcp_mode,peer,cwd,target,target_kind,display_label,role,orch_kind,succeeds,purpose,label_names_known, has:[has("profile"),has("mcp_mode")]}' "$RLF_REC"
+}
+_rlf_flags() { python3 "$ROOT/lib/snapshot_restore.py" launch-flags --record "$RLF_REC" | jq -cS .; }
+_rlf_same_identity() { # label, role and the other record are untouched
+    [[ "$(jq -r '[.purpose,.role,.orch_kind] | join("|")' "$RLF_REC")" == "★ label one|orchestrator|repo" ]] \
+        || fail "$1: label or role changed: $(jq -c '[.purpose,.role,.orch_kind]' "$RLF_REC")"
+    [[ "$(cksum < "$RLF_OTHER")" == "$RLF_OTHER_SUM" ]] || fail "$1: another conversation's record changed"
+}
+_rlf_snap_env() {
+    # args: command... -> run the copy's CLI on fixed evidence: the registry
+    # row of the conversation, nothing live.
+    local host
+    host="$(jq -r .host_id "$RLF_REC")"
+    printf '%s\n' "$host" > "$RLF_DIR/host-id"
+    printf '%s\n' '{"schema_version":1,"status":"available","observed_at":"2026-08-05T12:00:00Z","source_cursor":"p","processes":[],"error":null}' > "$RLF_DIR/process.json"
+    # A Codex owner is proven per restore (codex.json); the registry alone says unknown.
+    jq --arg tp "$RLF_AGENT/$2" '{schema_version:2, host_id, source_status:{registry:"available",tmux:"available",codex_provider:"available"}, source_errors:[],
+        rows:[{task_key:("provider:"+.provider+":"+.host_id+":"+.provider_task_id), provider, provider_task_id, host_id, origin,
+               execution_runtime:(if $tp == "codex/restore" then "unknown" else "tmux" end), control_owner:(if $tp == "codex/restore" then "unknown" else "cctrl" end),
+               lifecycle_state:(if $tp == "codex/restore" then "inactive" else "active" end), restore_strategy, registered_by_cctrl, launched_by_cctrl,
+               registration_provenance:[{source:"registry"}], launch_provenance:[{source:"launch-receipt"}], lineage, ownership_evidence:[], cwd,
+               display_title:.display_label, tmux_session, action_capabilities:{tmux_attach:{supported:false,reason:"no-live-cctrl-tmux-owner"}}}]}' \
+        "$RLF_REC" > "$RLF_DIR/catalogue.json"
+    jq -n --arg id "$RLF_ID" --arg host "$host" '{schema_version:1, kind:"codex_reconcile_result_v1", errors:[],
+        records:[{provider_task_id:$id, host_id:$host,
+          sources:({registry:"available",app_server:"confirmed-absence",tmux:"confirmed-absence",process_table:"confirmed-absence"} | map_values({status:.,source_cursor:"c",error:null})),
+          chosen_outcome:{control_owner:"unknown",execution_runtime:"unknown",lifecycle_state:"inactive",restore_strategy:"tmux-resume"}}]}' > "$RLF_DIR/codex.json"
+    : > "$RF_LOG"
+    CCTRL_HOST_ID_FILE="$RLF_DIR/host-id" CCTRL_DATA_DIR="$RLF_DIR/data" \
+        CCTRL_SNAPSHOT_CATALOGUE_FILE="$RLF_DIR/catalogue.json" CCTRL_SNAPSHOT_PROCESS_FILE="$RLF_DIR/process.json" \
+        CCTRL_RESTORE_CATALOGUE_FILE="$RLF_DIR/catalogue.json" CCTRL_RESTORE_PROCESS_FILE="$RLF_DIR/process.json" CCTRL_RESTORE_CODEX_EVIDENCE_FILE="$RLF_DIR/codex.json" \
+        CCTRL_FAKE_MEM_FREE_PCT=80 CCTRL_FAKE_SWAP_MB=0 CCTRL_FAKE_LOAD1=1 CCTRL_FAKE_COMPRESSED_PCT=1 CCTRL_FAKE_SWAPINS=0 CCTRL_RESTORE_GATE_SAMPLE=0 \
+        CCTRL_RESTORE_WAVE_PAUSE=0 TMUX_FAKE_PANE_ID=%9 _p2 "$@"
+}
+_rlf_snapshot() { # [directory]
+    printf '[]\n' > "$RLF_DIR/sessions.json"
+    local out
+    out="$(CCTRL_SNAPSHOT_SESSIONS_FILE="$RLF_DIR/sessions.json" _rlf_snap_env session snapshot --dir "${1:-$RLF_DIR/snapshots}" --json)" || fail "snapshot failed: $out"
+}
+_rlf_restored() { # [directory] -> the command the restore started the session with
+    local out
+    out="$(_rlf_snap_env session restore --from "${1:-$RLF_DIR/snapshots}/latest.json" --yes)" || fail "restore failed: $out"
+    grep '^SHELL_CMD=' "$RF_LOG" || fail "the restore started nothing: $out"
+}
+
+test_resume_with_another_profile_updates_the_record() {
+    _rlf_setup rlfnew
+    local out line
+    _rlf_snapshot "$RLF_DIR/before"
+    out="$(_rlf -r "$RLF_ID" --profile new "$RF_PROJ")"
+    [[ -n "$(_rf_session "$out")" ]] || fail "resume failed: $out"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--profile new"
+    [[ "$(_rlf_facts)" == "new new-model" ]] || fail "the record keeps the profile of an earlier launch: $(_rlf_facts)"
+    [[ "$(_lrec_get "$RLF_ID" auth_backend)/$(_lrec_get "$RLF_ID" profile_source)" == bedrock/explicit ]] || fail "billing: $(_rlf_shape)"
+    [[ "$(_lrec_get "$RLF_ID" profile_file)" -ef "$RF_COPY/profiles/new.json" ]] || fail "profile file: $(_rlf_shape)"
+    [[ "$(_rlf_flags)" == '{"agent":"claude","orch_kind":"repo","profile":"new","role":"orchestrator"}' ]] \
+        || fail "a replay would use flags the last launch did not have: $(_rlf_flags)"
+    _rlf_same_identity "resume --profile new"
+    # The snapshot taken now, and the one taken before, both restore the profile last used.
+    _rlf_snapshot
+    for line in "$RLF_DIR/snapshots" "$RLF_DIR/before"; do
+        out="$(_rlf_restored "$line")"
+        assert_contains "$out" "--profile new"
+        assert_not_contains "$out" "--profile old"
+        assert_not_contains "$out" "flag-model"
+        [[ "$(_rlf_facts)" == "new new-model" ]] || fail "the restore changed the recorded profile: $(_rlf_facts)"
+        _rlf_same_identity restore
+    done
+    echo "ok: a resume with another --profile is what the record, a snapshot and a restore hold"
+}
+
+test_resume_without_profile_records_what_was_launched() {
+    _rlf_setup rlfnone
+    local out
+    # No default profile: the process runs without one.
+    out="$(_rlf -r "$RLF_ID" "$RF_PROJ")"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--profile none"
+    [[ "$(_rlf_facts) $(_lrec_get "$RLF_ID" auth_backend)" == "- - subscription" ]] || fail "no profile was used, the record says: $(_rlf_shape)"
+    _rlf_same_identity "resume without --profile"
+    _rlf_snapshot
+    assert_contains "$(_rlf_restored)" "--profile none"
+    # A configured default: the process runs with that one.
+    printf '{"defaultAgent":"codex","defaultProfile":"new"}\n' > "$RF_COPY/data/config.json"
+    : > "$RF_LOG"
+    out="$(_rlf -r "$RLF_ID" "$RF_PROJ")"
+    assert_contains "$(grep '^SHELL_CMD=' "$RF_LOG")" "--profile new"
+    [[ "$(_rlf_facts) $(_lrec_get "$RLF_ID" profile_source)" == "new new-model default" ]] || fail "the default profile was used, the record says: $(_rlf_shape)"
+    _rlf_snapshot
+    assert_contains "$(_rlf_restored)" "--profile new"
+    [[ "$(_lrec_get "$RLF_ID" profile_source)" == default ]] || fail "a restore changed where the profile came from: $(_lrec_get "$RLF_ID" profile_source)"
+    echo "ok: a resume without --profile records the profile it really ran with"
+}
+
+test_resume_updates_the_other_launch_flags() {
+    _rlf_setup rlfflags
+    local out dir2="$RLF_DIR/moved"
+    mkdir -p "$dir2"; dir2="$(cd "$dir2" && pwd)"
+    [[ "$(_lrec_get "$RLF_ID" mcp_mode)" == none ]] || fail "fixture: mcp_mode $(_lrec_get "$RLF_ID" mcp_mode)"
+    out="$(_rlf -r "$RLF_ID" --profile new --model=inline-model --permission-mode acceptEdits --peer peer-rlfflags-b --no-bridge "$dir2")"
+    [[ "$(_rlf_facts)" == "new inline-model" ]] || fail "facts: $(_rlf_facts): $out"
+    [[ "$(jq -cS 'del(.agent,.role,.orch_kind)' <<< "$(_rlf_flags)")" == '{"model":"inline-model","no_bridge":true,"peer":"peer-rlfflags-b","permission_mode":"acceptEdits","profile":"new"}' ]] \
+        || fail "flags: $(_rlf_flags)"
+    [[ -z "$(_lrec_get "$RLF_ID" mcp_mode)" ]] || fail "the launch had every MCP server, the record says: $(_lrec_get "$RLF_ID" mcp_mode)"
+    [[ "$(_lrec_get "$RLF_ID" peer)" == peer-rlfflags-b ]] || fail "peer: $(_lrec_get "$RLF_ID" peer)"
+    [[ "$(_lrec_get "$RLF_ID" cwd)|$(_lrec_get "$RLF_ID" display_label)" == "$dir2|$dir2" ]] || fail "folder: $(_rlf_shape)"
+    _rlf_same_identity "resume with other flags"
+    _rlf_snapshot
+    out="$(_rlf_restored)"
+    assert_contains "$out" "cd $dir2 "
+    assert_contains "$out" "--model inline-model"
+    assert_contains "$out" "--permission-mode acceptEdits"
+    assert_contains "$out" "--peer peer-rlfflags-b"
+    assert_not_contains "$out" "CCTRL_LAUNCH_MCP_MODE"
+    # Without --peer the session keeps the address others write to.
+    out="$(_rlf -r "$RLF_ID" --mcp minimal "$dir2" -- try it with --model opus --profile old)"
+    [[ "$(_rlf_flags)" == '{"agent":"claude","mcp_mode":"minimal","orch_kind":"repo","profile":"none","role":"orchestrator"}' ]] \
+        || fail "words of the prompt were taken for flags: $(_rlf_flags)"
+    [[ "$(_lrec_get "$RLF_ID" mcp_mode)" == minimal ]] || fail "mcp_mode: $(_lrec_get "$RLF_ID" mcp_mode)"
+    [[ "$(_lrec_get "$RLF_ID" peer)" == peer-rlfflags-b ]] || fail "the peer name was dropped: $(_rlf_shape)"
+    echo "ok: a resume records its model, permission mode, peer, MCP mode, bridge choice and folder"
+}
+
+test_codex_resume_with_another_profile_updates_the_record() {
+    _rlf_setup rlfcx codex
+    local out
+    out="$(_rlf -r "$RLF_ID" --profile new --sandbox workspace-write "$RF_PROJ")"
+    [[ "$(_rlf_facts) $(_lrec_get "$RLF_ID" auth_backend)" == "new new-model codex" ]] || fail "record: $(_rlf_shape): $out"
+    [[ "$(jq -r '[.profile,.sandbox,.model // "-"] | join(" ")' <<< "$(_rlf_flags)")" == "new workspace-write -" ]] || fail "flags: $(_rlf_flags)"
+    _rlf_same_identity "codex resume"
+    _rlf_snapshot
+    out="$(_rlf_restored)"
+    assert_contains "$out" "--profile new"
+    assert_contains "$out" "--sandbox workspace-write"
+    echo "ok: a Codex resume with another --profile is what the record and a restore hold"
+}
+
+test_failed_or_refused_resume_keeps_the_recorded_launch() {
+    _rlf_setup rlffail
+    local out before rc gone legacy
+    before="$(_rlf_shape)"
+    # Refused before anything starts.
+    rc=0; out="$(_rlf -r "$RLF_ID" --profile missing "$RF_PROJ")" || rc=$?
+    [[ "$rc" != 0 && "$(_rlf_shape)" == "$before" ]] || fail "an unknown profile (rc $rc) changed the record: $(_rlf_shape)"
+    # tmux could not start the session.
+    rc=0; out="$(TMUX_FAKE_FAIL_NEW_SESSION="$RLF_S" _rlf -r "$RLF_ID" --profile new --mcp minimal --role worker -n "label two" "$RF_PROJ")" || rc=$?
+    assert_contains "$out" "could not start tmux session"
+    [[ "$rc" != 0 && "$(_rlf_shape)" == "$before" ]] || fail "a failed start (rc $rc) changed the record: $before -> $(_rlf_shape)"
+    # The agent exited during startup.
+    rm "$RF_COPY/lib"; mkdir "$RF_COPY/lib"
+    printf '_health_check_run() { return 1; }\n' > "$RF_COPY/lib/health-check.sh"
+    rc=0; out="$(CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --profile new --mcp minimal --peer other-rlffail --role worker -n "label two" "$RF_PROJ")" || rc=$?
+    assert_contains "$out" "did not start"
+    [[ "$rc" != 0 && "$(_rlf_shape)" == "$before" ]] || fail "an agent that exited at startup (rc $rc) changed the record: $before -> $(_rlf_shape)"
+    _rlf_same_identity "failed resumes"
+    # A record without the newer fields gets none of them back as empty ones.
+    jq 'del(.profile,.profile_source,.auth_backend,.requested_model,.profile_file,.claude_config_dir,.mcp_mode)' "$RLF_REC" > "$RLF_REC.tmp" && mv "$RLF_REC.tmp" "$RLF_REC"
+    legacy="$(_rlf_shape)"
+    out="$(CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --profile new "$RF_PROJ" || true)"
+    gone="$(_rlf_shape)"
+    [[ "$gone" == "$legacy" ]] || fail "an older record was not put back as it was: $legacy -> $gone"
+    echo "ok: a refused or failed resume leaves the recorded launch as it was"
+}
+
+test_realign_replays_the_profile_last_launched() {
+    _rlf_setup rlfral
+    local out
+    out="$(_rlf -r "$RLF_ID" --profile new --permission-mode plan "$RF_PROJ")"
+    local s; s="$(_rf_session "$out")"
+    _p2_live "$s"
+    : > "$RF_LOG"
+    out="$(PATH="$TMPDIR:$PATH" TMUX_LOG="$RF_LOG" TMUX_FAKE_STATE="$P2_STATE" CCTRL_HOST_PREFIX=ms CCTRL_PURPOSE_PROMPT=never CCTRL_ATTACH_PROMPT=never CCTRL_NO_MAIN=1 \
+        "$BASH" -c 'source "$0"; _session_realign "$1" "$2" "$3" "label one"' "$RF_COPY/cctrl" "$s" "$RF_PROJ" "$RLF_ID" 2>&1 </dev/null)" || fail "realign: $out"
+    out="$(grep '^SHELL_CMD=' "$RF_LOG")"
+    assert_contains "$out" "--profile new"
+    assert_contains "$out" "--permission-mode plan"
+    [[ "$(_rlf_facts) $(jq -r .permission_mode <<< "$(_rlf_flags)")" == "new new-model plan" ]] || fail "after the realign: $(_rlf_flags)"
+    _rlf_same_identity realign
+    echo "ok: a realign relaunches with the profile and permission mode last used and keeps them recorded"
+}
+
+test_resume_through_host_updates_the_remote_record() {
+    _rlf_setup rlfhost
+    local out
+    # What --host runs on the remote machine.
+    out="$(CCTRL_HOST_PREFIX=ms _p2 start -d --agent claude --profile new --resume="$RLF_ID" "$RF_PROJ")"
+    [[ "$(_rlf_facts)" == "new new-model" ]] || fail "record: $(_rlf_facts): $out"
+    assert_contains "$(_lrec_get "$RLF_ID" launch_command)" "--resume=$RLF_ID"
+    _rlf_same_identity "--host resume"
+    echo "ok: the launch --host runs records its profile too"
+}
+
+test_promoted_relaunch_updates_the_launch_command_too() {
+    # -c or a picker resume learns its conversation after the launch: its
+    # provisional record is merged into the conversation's own one.
+    _rlf_setup rlfprom
+    local out prov
+    out="$(_rlf -c --profile new "$RF_PROJ")"
+    prov="$(_lrec_byname "$(_rf_session "$out")")"
+    [[ "${prov##*/}" == launch-*.json ]] || fail "expected a provisional record: $prov"
+    CCTRL_HOST_PREFIX=ms cctrl_source_eval '_session_update_metadata_field "$1" conversation_id "$2"' "$(_rf_session "$out")" "$RLF_ID" || fail "promotion failed"
+    [[ "$(_rlf_facts) $(jq -r '.model // "-"' <<< "$(_rlf_flags)")" == "new new-model -" ]] || fail "flags: $(_rlf_flags)"
+    [[ -z "$(_lrec_get "$RLF_ID" mcp_mode)" ]] || fail "mcp_mode: $(_lrec_get "$RLF_ID" mcp_mode)"
+    # An older launch that is merged late does not win.
+    local before rec2="$CCTRL_SESSION_METADATA_DIR/launch-00000000-0000-4000-8000-000000000f11.json"
+    before="$(_rlf_shape)"
+    jq --arg s "$(_rf_session "$out")" '.provider_task_id=null | .conversation_id=null | .lifecycle_state="provisional" | .provisional_launch_id="00000000-0000-4000-8000-000000000f11"
+        | .created_at="2020-01-01T00:00:00Z" | .profile="old" | .launch_command="cctrl start --profile old" | .ownership_evidence |= map(.observed_at="2020-01-01T00:00:00Z")' "$RLF_REC" > "$rec2"
+    cctrl_source_eval '_task_record_promote_legacy "$1" "$2"' "$rec2" "$RLF_ID" >/dev/null || fail "late promotion failed"
+    rm -f "$rec2"
+    [[ "$(_rlf_shape)" == "$before" ]] || fail "an older launch replaced the newer one: $before -> $(_rlf_shape)"
+    echo "ok: a relaunch that learns its conversation later records its whole launch"
+}
+
 _d10b_fixture() {
     # args: tag conv-id recorded-name [extra start flags...]
     # Seeds the conversation's canonical record with one launch, rewrites its

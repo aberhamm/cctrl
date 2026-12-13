@@ -292,6 +292,8 @@ def record_flags(record: dict[str, Any]) -> dict[str, Any]:
         index = 0
         while index < len(argv):
             token = argv[index]
+            if token == "--":
+                break  # the rest is the prompt, not flags
             if token == "--no-bridge":
                 flags["no_bridge"] = True
             elif token in names and index + 1 < len(argv):
