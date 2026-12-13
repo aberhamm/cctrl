@@ -883,7 +883,7 @@ PANE
 
     # Plan 114 (c): a bypass argv and a missing flag both skip the socket and
     # take the checked tmux paste of the same cctrl nudge line.
-    local gate_s gate_p gate_r gate_out
+    local gate_s gate_p gate_r gate_out gate_pane
     for gate_s in "rtbyp:$s_byp:recipient-bypass" "rtunk:$s_unk:recipient-mode-unknown"; do
         gate_p="${gate_s%%:*}"; gate_r="${gate_s##*:}"; gate_s="${gate_s#*:}"; gate_s="${gate_s%:*}"
         env "${env[@]}" "$ROOT/cctrl" peer send "$gate_p" --from rtorch --json -- "gate $gate_p" >/dev/null
@@ -893,8 +893,8 @@ PANE
             || { _rt110_cleanup; fail "$gate_p: expected a tmux nudge with socket_skipped_reason $gate_r: $gate_out"; }
         jq -se --arg p "$gate_p" '[.[] | select(.to == $p) | .history[]? | select(.event == "nudge")] | length > 0 and all(.adapter == "tmux")' "$data/messages.jsonl" >/dev/null \
             || { _rt110_cleanup; fail "$gate_p: history must record the nudge as adapter tmux"; }
-        for i in 1 2 3 4 5 6 7 8 9 10; do tmux capture-pane -p -t "=$gate_s:" | grep -q '\[cctrl\]' && break; sleep 0.2; done
-        tmux capture-pane -p -t "=$gate_s:" | grep -q '\[cctrl\]' || { _rt110_cleanup; fail "$gate_p: the nudge did not reach the pane"; }
+        for i in 1 2 3 4 5 6 7 8 9 10; do gate_pane="$(tmux capture-pane -p -t "=$gate_s:")" && grep -q '\[cctrl\]' <<< "$gate_pane" && break; sleep 0.2; done
+        { gate_pane="$(tmux capture-pane -p -t "=$gate_s:")" && grep -q '\[cctrl\]' <<< "$gate_pane"; } || { _rt110_cleanup; fail "$gate_p: the nudge did not reach the pane"; }
     done
     sleep 0.3
     [[ "$(wc -l < "$frames" | tr -d ' ')" -eq 1 ]] || { _rt110_cleanup; fail "bypass/unknown recipients got socket frames: $(cat "$frames")"; }
@@ -1767,8 +1767,8 @@ test_peer_contract_docs() {
     n="$(awk '/^## Peer messaging/{f=1;next}/^## /{if(f)exit}f' "$agents" | wc -l | tr -d ' ')"
     [[ "$n" -le 42 ]] || fail "AGENTS.md peer contract too long ($n lines > 42)"
     # Public-repo hygiene: no environment specifics inside the contract section.
-    if awk '/^## Peer messaging/{f=1;next}/^## /{if(f)exit}f' "$agents" \
-        | grep -Eq 'TMUX--|home\.[A-Za-z0-9-]+\.|\.ts\.net|homelab|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|:[0-9]{4}\b'; then
+    if grep -Eq 'TMUX--|home\.[A-Za-z0-9-]+\.|\.ts\.net|homelab|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|:[0-9]{4}\b' \
+        <<< "$(awk '/^## Peer messaging/{f=1;next}/^## /{if(f)exit}f' "$agents")"; then
         fail "AGENTS.md peer contract contains environment specifics"
     fi
     echo "ok: peer operating contract in AGENTS.md + CLAUDE.md routing + README envelope/overview/limitation docs"

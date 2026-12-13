@@ -92,7 +92,7 @@ test_restore_fm_first() {
     [[ "$rc" -eq 0 ]] || fail "boot restore failed (rc=$rc): $out"
     [[ "$(sed -n 1p "$dir/launch.log")" == *"conv-ddd-444"* ]] || fail "the fleet manager must launch first: $(cat "$dir/launch.log")"
     assert_contains "$(sed -n 1p "$dir/launch.log")" "--health-check-timeout 180"
-    ! sed -n '2,$p' "$dir/launch.log" | grep -q -- "--health-check-timeout" || fail "only the fleet manager carries the long health timeout: $(cat "$dir/launch.log")"
+    ! grep -q -- "--health-check-timeout" <<< "$(sed -n '2,$p' "$dir/launch.log")" || fail "only the fleet manager carries the long health timeout: $(cat "$dir/launch.log")"
     jq -e '.results[0].provider_task_id == "conv-ddd-444" or any(.results[]; .provider_task_id=="conv-ddd-444" and .phase=="fm")' <<< "$out" >/dev/null || fail "fm phase not reported: $out"
     jq -e '.fm.result == "restored" and .fm.health_status == "ready" and .run_id != null and .boot_id == "1780000000"' <<< "$out" >/dev/null || fail "fm summary wrong: $(jq -c '.fm,.run_id,.boot_id' <<< "$out")"
     echo "ok: the fleet manager launches first with its own health timeout"
@@ -906,7 +906,7 @@ test_restore_launch_env_scrubbed() {
     _restore_fixture "$dir"
     TMUX=/tmp/fake,1,0 CCTRL_TMUX_CONTEXT=1 CCTRL_SESSION_NAME=TMUX--ms--caller _restore_run "$dir" --yes --quiet >/dev/null 2>&1 || fail "restore failed"
     [[ "$(wc -l < "$dir/launch.log.env" | tr -d ' ')" -eq 4 ]] || fail "expected one env record per launch: $(cat "$dir/launch.log.env")"
-    ! grep -v 'TMUX=\[\] CCTRL_TMUX_CONTEXT=\[\] CCTRL_SESSION_NAME=\[\]' "$dir/launch.log.env" | grep -q . || fail "a launch inherited the caller's session identity: $(cat "$dir/launch.log.env")"
+    ! grep -q . <<< "$(grep -v 'TMUX=\[\] CCTRL_TMUX_CONTEXT=\[\] CCTRL_SESSION_NAME=\[\]' "$dir/launch.log.env")" || fail "a launch inherited the caller's session identity: $(cat "$dir/launch.log.env")"
     assert_contains "$(head -n 1 "$dir/launch.log.env")" "CCTRL_HC_AUTO_RESUME_SUMMARY=[]"
     echo "ok: every launch runs with the caller's session identity removed"
 }

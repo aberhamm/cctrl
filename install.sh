@@ -37,7 +37,8 @@ add_to_path() {
     dim "Added ~/.local/bin to PATH in $(basename "$file")"
 }
 
-if ! echo "$PATH" | tr ':' '\n' | grep -q "$BIN_DIR"; then
+# Here-string, not a pipe: under pipefail grep -q exits early and SIGPIPEs the writer (SC2337).
+if ! grep -q "$BIN_DIR" <<< "$(echo "$PATH" | tr ':' '\n')"; then
     if [ -n "${ZSH_VERSION:-}" ] || [ "$(basename "$SHELL")" = "zsh" ]; then
         add_to_path "$HOME/.zprofile"
     else
