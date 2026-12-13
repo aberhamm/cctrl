@@ -951,7 +951,7 @@ cctrl session prune --older-than 24h --yes   # ...and close them
 of alignment with the tmux session name. `--fix` repairs what it can.
 
 `--fix` realigns such a session by closing it and resuming the conversation with
-its last launch's profile. If that profile (or the one a shortcut or the default
+its last launch's profile; a recorded `--profile none` stays `none`. If that profile (or the one a shortcut or the default
 would give) is missing, unreadable or invalid, the session is left running and
 unchanged, the reason and the next step go to stderr, and `--fix` exits 1 after
 the other sessions were handled. `--json` carries the reason in `realign_blocked`.

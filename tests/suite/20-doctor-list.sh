@@ -490,7 +490,7 @@ test_realign_checks_profiles_from_shortcuts() {
 test_realign_without_a_profile_is_unchanged() {
     _rlp_setup rlpnone
     local x line
-    for x in '{}' '{"profile":null}' '{"launch_command":"cctrl start --foreground --profile none"}' '{"profile":"planp"}'; do
+    for x in '{}' '{"profile":null}' '{"profile":"planp"}'; do
         _rlp_record "$RLP_BAD" "$x"
         RLP_SEAM=1 _rlp_doctor --fix --yes --json
         line="$(grep -- "--name $RLP_BAD" "$RLP_D/relaunch" || true)"
@@ -503,6 +503,35 @@ test_realign_without_a_profile_is_unchanged() {
     RLP_SEAM=1 _rlp_doctor --fix --yes --json
     [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .action)" == realigned* ]] || fail "missing default: rc $RLP_RC $RLP_ERR"
     echo "ok: realign of a session without a profile is unchanged"
+}
+
+test_realign_replays_a_recorded_profile_none() {
+    # Left out, the relaunch would take the shortcut's, the folder's or the
+    # default profile: possibly another account. A restore passes it too.
+    _rlp_setup rlpnone2
+    local dir="$RLP_D/rlpnone2-bad" line cfg sc target x none='{"launch_command":"cctrl start --foreground --profile none"}'
+    while IFS='|' read -r target sc cfg x; do
+        printf '%s\n' "${sc//@D@/$dir}" > "$RF_COPY/data/shortcuts.json"
+        printf '%s\n' "$cfg" > "$RF_COPY/data/config.json"
+        _rlp_record "$RLP_BAD" "$(jq -c --arg t "${target:-$dir}" '. + {target:$t}' <<< "${x:-$none}")"
+        RLP_SEAM=1 _rlp_doctor --fix --yes --json
+        line="$(grep -- "--name $RLP_BAD" "$RLP_D/relaunch" || true)"
+        [[ "$RLP_RC" == 0 && "$(_rlp_row "$RLP_BAD" .action)" == realigned* ]] || fail "$sc $cfg $x: rc $RLP_RC $(_rlp_row "$RLP_BAD" .) $RLP_ERR"
+        assert_contains "$line" "--profile none"
+    done <<'CASES'
+@sc|{"sc":{"dir":"@D@","profile":"good"}}|{}|
+@sc|{"sc":{"dir":"@D@","profile":"gone"}}|{}|
+|{"sc":{"dir":"@D@","profile":"good"}}|{}|{"profile":"none"}
+|{}|{"defaultProfile":"good"}|
+CASES
+    # For real: the new session has no profile, although the folder gives one.
+    printf '{"sc":{"dir":"%s","profile":"good"}}\n' "$dir" > "$RF_COPY/data/shortcuts.json"
+    _rlp_record "$RLP_BAD" "$none"
+    _rlp_doctor --fix --yes
+    line="$(grep '^SHELL_CMD=' "$RF_LOG" | grep -- "--name $RLP_BAD" || true)"
+    [[ "$RLP_RC" == 0 && -n "$line" ]] || fail "not relaunched: rc $RLP_RC $RLP_OUT $RLP_ERR"
+    assert_not_contains "$line" "--profile good"
+    echo "ok: realign keeps a recorded --profile none"
 }
 
 # --- plan 021: opt-in autoheal of DEAD remote-control bridges ---------------

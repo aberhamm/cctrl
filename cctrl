@@ -20864,7 +20864,7 @@ _session_realign_blocked() {
     elif [[ -d "${target/#\~/$HOME}" ]]; then
         key="$(_shortcut_for_dir "$(cd "${target/#\~/$HOME}" && pwd)" || true)"
     fi
-    [[ "$profile" != none ]] || profile=""  # _session_realign_flags passes none of it on either
+    [[ "$profile" != none ]] || return 0  # recorded without one, and relaunched with --profile none
     label="Profile '$profile'"
     if [[ -z "$profile" ]]; then
         [[ -z "$key" ]] || sc_profile="$(jq -r --arg k "$key" '.[$k].profile // empty' "$SHORTCUTS_FILE" 2>/dev/null || true)"
@@ -20899,7 +20899,7 @@ _session_realign_flags() {
     # failure here must never block the realign itself.
     # The flags are those of the conversation running in the session, never of
     # another one recorded under its name (without a record: none).
-    local old_name="$1" out='{}' profile role role_info role_kind role_src rec note
+    local old_name="$1" out='{}' role role_info role_kind role_src rec note
     rec="$(_session_live_record_file "$old_name" || true)"
     if [[ -n "$rec" ]]; then
         # Flags that cannot be read never mean more access than before.
@@ -20908,13 +20908,10 @@ _session_realign_flags() {
         note="$(jq -r '.access_note // empty' <<< "$out" 2>/dev/null)"
         [[ -z "$note" ]] || echo "Realigning $old_name with stricter access: $note" >&2
     fi
-    profile="$(jq -r '.profile // empty' <<< "$out" 2>/dev/null)"
-    # A recorded "none" is left out, as before. A profile that no longer
-    # exists is passed on, never dropped: the launch then refuses, and
-    # _session_realign_blocked stops a realign before anything is closed.
-    if [[ "$profile" == none ]]; then
-        out="$(jq 'del(.profile)' <<< "$out" 2>/dev/null)"
-    fi
+    # A recorded "none" is passed on, or the launch would take the profile of
+    # the shortcut, the folder or the default. One that no longer exists is
+    # passed on too: the launch then refuses, and _session_realign_blocked
+    # stops a realign before anything is closed.
     jq -r '
         (if .profile then ["--profile", .profile] else [] end)
         + (if .model then ["--model", .model] else [] end)
