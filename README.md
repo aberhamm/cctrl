@@ -1147,8 +1147,8 @@ cwd, or, for a repo orchestrator, a name outside the `orch-<repo>` family; fleet
 managers keep their `fleet-<runtime>` name. The launch receipt
 (`CCTRL_LAUNCH_RECEIPT_FILE`) gains `name_source` (`recorded`,
 `recorded-suffixed`, `derived`, `pinned`). Once the session runs, the record's
-tmux name follows it, so the next resume starts from the latest name. A bare
-`--resume` (picker) cannot know the record, so it prints a hint and is otherwise
+tmux name follows it, so the next resume starts from the latest name (unless it
+changes the role family, which gives a new name). A bare `--resume` (picker) cannot know the record, so it prints a hint and is otherwise
 unchanged. `CCTRL_RESUME_KEEP_NAME=0` turns the whole behaviour off. A failed `tmux new-session` no longer deletes the
 resumed conversation's task record.
 
@@ -1157,7 +1157,10 @@ its predecessor open). `session snapshot` now settles that when the evidence is
 clear: the claim with the newest transcript activity wins if it leads the next by
 `--tie-margin` (120 s) and the claims share a cwd, and the row carries
 `tie_break` evidence and lists the losers in `shadowed_task_ids`. Thin evidence
-(no transcript, a close race, different cwds) still gives an `unknown` row.
+(no transcript, a close race, different cwds) falls back to the pane start
+times cctrl stored at launch: when every claim has one for this name, the newest
+pane held the name last and its conversation is chosen, unless another one was
+active later. Otherwise the row stays `unknown`.
 Restore skips a name whose losing sibling is running.
 
 Separately, `cctrl start -r <id>` and `cctrl @name -r <id>` run from inside a
@@ -1486,11 +1489,18 @@ it starts tmux, and prints one line naming the live fleet manager). `restore`
 and `doctor --fix` bypass the guard (a restored fleet manager beside a live one
 comes back under its recorded name with the next free `--N` and the restore summary says so). `cctrl
 session ls` prints a footer line for orchestrators of unknown kind and a
-warning when two fleet managers of a runtime are live.
+warning when two fleet managers of a runtime are live. The guard counts a
+session by its tmux options and by the record of the conversation running in it.
+When it cannot tell (a tmux server that does not answer, a record that cannot be
+read) the launch or `set-role` is refused with exit 65.
 
-`session set-role` writes the record and the `@cctrl_role` / `@cctrl_orch_kind`
-tmux options. It never renames or restarts a session and relabels only with
-`--relabel` (the canonical star label, for an orchestrator of known kind).
+`session set-role` sets the `@cctrl_role` / `@cctrl_orch_kind` tmux options, then
+writes the record of the conversation that runs in the session. If that
+conversation has no record (after `/clear`), it says `tmux options only`. Every
+reader of a live session's role takes the tmux options first. If the options
+cannot be set, set-role fails and the record is not written. A role held only in
+the options ends with the session: a restore cannot replay it. set-role never
+renames or restarts a session and relabels only with `--relabel` (the canonical star label, for an orchestrator of known kind).
 `--orch-kind fleet` goes through the guard (the session itself excluded).
 
 **Labels stay put (`reconcile-names`).** `cctrl session reconcile-names` pulls a

@@ -1234,10 +1234,14 @@ test_death_the_fleet_manager_obeys_the_cap_too() {
 }
 
 test_death_the_fleet_manager_launches_first() {
-    local dir out rc=0 dg
+    local dir out rc=0 dg rec
     dir="$(_death_tmp fmfirst)"
     _death_fixture "$dir"
     _death_set_snapshot "$dir" '(.tasks[] | select(.provider_task_id == "conv-bbb-222") | .launch_flags) += {role:"orchestrator",orch_kind:"fleet"}'
+    # The role a snapshot captured is the record's own, so the record has it too.
+    rec="$dir/session-metadata/rec-TMUX--homelab.json"
+    jq '. + {role:"orchestrator",orch_kind:"fleet"}' "$rec" > "$dir/x.json" && mv "$dir/x.json" "$rec"
+    _death_touch_at "$rec" $(( $(date +%s) - 7200 ))
     dg="$(_death_digest "$dir")"
     out="$(CCTRL_RESTORE_WAVE_SIZE=1 _death_run "$dir" --only-exact TMUX--cctrl --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
     [[ "$(_restore_spawn_count "$dir")" == 2 ]] || fail "both rows must launch: $out"

@@ -73,12 +73,23 @@ class Fixture:
         self.test.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def plan(self, snapshot_tasks, cat_rows, process=None, strict=False, sessions=None):
+    def record(self, file, task_id, tmux, command, **extra):
+        """One launch record; `file` sets its place in path order."""
+        meta = self.root / "meta"
+        meta.mkdir(exist_ok=True)
+        data = dict(schema_version=2, provider="claude", provider_task_id=task_id, host_id=HOST, tmux_session=tmux,
+                    name=tmux, launch_command=command, last_observed_at=NOW)
+        data.update(extra)
+        (meta / f"{file}.json").write_text(json.dumps(data))
+
+    def plan(self, snapshot_tasks, cat_rows, process=None, strict=False, sessions=None, records=False):
         snapshot = {"schema_version": 2, "host_id": HOST, "hostname": "fixture", "tasks": snapshot_tasks}
         args = ["plan", "--snapshot", self.write("snap.json", snapshot), "--catalogue", self.write("cat.json", catalogue(cat_rows)),
                 "--process", self.write("proc.json", process or process_doc()), "--host-id", HOST, "--hostname", "fixture"]
         if strict:
             args.append("--strict")
+        if records:
+            args += ["--metadata-dir", str(self.root / "meta")]
         sessions_dir = self.root / "claude-sessions"
         sessions_dir.mkdir(exist_ok=True)
         for pid, session_id in (sessions or {}).items():
@@ -452,6 +463,125 @@ class TieBreakTests(unittest.TestCase):
         self.assertEqual(row["provider_task_id"], "live-1")
         self.assertEqual(row["recovery_action"], "already-live")
         self.assertNotIn("tie_break", row)
+
+
+class LaunchFlagsOwnerTests(unittest.TestCase):
+    """Two conversations recorded under one tmux name: each gets its own launch
+    flags, whichever record comes first in path order."""
+
+    NAME = "TMUX--dup"
+    A = {"profile": "personal", "model": "opus", "role": "worker"}
+    B = {"profile": "work", "model": "sonnet", "mcp_mode": "none", "role": "orchestrator", "orch_kind": "repo"}
+
+    def records(self, fx, which="ab", order="ab"):
+        for who in which:
+            flags = self.A if who == "a" else self.B
+            extra = {k: v for k, v in flags.items() if k != "model"}
+            extra["auth_backend"] = "subscription" if who == "a" else "bedrock"
+            fx.record(f"{order.index(who)}-{who}", f"conv-{who}", self.NAME,
+                      f"claude --model {flags['model']} --profile {flags['profile']}", **extra)
+
+    def test_capture_takes_the_flags_of_the_rows_own_conversation(self):
+        for order in ("ab", "ba"):
+            for live in (True, False):
+                with self.subTest(order=order, live=live):
+                    fx = Fixture(self)
+                    self.records(fx, order=order)
+                    rows = [claim("conv-a", self.NAME), claim("conv-b", self.NAME, lifecycle_state="closed")]
+                    sessions = [{"name": self.NAME, "agent": "claude", "session_id": "conv-a", "dir": "/tmp/work"}] if live else []
+                    doc = fx.capture(rows, sessions)
+                    row = [t for t in doc["tasks"] if t["provider_task_id"] == "conv-a"][0]
+                    self.assertEqual(row["launch_flags"], self.A)
+
+    def test_capture_never_borrows_the_flags_of_another_conversation(self):
+        fx = Fixture(self)
+        self.records(fx, which="b")
+        doc = fx.capture([claim("conv-a", self.NAME)])
+        self.assertEqual([t["launch_flags"] for t in doc["tasks"] if t["provider_task_id"] == "conv-a"], [{}])
+
+    def test_capture_keeps_a_record_without_an_id(self):
+        # Legacy records hold no conversation id: one such record is not ambiguous.
+        fx = Fixture(self)
+        fx.record("legacy", None, self.NAME, "claude --model haiku", schema_version=1)
+        doc = fx.capture([claim("conv-a", self.NAME)])
+        self.assertEqual(doc["tasks"][0]["launch_flags"], {"model": "haiku"})
+
+    def test_plan_corrects_wrong_flags_in_an_old_snapshot(self):
+        for order in ("ab", "ba"):
+            with self.subTest(order=order):
+                fx = Fixture(self)
+                self.records(fx, order=order)
+                rc, doc = fx.plan([snap_task("conv-a", self.NAME, launch_flags=self.B)], [claim("conv-a", self.NAME)], records=True)
+                self.assertEqual((rc, doc["rows"][0]["disposition"]), (0, "restore"))
+                self.assertEqual(doc["rows"][0]["launch_flags"], self.A)
+
+    def test_plan_without_an_own_record(self):
+        fx = Fixture(self)
+        self.records(fx, which="b")
+        rows = [claim("conv-a", self.NAME)]
+        # Written by an older version: whose flags these are is not known.
+        _, doc = fx.plan([snap_task("conv-a", self.NAME, launch_flags=self.B)], rows, records=True)
+        self.assertEqual(doc["rows"][0]["launch_flags"], {})
+        self.assertIn("not used", doc["rows"][0]["launch_flags_note"])
+        # Captured from the conversation's own record, which is gone since.
+        _, doc = fx.plan([snap_task("conv-a", self.NAME, launch_flags=self.A, launch_flags_own=True)], rows, records=True)
+        self.assertEqual(doc["rows"][0]["launch_flags"], self.A)
+        # Nobody else claims the name: the flags can only be its own.
+        _, doc = fx.plan([snap_task("conv-a", "TMUX--alone", launch_flags=self.A)], [claim("conv-a", "TMUX--alone")], records=True)
+        self.assertEqual(doc["rows"][0]["launch_flags"], self.A)
+
+    def test_launch_flags_command(self):
+        fx = Fixture(self)
+        self.records(fx)
+        meta = fx.root / "meta"
+        done = fx.run("launch-flags", "--record", str(meta / "1-b.json"))
+        self.assertEqual(json.loads(done.stdout), self.B, done.stderr)
+        done = fx.run("launch-flags", "--metadata-dir", str(meta), "--name", self.NAME)
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {}))
+
+
+class PaneReceiptTests(unittest.TestCase):
+    """Two open claims on one dead name, where the activity tie-break refuses."""
+
+    NAME = "TMUX--x--work--2"
+    OLD, NEW = "Sun Nov  1 08:00:00 2026", "Sun Nov 1 09:00:00 2026"
+
+    def decide(self, a_started, b_started, a_age=10, b_age=40):
+        fx = Fixture(self)
+        fx.record("0-b", "conv-b", self.NAME, "claude --model b", pane_id="%1", pane_pid="11", pane_started=b_started)
+        fx.record("1-a", "conv-a", self.NAME, "claude --model a", pane_id="%2", pane_pid="12", pane_started=a_started)
+        project = fx.root / "projects" / "p"
+        project.mkdir(parents=True)
+        for who, age in (("a", a_age), ("b", b_age)):
+            path = project / f"conv-{who}.jsonl"
+            path.write_text("{}")
+            os.utime(path, (time.time() - age, time.time() - age))
+        # 30 s apart, below the margin, and in different directories.
+        doc = fx.capture([claim("conv-a", self.NAME, cwd="/tmp/a"), claim("conv-b", self.NAME, cwd="/tmp/b")],
+                         projects=[fx.root / "projects"])
+        self.assertEqual(len(doc["tasks"]), 1)
+        return doc["tasks"][0]
+
+    def test_the_newest_pane_held_the_name_last(self):
+        row = self.decide(self.NEW, self.OLD)
+        self.assertEqual((row["provider_task_id"], row["control_owner"]), ("conv-a", "cctrl"))
+        self.assertNotIn("ambiguous-tmux-claim", row["recovery_reason"] or "")
+        self.assertEqual(row["launch_flags"], {"model": "a"})
+        self.assertIn("conv-b", row["shadowed_task_ids"])
+        self.assertIn("pane-receipt", json.dumps(row))
+
+    def test_refuses_when_the_receipts_do_not_settle_it(self):
+        cases = {
+            "same pane": (self.NEW, self.NEW), "missing": (self.NEW, None), "unreadable": (self.NEW, "gestern"),
+        }
+        for name, (a, b) in cases.items():
+            with self.subTest(name):
+                self.assertIn("ambiguous-tmux-claim", self.decide(a, b)["recovery_reason"])
+
+    def test_refuses_when_the_older_pane_was_active_last(self):
+        # B may have been resumed inside A's pane.
+        row = self.decide(self.NEW, self.OLD, a_age=40, b_age=10)
+        self.assertIn("ambiguous-tmux-claim", row["recovery_reason"])
 
 
 if __name__ == "__main__":

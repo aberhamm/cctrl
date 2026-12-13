@@ -1720,7 +1720,7 @@ test_rename_labels_the_running_conversation_real_tmux() {
     _p2_setup lrreal '{}'
     local dir="$TMPDIR/lrec-real" s="TMUX--ms--lrec-real-$$" out i b_sum
     mkdir -p "$dir/sessions"
-    LR_A=conv-lrreal-a; LR_B=conv-lrreal-b
+    LR_A="conv-lrreal-a"; LR_B="conv-lrreal-b"
     _lrec_write "TMUX--ms--lrec-first" "$LR_A" "label A" claude worker ""
     _lrec_write "$s" "$LR_B" "label B" claude worker ""
     b_sum="$(cksum < "$(_lrec_file "$LR_B")")"
@@ -1738,6 +1738,222 @@ SH
     [[ "$(_lrec_get "$LR_A" tmux_session) $(_lrec_get "$LR_A" pane_id)/$(_lrec_get "$LR_A" pane_pid)" == "$s $i" ]] \
         || fail "A's record must name the pane it runs in ($i): $(_lrec_get "$LR_A" tmux_session) $(_lrec_get "$LR_A" pane_id)"
     echo "ok: with real tmux, rename labels the running conversation and moves its record to that session"
+}
+
+_lrr_setup() {
+    # args: tag. Sessions on the suite's private real tmux socket, each running
+    # a stand-in Claude that reports a conversation id (_lrr_start, _lrr_conv).
+    LRR_DIR="$TMPDIR/lrr-$1"; LRR_X="TMUX--ms--$1-x-$$"; LRR_Y="TMUX--ms--$1-y-$$"
+    mkdir -p "$LRR_DIR/sessions"
+    rm -rf "$CCTRL_SESSION_METADATA_DIR/.fleet-manager-claude.lock"
+    cat > "$LRR_DIR/pane.sh" <<'SH'
+jq -n --argjson p "$$" --arg s "$2" '{pid:$p,status:"busy",name:"old",sessionId:$s}' > "$1/$$.json.tmp" && mv "$1/$$.json.tmp" "$1/$$.json"
+while IFS= read -r line; do :; done
+SH
+}
+_lrr_start() { # args: session conversation
+    local i pid
+    tmux -f /dev/null new-session -d -s "$1" "exec -a claude '$BASH' '$LRR_DIR/pane.sh' '$LRR_DIR/sessions' '$2'" || fail "could not start the private tmux session $1"
+    pid="$(tmux list-panes -t "=$1:" -F '#{pane_pid}')"
+    for (( i = 0; i < 100; i++ )); do [[ -f "$LRR_DIR/sessions/$pid.json" ]] && return 0; sleep 0.1; done
+    fail "the stand-in Claude in $1 wrote no session file"
+}
+_lrr_conv() { # args: session conversation -> as after /clear or an in-app resume
+    local f
+    f="$LRR_DIR/sessions/$(tmux list-panes -t "=$1:" -F '#{pane_pid}').json"
+    jq --arg s "$2" '.sessionId = $s' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+_lrr() {
+    CCTRL_CLAUDE_SESSIONS_DIR="$LRR_DIR/sessions" CCTRL_CLAUDE_PROJECTS_DIR="$LRR_DIR/projects" CCTRL_HOST_PREFIX=ms "$ROOT/cctrl" "$@" 2>&1 </dev/null
+}
+_lrr_role() { # args: session [listing flag] -> role/kind as a listing shows it
+    _lrr session ls "${2:---json}" | jq -r --arg n "$1" '.[] | select(.name == $n) | (.role // "") + "/" + (.orch_kind // "")'
+}
+_lrr_end() { tmux kill-session -t "=$LRR_X" 2>/dev/null || true; tmux kill-session -t "=$LRR_Y" 2>/dev/null || true; }
+
+test_fleet_guard_sees_a_role_kept_only_in_tmux_options() {
+    # After /clear the live id has no record, so set-role can only write the
+    # tmux options. The guard and every listing must read what it wrote.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _lrr_setup lrropt
+    local out rc=0 a_sum
+    _lrec_write "$LRR_X" conv-lrropt-a "label A" claude worker ""
+    _lrec_write "$LRR_Y" conv-lrropt-y "label Y" claude worker ""
+    a_sum="$(cksum < "$(_lrec_file conv-lrropt-a)")"
+    _lrr_start "$LRR_X" conv-lrropt-a
+    _lrr_start "$LRR_Y" conv-lrropt-y
+    _lrr_conv "$LRR_X" conv-lrropt-new
+    out="$(_lrr session set-role "$LRR_X" orchestrator --orch-kind fleet)" || fail "first set-role: $out"
+    assert_contains "$out" "tmux options only"
+    out="$(_lrr session set-role "$LRR_Y" orchestrator --orch-kind fleet)" || rc=$?
+    [[ "$rc" == 65 ]] || fail "a second fleet manager was accepted (rc $rc): $out"
+    assert_contains "$out" "$LRR_X"
+    [[ "$(_lrr_role "$LRR_X")" == orchestrator/fleet ]] || fail "session ls: $(_lrr_role "$LRR_X")"
+    [[ "$(_lrr_role "$LRR_X" --peer-lite)" == orchestrator/fleet ]] || fail "peer listing: $(_lrr_role "$LRR_X" --peer-lite)"
+    # The other way round: a manager demoted like this no longer counts.
+    jq '.role = "orchestrator" | .orch_kind = "fleet"' "$(_lrec_file conv-lrropt-a)" > "$LRR_DIR/rec" && cp "$LRR_DIR/rec" "$(_lrec_file conv-lrropt-a)"
+    a_sum="$(cksum < "$(_lrec_file conv-lrropt-a)")"
+    out="$(_lrr session set-role "$LRR_X" worker)" || fail "demote: $out"
+    [[ "$(_lrr_role "$LRR_X")" == worker/ && "$(_lrr_role "$LRR_X" --peer-lite)" == worker/ ]] || fail "after the demotion: $(_lrr_role "$LRR_X")"
+    out="$(_lrr session set-role "$LRR_X" --clear)" || fail "clear: $out"
+    [[ "$(_lrr_role "$LRR_X")" == / && "$(_lrr_role "$LRR_X" --peer-lite)" == / ]] || fail "after --clear: $(_lrr_role "$LRR_X")"
+    out="$(_lrr session set-role "$LRR_Y" orchestrator --orch-kind fleet)" || fail "the demoted manager still blocks: $out"
+    _lrr_end
+    [[ "$(cksum < "$(_lrec_file conv-lrropt-a)")" == "$a_sum" ]] || fail "the record of a conversation that is not running changed"
+    echo "ok: the fleet guard and the listings read a role that only the tmux options hold"
+}
+
+test_in_app_resume_moves_the_name_to_the_running_record() {
+    # A was launched in X. The user resumed B inside it, and B's own (closed)
+    # record already names X, so only the name index still says A.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _lrr_setup lrridx
+    local out rc=0 a_sum i
+    _lrec_write "$LRR_X" conv-lrridx-b "label B" claude worker ""
+    _lrec_write "$LRR_X" conv-lrridx-a "label A" claude worker ""
+    _lrec_write "$LRR_Y" conv-lrridx-y "label Y" claude worker ""
+    _lrr_start "$LRR_X" conv-lrridx-b
+    _lrr_start "$LRR_Y" conv-lrridx-y
+    [[ "$(_lrec_byname "$LRR_X")" == "$(_lrec_file conv-lrridx-a)" ]] || fail "fixture: the index must name A"
+    a_sum="$(cksum < "$(_lrec_file conv-lrridx-a)")"
+    out="$(_lrr session set-role "$LRR_X" orchestrator --orch-kind fleet)" || fail "set-role: $out"
+    assert_contains "$out" "record + tmux options"
+    [[ "$(_lrec_byname "$LRR_X")" == "$(_lrec_file conv-lrridx-b)" ]] || fail "$LRR_X still resolves to the record of A"
+    i="$(tmux list-panes -t "=$LRR_X:" -F '#{pane_id}/#{pane_pid}')"
+    [[ "$(_lrec_get conv-lrridx-b pane_id)/$(_lrec_get conv-lrridx-b pane_pid)" == "$i" ]] || fail "B's record must name the pane it runs in ($i)"
+    out="$(_lrr session set-role "$LRR_Y" orchestrator --orch-kind fleet)" || rc=$?
+    [[ "$rc" == 65 ]] || fail "a second fleet manager was accepted (rc $rc): $out"
+    assert_contains "$out" 'label B'
+    out="$(_lrr rename "$LRR_X" "real words")" || fail "rename: $out"
+    out="$(_lrr session ls --json | jq -r --arg n "$LRR_X" '.[] | select(.name == $n) | .purpose')"
+    _lrr_end
+    [[ "$out" == "★★ real words" ]] || fail "session ls shows: $out"
+    [[ "$(cksum < "$(_lrec_file conv-lrridx-a)")" == "$a_sum" ]] || fail "A's record changed"
+    echo "ok: after an in-app resume, set-role and rename point the session's name at the running record"
+}
+
+test_peer_readers_agree_with_set_role() {
+    # peer whois, attest and the push policy read the role set-role wrote.
+    command -v tmux >/dev/null 2>&1 || { echo "skip: no tmux"; return 0; }
+    unset TMUX TMUX_PANE
+    _lrr_setup lrrpeer
+    local out pid
+    _lrec_write "$LRR_X" conv-lrrpeer-a "label A" claude worker ""
+    _lrr_start "$LRR_X" conv-lrrpeer-a
+    _lrr_conv "$LRR_X" conv-lrrpeer-new
+    out="$(_lrr session set-role "$LRR_X" orchestrator --orch-kind fleet)" || fail "set-role: $out"
+    pid="$(tmux list-panes -t "=$LRR_X:" -F '#{pane_pid}')"
+    local f="$LRR_DIR/sessions/$pid.json" w
+    w="$(tmux display-message -p -t "=$LRR_X:" '#{session_name}:#{window_id}.#{pane_id}')"
+    jq --arg w "$w" --arg st "$(LC_ALL=C TZ=UTC ps -o lstart= -p "$pid" | tr -s ' ' | sed 's/^ //; s/ $//')" '.tmux = $w | .procStart = $st' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    out="$(CCTRL_CLAUDE_SESSIONS_DIR="$LRR_DIR/sessions" CCTRL_HOST_PREFIX=ms cctrl_source_eval '
+        _peer_record_for_pid "$1" >/dev/null 2>&1 || true
+        printf "whois=%s/%s bound=%s\n" "$PEER_REC_ROLE" "$PEER_REC_ORCH_KIND" "$PEER_REC_TMUX_BOUND"' "$pid")"
+    [[ "$out" == "whois=orchestrator/fleet bound="* ]] || fail "peer whois reads: $out"
+    # The other three, each with the record under the name still saying worker.
+    mkdir -p "$LRR_DIR/data"
+    printf '%s\n' '{"enabled":true,"baseline_at":"2026-01-01T00:00:00Z","peers":[],"roles":["fleet-manager"]}' > "$LRR_DIR/data/doorbell.json"
+    jq -nc --arg to "$LRR_X" '{id:"m1",to:$to,from:"x",status:"queued",created_at:"2026-02-01T00:00:00Z",subject:"s",body:"b"}' > "$LRR_DIR/data/messages.jsonl"
+    printf '{}\n' > "$LRR_DIR/data/peers.json"
+    out="$(CCTRL_CLAUDE_SESSIONS_DIR="$LRR_DIR/sessions" CCTRL_HOST_PREFIX=ms cctrl_source_eval '
+        PEER_DATA_DIR="$3"; MESSAGES_FILE="$3/messages.jsonl"; PEERS_FILE="$3/peers.json"; pane="$1"
+        ps() { if [[ "$1" == -axo ]]; then printf "%s %s\n%s 1\n" "$$" "$pane" "$pane"; else command ps "$@"; fi; }
+        _peer_caller_attest "" "" false "" "" false no-claim >/dev/null 2>&1 || true
+        printf "attest=%s\n" "$(jq -r "(.role // \"\") + \"/\" + (.orch_kind // \"\")" <<< "$PEER_ATTEST_JSON")"
+        # Assigned first: bash 3.2 brace-expands {a,b} in a "$(...)" argument.
+        peer="$(jq -nc --arg s "$2" "{name:\"fm-alias\",tmux_target:\$s}")"
+        _peer_doorbell_enabled_for "$peer" && e=yes || e=no
+        printf "push=%s/%s/%s\n" "$PEER_PUSH_ROLE" "$PEER_PUSH_KIND" "$e"
+        export CCTRL_SESSION_KIND=tmux CCTRL_SESSION_NAME="$2" TMUX=fixture,1,0
+        TMUX_PANE="$(env -u TMUX tmux list-panes -t "=$2:" -F "#{pane_id}")"; export TMUX_PANE
+        printf "bell=%s\n" "$(_peer_doorbell_eval_inner claude 2>&1 <<< "{}")"' "$pid" "$LRR_X" "$LRR_DIR/data")"
+    _lrr_end
+    assert_contains "$out" "attest=orchestrator/fleet"
+    assert_contains "$out" "push=orchestrator/fleet/yes"
+    # Past the role gate: this test process is no child of the pane.
+    [[ "$out" =~ bell=doorbell:\ off:\ (no\ Claude\ ancestor|nearest\ Claude) ]] || fail "the doorbell role gate: $out"
+    echo "ok: whois, attest, push and the doorbell read the role that set-role wrote"
+}
+
+_guard_tmux() {
+    # args: what `list-sessions` does instead: an error text (exit 1).
+    mv "$TMPDIR/tmux" "$TMPDIR/tmux-guard"
+    cat > "$TMPDIR/tmux" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do if [[ "\$a" == list-sessions ]]; then echo '$1' >&2; exit 1; fi; done
+exec "\${BASH_SOURCE[0]}-guard" "\$@"
+SH
+    chmod +x "$TMPDIR/tmux"
+}
+
+test_fleet_guard_refuses_when_it_cannot_tell() {
+    unset TMUX TMUX_PANE
+    local out rc=0 f
+    # tmux cannot be read: that is not "no fleet manager is live".
+    _p2_setup gcant '{}'
+    _guard_tmux "lost server"
+    out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ")" || rc=$?
+    [[ "$rc" == 65 && "$(_p2_new_count)" == 0 ]] || fail "launched a fleet manager without a session list (rc $rc): $out"
+    assert_contains "$out" "cannot tell"
+    [[ ! -d "$(_p2_lock_dir codex)" ]] || fail "the fleet lock was left behind"
+    _p2_live TMUX--ms--gcant-w
+    _p2_record TMUX--ms--gcant-w worker "" codex
+    rc=0
+    out="$(_p2 session set-role TMUX--ms--gcant-w orchestrator --orch-kind fleet)" || rc=$?
+    [[ "$rc" == 65 ]] || fail "set-role fleet accepted without a session list (rc $rc): $out"
+    # No tmux server at all is a clear answer: the first launch still works.
+    _p2_setup gnone '{}'
+    _guard_tmux "error connecting to /tmp/x/default (No such file or directory)"
+    _p2_ok "the first launch on a machine without a tmux server" _p2 start -d --agent codex --orch-kind fleet "$RF_PROJ"
+    # A live session whose record cannot be read may be the fleet manager.
+    _p2_setup gbad '{}'
+    _p2_record TMUX--ms--gbad-w orchestrator fleet codex
+    _p2_live TMUX--ms--gbad-w
+    f="$(_lrec_byname TMUX--ms--gbad-w)"
+    printf '{"schema_version":2,"role":' > "$f"
+    rc=0
+    out="$(_p2 start -d --agent codex --orch-kind fleet "$RF_PROJ")" || rc=$?
+    [[ "$rc" == 65 && "$(_p2_new_count)" == 0 ]] || fail "an unreadable record read as no fleet manager (rc $rc): $out"
+    assert_contains "$out" "TMUX--ms--gbad-w"
+    rm -f "$f"
+    echo "ok: the fleet guard refuses when it cannot tell"
+}
+
+test_set_role_fails_when_the_tmux_option_cannot_be_set() {
+    unset TMUX TMUX_PANE
+    _p2_setup srfail '{}'
+    _p2_live TMUX--ms--srfail
+    _p2_record TMUX--ms--srfail worker "" codex
+    mv "$TMPDIR/tmux" "$TMPDIR/tmux-srfail"
+    cat > "$TMPDIR/tmux" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == set-option ]]; then echo "no" >&2; exit 1; fi
+exec "${BASH_SOURCE[0]}-srfail" "$@"
+SH
+    chmod +x "$TMPDIR/tmux"
+    local out rc=0
+    out="$(_p2 session set-role TMUX--ms--srfail orchestrator --orch-kind repo)" || rc=$?
+    [[ "$rc" != 0 ]] || fail "set-role reported success without the tmux option: $out"
+    assert_contains "$out" "could not set"
+    echo "ok: set-role fails when the tmux options cannot be written"
+}
+
+test_handover_shows_that_the_predecessor_has_no_record() {
+    unset TMUX TMUX_PANE
+    _p2_setup hando '{}'
+    _lrec_tmux
+    LR_DIR="$TMPDIR/lrec-hando"; LR_S="TMUX--ms--fleet-claude"; LR_TP="$LR_DIR/projects/fixture/x.jsonl"
+    mkdir -p "$LR_DIR/sessions" "${LR_TP%/*}"
+    _lrec_write "$LR_S" conv-hando-a "label A" claude orchestrator fleet
+    _p2_live "$LR_S"
+    _lrec_live conv-hando-new
+    local out
+    out="$(_lrec start -d --agent claude --orch-kind fleet --succeeds "$LR_S" "$RF_PROJ")" || fail "handover: $out"
+    assert_contains "$out" "succeeds $LR_S"
+    assert_contains "$out" "no cctrl record"
+    echo "ok: a handover passes on that the predecessor's conversation has no record"
 }
 
 test_d10b_failed_new_session_keeps_canonical_record() {
@@ -2176,6 +2392,33 @@ test_restore_old_snapshot_does_not_erase_recorded_kind() {
     _restore_run "$dir" --yes --quiet >/dev/null 2>&1 || fail "restore failed"
     assert_contains "$(grep 'conv-aaa-111' "$dir/launch.log" | head -n 1)" "--role orchestrator --orch-kind repo"
     echo "ok: an old snapshot cannot erase the recorded kind"
+}
+
+test_restore_never_replays_another_conversations_flags() {
+    # An older cctrl put the flags of conv-other, recorded under the same tmux
+    # name, into the snapshot row of conv-aaa-111.
+    local dir="$TMPDIR/restore-own-flags" line own other rec
+    _restore_fixture "$dir"
+    other='{"profile":"work","model":"OTHER","mcp_mode":"none","role":"orchestrator","orch_kind":"fleet"}'
+    jq --argjson f "$other" '(.tasks[] | select(.tmux_session=="TMUX--cctrl") | .launch_flags) = $f' \
+        "$dir/snapshots/latest.json" > "$dir/snap.tmp" && mv "$dir/snap.tmp" "$dir/snapshots/latest.json"
+    mkdir -p "$dir/session-metadata"
+    rec="$dir/session-metadata/a-other.json"; own="$dir/session-metadata/b-own.json"
+    jq -n --argjson f "$other" '$f + {provider:"claude", provider_task_id:"conv-other", tmux_session:"TMUX--cctrl", name:"TMUX--cctrl", launch_command:"cctrl start --model OTHER"}' > "$rec"
+    jq -n '{provider:"claude", provider_task_id:"conv-aaa-111", tmux_session:"TMUX--cctrl", name:"TMUX--cctrl", mcp_mode:"minimal", launch_command:"cctrl start --model MINE"}' > "$own"
+    _restore_run "$dir" --yes --quiet >/dev/null 2>&1 || fail "restore failed"
+    line="$(grep 'conv-aaa-111' "$dir/launch.log" | head -n 1)"
+    assert_contains "$line" "--model MINE"
+    assert_contains "$line" "--mcp minimal"
+    for other in OTHER "--profile work" "--mcp none" fleet; do assert_not_contains "$line" "$other"; done
+    # Without a record of its own: default options, and a note that says so.
+    rm -f "$own"; : > "$dir/launch.log"
+    line="$(_restore_run "$dir" --yes --quiet 2>&1)" || fail "restore failed: $line"
+    assert_contains "$line" "with default launch options"
+    line="$(grep 'conv-aaa-111' "$dir/launch.log" | head -n 1)"
+    [[ -n "$line" ]] || fail "conv-aaa-111 was not restored"
+    for other in OTHER "--profile work" "--mcp none" fleet; do assert_not_contains "$line" "$other"; done
+    echo "ok: restore replays a conversation's own flags, never another one's"
 }
 
 test_restore_current_record_beats_snapshot_row_role() {

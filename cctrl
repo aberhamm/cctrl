@@ -6246,17 +6246,46 @@ _role_infer_from_name() {
     esac
 }
 
-_session_role_fallback() {
-    # tmux options first, then legacy name inference. Prints
-    # "<role>|<kind>|<source>"; source is option | name | default.
-    local name="$1" role kind
-    role="$(tmux show-options -t "=$name:" -qv @cctrl_role 2>/dev/null || true)"
-    kind="$(tmux show-options -t "=$name:" -qv @cctrl_orch_kind 2>/dev/null || true)"
-    if [[ -n "$role" ]]; then
-        printf '%s|%s|option' "$role" "$kind"
-        return 0
+# Which role a live session has. Every launch and every set-role writes the
+# @cctrl_role / @cctrl_orch_kind tmux options of the session itself, so they win.
+# The record is found by name and can be another conversation's (after /clear or
+# an in-app resume), so it only answers for a session without the option (a fake
+# or a session older than the options), then the name does.
+# @cctrl_role is worker, orchestrator, or "none": cleared by set-role while the
+# record under the name still holds a role, so that record must not answer.
+_role_option_into() { # ROLE KIND -> _RO_ROLE / _RO_KIND; returns 1 when ROLE is no role value
+    _RO_ROLE=""; _RO_KIND=""
+    case "$1" in
+        worker|none) _RO_ROLE="$1" ;;
+        orchestrator)
+            _RO_ROLE="$1"
+            case "$2" in fleet|repo) _RO_KIND="$2" ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+_session_role_option_into() { # SESSION -> as _role_option_into, with one tmux call
+    local raw
+    raw="$(tmux display-message -p -t "=$1:" '#{@cctrl_role}|#{@cctrl_orch_kind}' 2>/dev/null || true)"
+    _role_option_into "${raw%%|*}" "${raw#*|}"
+}
+
+_role_effective_into() {
+    # OPTION_ROLE OPTION_KIND RECORD_ROLE RECORD_KIND -> _RE_ROLE / _RE_KIND, both
+    # empty when neither has one. No fork: listings call it for every row.
+    if _role_option_into "$1" "$2"; then
+        _RE_ROLE="$_RO_ROLE"; _RE_KIND="$_RO_KIND"
+        [[ "$_RE_ROLE" != none ]] || _RE_ROLE=""
+    else
+        _RE_ROLE="$3"; _RE_KIND="$4"
     fi
-    role="$(_role_infer_from_name "$name")"
+}
+
+_session_role_fallback() {
+    # Neither tmux options nor a record: legacy name inference. Prints
+    # "<role>|<kind>|<source>"; source is name | default.
+    local role
+    role="$(_role_infer_from_name "$1")"
     if [[ -n "$role" ]]; then
         printf '%s||name' "$role"
         return 0
@@ -6265,11 +6294,17 @@ _session_role_fallback() {
 }
 
 _session_role_of() {
-    # Print "<role>|<kind>|<source>" for a live session (source: record |
-    # option | name | default). The record wins, so a recorded worker beats
-    # legacy name inference (the live fm-homelab is a worker).
+    # Print "<role>|<kind>|<source>" for a live session (source: option |
+    # record | name | default). A recorded worker beats legacy name inference
+    # (the live fm-homelab is a worker).
     # A second argument names the record file to read; empty means "no record".
     local name="$1" role kind file
+    if _session_role_option_into "$name"; then
+        if [[ "$_RO_ROLE" == none ]]; then _session_role_fallback "$name"
+        else printf '%s|%s|option' "$_RO_ROLE" "$_RO_KIND"
+        fi
+        return 0
+    fi
     if (( $# >= 2 )); then file="$2"; else file="$(_session_metadata_file "$name")"; fi
     role="$(_session_metadata_field "$name" role "$file" 2>/dev/null || true)"
     if [[ -n "$role" ]]; then
@@ -6298,6 +6333,9 @@ _session_set_role() {
                 echo "  Tag a live session with a role. Writes the record and the @cctrl_role /"
                 echo "  @cctrl_orch_kind tmux options. Never renames or restarts it, and never"
                 echo "  relabels it unless --relabel is given (canonical star label)."
+                echo "  The output says \"tmux options only\" when the running conversation has no"
+                echo "  record (after /clear, or a session cctrl did not start): the tag then"
+                echo "  counts everywhere while the session lives, but a restore cannot replay it."
                 echo "  --orch-kind fleet is refused (65) while another fleet manager of the same"
                 echo "  runtime is live (CCTRL_ALLOW_SECOND_FLEET_MANAGER=1 overrides)."
                 return 0 ;;
@@ -6379,7 +6417,13 @@ _session_set_role() {
             fi
             sr_lock_runtime="$sr_agent"
         fi
-        sr_live="$(_fleet_live_managers "$sr_agent" "$session")"
+        local sr_guard_rc=0
+        sr_live="$(_fleet_live_managers "$sr_agent" "$session" strict)" || sr_guard_rc=$?
+        if (( sr_guard_rc != 0 )) && [[ "${CCTRL_ALLOW_SECOND_FLEET_MANAGER:-}" != 1 ]]; then
+            [[ -n "$sr_lock_runtime" ]] && _fleet_lock_release "$sr_lock_runtime"
+            echo -e "${RED}Refusing to tag: cannot tell whether a $sr_agent fleet manager is live (the tmux sessions could not be listed).${RESET}" >&2
+            return 65
+        fi
         if [[ -n "$sr_live" ]]; then
             if [[ "${CCTRL_ALLOW_SECOND_FLEET_MANAGER:-}" == 1 ]]; then
                 echo -e "${YELLOW}cctrl: CCTRL_ALLOW_SECOND_FLEET_MANAGER=1: tagging a second $sr_agent fleet manager (live: $(printf '%s' "$sr_live" | tr '\n' ' ')).${RESET}" >&2
@@ -6390,22 +6434,26 @@ _session_set_role() {
             fi
         fi
     fi
+    # The tmux options first: they are what every reader of the role asks, so a
+    # failure there fails the command with nothing else changed.
     local via="tmux options only"
+    if ! tmux set-option -t "=$session:" -q @cctrl_role "${new_role:-none}" 2>/dev/null \
+        || ! if [[ -n "$new_kind" ]]; then tmux set-option -t "=$session:" -q @cctrl_orch_kind "$new_kind" 2>/dev/null
+             else tmux set-option -t "=$session:" -q -u @cctrl_orch_kind 2>/dev/null; fi; then
+        [[ -n "$sr_lock_runtime" ]] && _fleet_lock_release "$sr_lock_runtime"
+        echo -e "${RED}cctrl: could not set the role options of $session in tmux; the record was not changed.${RESET}" >&2
+        return 1
+    fi
     if [[ -n "$sr_rec" ]] \
         && _session_update_metadata_field "$session" role "$new_role" "$sr_rec" 2>/dev/null \
         && _session_update_metadata_field "$session" orch_kind "$new_kind" "$sr_rec" 2>/dev/null; then
         via="record + tmux options"
         _session_record_follow "$session" "$sr_rec"
     fi
-    if [[ -n "$new_role" ]]; then
-        tmux set-option -t "=$session:" -q @cctrl_role "$new_role" 2>/dev/null || true
-    else
+    # Cleared: drop the "none" marker unless the record found under this name
+    # would then answer with a role.
+    if $clear && [[ -z "$(_session_metadata_field "$session" role 2>/dev/null || true)" ]]; then
         tmux set-option -t "=$session:" -q -u @cctrl_role 2>/dev/null || true
-    fi
-    if [[ -n "$new_kind" ]]; then
-        tmux set-option -t "=$session:" -q @cctrl_orch_kind "$new_kind" 2>/dev/null || true
-    else
-        tmux set-option -t "=$session:" -q -u @cctrl_orch_kind 2>/dev/null || true
     fi
     if $clear; then
         echo "$session: role cleared ($via)"
@@ -6472,21 +6520,95 @@ _role_repo_name() {
     printf '%s' "${cwd##*/}"
 }
 
+_fleet_session_rows() {
+    # [strict]: one "role|kind|agent|name" line per live session, the first
+    # three from its tmux options, in one tmux call per server. A fake tmux that
+    # ignores -F prints bare names. strict: return 1 when a server could not be
+    # asked; a server that does not run is an answer (it holds no session).
+    local fmt='#{@cctrl_role}|#{@cctrl_orch_kind}|#{@cctrl_agent}|#{session_name}' out s rc=0 failed=0
+    if [[ "${1:-}" != strict ]]; then
+        tmux list-sessions -F "$fmt" 2>/dev/null || true
+        return 0
+    fi
+    while IFS= read -r s; do
+        rc=0
+        if [[ -n "$s" ]]; then out="$(command tmux -S "$s" list-sessions -F "$fmt" 2>&1)" || rc=$?
+        else out="$(tmux list-sessions -F "$fmt" 2>&1)" || rc=$?
+        fi
+        if (( rc == 0 )); then
+            [[ -z "$out" ]] || printf '%s\n' "$out"
+            continue
+        fi
+        case "$out" in
+            *"no server running"*|*"no sessions"*) ;;
+            *"error connecting to "*"(No such file or directory)"*|*"error connecting to "*"(Connection refused)"*) ;;
+            *) failed=1 ;;
+        esac
+    done < <(if _tmux_routing_active; then _tmux_servers; else echo; fi)
+    return "$failed"
+}
+
+_fleet_record_unreadable() {
+    # 0 when a record file is stored for session NAME but cannot be read.
+    local base f
+    base="$(head -1 "$(_session_record_index_file "$1" 2>/dev/null)" 2>/dev/null || true)"
+    for f in ${base:+"$SESSION_METADATA_DIR/${base##*/}"} "$(_session_legacy_metadata_file "$1")"; do
+        [[ -e "$f" ]] || continue
+        jq -e 'type == "object"' "$f" >/dev/null 2>&1 || return 0
+    done
+    return 1
+}
+
 _fleet_live_managers() {
-    # <runtime> [exclude_session]: live fleet managers of that runtime, one
-    # per line (D10). A recorded (or tagged) orchestrator/fleet of that agent
-    # counts; with no recorded role, the names fleet-<runtime> and
+    # <runtime> [exclude_session] [strict]: live fleet managers of that runtime,
+    # one per line (D10). A tagged (or recorded) orchestrator/fleet of that agent
+    # counts; with no role at all, the names fleet-<runtime> and
     # fleet-<runtime>--N count. Unknown-kind sessions never count.
-    local runtime="$1" exclude="${2:-}" name info role kind src agent
-    while IFS= read -r name; do
+    # strict is for the guard, which must not read "cannot tell" as "none":
+    # return 1 when the sessions cannot be listed, and, for a session without
+    # the role option, also count the record of the conversation running in it
+    # and a record that cannot be read.
+    local runtime="$1" exclude="${2:-}" strict="${3:-}" name line info role kind src agent opt_agent file rows rc=0 doubt
+    rows="$(_fleet_session_rows "$strict")" || rc=1
+    while IFS= read -r line; do
+        opt_agent=""; doubt=false
+        _RO_ROLE=""; _RO_KIND=""
+        if [[ "$line" == *'|'*'|'*'|'* ]]; then
+            name="${line#*|*|*|}"
+            IFS='|' read -r role kind opt_agent info <<< "$line"
+            _role_option_into "$role" "$kind" || true
+        else
+            name="$line"
+        fi
         [[ "$name" == TMUX--* && "$name" != "$exclude" ]] || continue
-        info="$(_session_role_of "$name")"
-        role="${info%%|*}"; info="${info#*|}"
-        kind="${info%%|*}"; src="${info#*|}"
-        if [[ "$role" == orchestrator && "$kind" == fleet ]]; then
-            agent="$(tmux show-option -qv -t "=$name:" @cctrl_agent 2>/dev/null || true)"
+        case "$_RO_ROLE" in
+            worker|orchestrator) role="$_RO_ROLE"; kind="$_RO_KIND"; src=option ;;
+            none) info="$(_session_role_fallback "$name")"; role="${info%%|*}"; kind=""; src="${info##*|}" ;;
+            *)
+                info="$(_session_role_of "$name")"
+                role="${info%%|*}"; info="${info#*|}"
+                kind="${info%%|*}"; src="${info#*|}"
+                if [[ "$strict" == strict && "$src" != option && "$role/$kind" != orchestrator/fleet ]]; then
+                    file="$(_session_live_record_file "$name" || true)"
+                    if [[ -n "$file" && "$(_session_metadata_field "$name" role "$file" 2>/dev/null || true)" == orchestrator \
+                          && "$(_session_metadata_field "$name" orch_kind "$file" 2>/dev/null || true)" == fleet ]]; then
+                        role=orchestrator; kind=fleet
+                    elif [[ "$src" != record ]] && _fleet_record_unreadable "$name"; then
+                        doubt=true
+                    fi
+                fi ;;
+        esac
+        agent="$opt_agent"
+        if [[ "$role" == orchestrator && "$kind" == fleet ]] || $doubt; then
+            [[ -n "$agent" ]] || agent="$(tmux show-option -qv -t "=$name:" @cctrl_agent 2>/dev/null || true)"
             if [[ -z "$agent" || "$agent" == "1" ]]; then
                 agent="$(_session_metadata_field "$name" agent 2>/dev/null || true)"
+            fi
+            if $doubt; then
+                [[ -z "$agent" || "$agent" == "$runtime" ]] || continue
+                echo -e "${YELLOW}cctrl: the record of $name cannot be read, so it may be a fleet manager (if not: cctrl session set-role $name worker).${RESET}" >&2
+                printf '%s\n' "$name"
+                continue
             fi
             [[ -n "$agent" ]] || agent=claude
             if [[ "$agent" == "$runtime" ]]; then printf '%s\n' "$name"; fi
@@ -6495,8 +6617,8 @@ _fleet_live_managers() {
                 TMUX--*--fleet-"$runtime"|TMUX--*--fleet-"$runtime"--[0-9]*) printf '%s\n' "$name" ;;
             esac
         fi
-    done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
-    return 0
+    done <<< "$rows"
+    return "$rc"
 }
 
 _fleet_lock_dir() {
@@ -6703,15 +6825,18 @@ _session_live_record_file() {
 }
 
 _session_record_follow() {
-    # args: live session, its _session_live_record_file. When that record still
-    # names another session (a resume by an older cctrl, an in-app resume), move
-    # its pane receipt here, so lookups by name (session ls, peer) find it too.
+    # args: live session, its _session_live_record_file. When lookups by name
+    # find another record (a resume by an older cctrl, an in-app resume), move
+    # this one's pane receipt here and point the name index at it, so session ls
+    # and peer find it too. Its name can be right already while the index is not:
+    # the ended record of a conversation that once ran under this very name.
     # Best effort: the caller's own write already went to the right record.
     local name="$1" file="$2"
     [[ "$file" == "$SESSION_METADATA_DIR"/task-*.json ]] || return 0
-    [[ "$(jq -r '.tmux_session // .name // empty' "$file" 2>/dev/null || true)" != "$name" ]] || return 0
-    _session_capture_tmux_attestation_anchor "$name" "$file" 2>/dev/null \
-        && _session_record_index_update "$name" "$file" 2>/dev/null || true
+    [[ "$(_session_metadata_file "$name")" != "$file" ]] || return 0
+    _session_capture_tmux_attestation_anchor "$name" "$file" 2>/dev/null || true
+    [[ "$(jq -r '.tmux_session // .name // empty' "$file" 2>/dev/null || true)" == "$name" ]] || return 0
+    _session_record_index_update "$name" "$file" 2>/dev/null || true
 }
 
 # _launch_resume_live_holder AGENT ID: print the name of a live tmux session
@@ -7322,7 +7447,13 @@ _launch_detached() {
             fi
             fleet_lock_runtime="$detach_agent"
             # Re-read under the lock: the winner of a race may have just created it.
-            fleet_live="$(_fleet_live_managers "$detach_agent")"
+            local fleet_guard_rc=0
+            fleet_live="$(_fleet_live_managers "$detach_agent" "" strict)" || fleet_guard_rc=$?
+            if (( fleet_guard_rc != 0 )); then
+                _fleet_lock_release "$fleet_lock_runtime"
+                echo -e "${RED}Refusing to launch: cannot tell whether a $detach_agent fleet manager is live (the tmux sessions could not be listed).${RESET}" >&2
+                return 65
+            fi
             if [[ -n "$succeeds_flag" ]]; then
                 if [[ "$fleet_live" != "$succeeds_flag" ]]; then
                     _fleet_lock_release "$fleet_lock_runtime"
@@ -7631,7 +7762,9 @@ _launch_detached() {
     if [[ -n "$fleet_succeeds_live" ]]; then
         # Handover: the predecessor is relabelled, never closed, and only once
         # the successor has started.
-        cmd_rename "$fleet_succeeds_live" "☆ fleet manager ($detach_agent), handing over" >/dev/null 2>&1 \
+        # Only the success line is dropped: the notes on stderr say what the
+        # relabel could not reach (no record, the live title).
+        cmd_rename "$fleet_succeeds_live" "☆ fleet manager ($detach_agent), handing over" >/dev/null \
             || echo -e "${YELLOW}cctrl: could not relabel $fleet_succeeds_live (handing over).${RESET}" >&2
         echo "cctrl: $session_name succeeds $fleet_succeeds_live; the predecessor stays live until you close it." >&2
     fi
@@ -8985,7 +9118,8 @@ _peer_pid_descends_from() {
 
 # The whois pane listing: one bounded, read-only `tmux list-panes -a`. perl's
 # alarm bounds it without a temp file or a signal sent by cctrl
-# (_tmux_run_with_timeout uses both). Output: session<TAB>pane_id<TAB>pane_pid.
+# (_tmux_run_with_timeout uses both). Output: session<TAB>pane_id<TAB>pane_pid
+# <TAB>role<TAB>kind, the last two from the session's tmux options (often empty).
 _peer_whois_list_panes() {
     local secs="${CCTRL_TMUX_TIMEOUT_SECONDS:-5}"
     command -v tmux >/dev/null 2>&1 || return 127
@@ -8999,9 +9133,9 @@ _peer_whois_list_panes() {
             _wsa=(-S "$_wsrv")
             if command -v perl >/dev/null 2>&1; then
                 _wout="$(perl -e '$SIG{ALRM}="DEFAULT"; alarm shift @ARGV; exec { $ARGV[0] } @ARGV or exit 127' "$secs" \
-                    tmux "${_wsa[@]}" list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}' 2>/dev/null)" || continue
+                    tmux "${_wsa[@]}" list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}	#{@cctrl_role}	#{@cctrl_orch_kind}' 2>/dev/null)" || continue
             else
-                _wout="$(command tmux "${_wsa[@]}" list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}' 2>/dev/null)" || continue
+                _wout="$(command tmux "${_wsa[@]}" list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}	#{@cctrl_role}	#{@cctrl_orch_kind}' 2>/dev/null)" || continue
             fi
             _wany=true
             [[ -n "$_wout" ]] && printf '%s\n' "$_wout"
@@ -9011,9 +9145,9 @@ _peer_whois_list_panes() {
     fi
     if command -v perl >/dev/null 2>&1; then
         perl -e '$SIG{ALRM}="DEFAULT"; alarm shift @ARGV; exec { $ARGV[0] } @ARGV or exit 127' "$secs" \
-            tmux list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}' 2>/dev/null
+            tmux list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}	#{@cctrl_role}	#{@cctrl_orch_kind}' 2>/dev/null
     else
-        tmux list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}' 2>/dev/null
+        tmux list-panes -a -F '#{session_name}	#{pane_id}	#{pane_pid}	#{@cctrl_role}	#{@cctrl_orch_kind}' 2>/dev/null
     fi
 }
 
@@ -9024,7 +9158,7 @@ _peer_whois_list_panes() {
 # PEER_REC_NOTES lists what was not checked. Returns 1 when the session file
 # is missing or unreadable (PEER_REC_REASONS says why), else 0.
 _peer_record_for_pid() {
-    local pid="$1" no_tmux=false follow_rename=false f fields line lstart want got cmd panes p_s p_id p_pid
+    local pid="$1" no_tmux=false follow_rename=false f fields line lstart want got cmd panes p_s p_id p_pid p_role p_kind opt_role="" opt_kind=""
     [[ "${2:-}" == "--no-tmux" ]] && no_tmux=true
     # --follow-rename (by-session routing): a tmux session renamed after launch
     # leaves a stale name in the session file's pane claim. The pane id and the
@@ -9103,9 +9237,9 @@ _peer_record_for_pid() {
         local _wmatch panes_all="$panes"
         _wmatch="$(awk -F '\t' -v s="$PEER_REC_TMUX_SESSION" -v p="$PEER_REC_TMUX_PANE" '$1 == s && $2 == p { print; exit }' <<< "$panes")"
         [[ -n "$_wmatch" ]] && panes="$_wmatch"
-        while IFS=$'\t' read -r p_s p_id p_pid; do
+        while IFS=$'\t' read -r p_s p_id p_pid p_role p_kind; do
             [[ "$p_id" == "$PEER_REC_TMUX_PANE" ]] || continue
-            PEER_REC_TMUX_PANE_PID="$p_pid"
+            PEER_REC_TMUX_PANE_PID="$p_pid"; opt_role="$p_role"; opt_kind="$p_kind"
             if [[ "$p_s" != "$PEER_REC_TMUX_SESSION" ]]; then
                 PEER_REC_REASONS+="pane $p_id is in session $p_s, not $PEER_REC_TMUX_SESSION"$'\n'
             elif ! _peer_pid_descends_from "$pid" "$p_pid"; then
@@ -9119,10 +9253,11 @@ _peer_record_for_pid() {
             # Every row for this pane id (ids repeat across servers): the one whose
             # process the pid descends from. Exactly one, or the claim stays refused.
             local _fcount=0 _fs="" _fpid=""
-            while IFS=$'\t' read -r p_s p_id p_pid; do
+            while IFS=$'\t' read -r p_s p_id p_pid p_role p_kind; do
                 [[ "$p_id" == "$PEER_REC_TMUX_PANE" ]] || continue
                 if _peer_pid_descends_from "$pid" "$p_pid"; then
                     _fcount=$((_fcount + 1)); _fs="$p_s"; _fpid="$p_pid"
+                    opt_role="$p_role"; opt_kind="$p_kind"
                 fi
             done <<< "$panes_all"
             if [[ "$_fcount" == 1 ]]; then
@@ -9155,8 +9290,11 @@ _peer_record_for_pid() {
                 | map(tostring | gsub("[\t\n\r\u001f]"; " ")) | join("\u001f")' "$meta" 2>/dev/null)" || line=""
             IFS=$'\x1f' read -r PEER_REC_ROLE PEER_REC_ORCH_KIND PEER_REC_HOST PEER_REC_PURPOSE <<< "$line"
         fi
-        peer_json="$(jq -c --arg n "$PEER_REC_PEER_NAME" --arg s "$s" --slurpfile p "$PEERS_FILE" '
-            ((($p[0] // {})[$n]) // {}) + {name: $n, session: $s, tmux_target: $s}' -n 2>/dev/null)" \
+        _role_effective_into "$opt_role" "$opt_kind" "$PEER_REC_ROLE" "$PEER_REC_ORCH_KIND"
+        PEER_REC_ROLE="$_RE_ROLE"; PEER_REC_ORCH_KIND="$_RE_KIND"
+        peer_json="$(jq -c --arg n "$PEER_REC_PEER_NAME" --arg s "$s" --arg r "$PEER_REC_ROLE" --arg k "$PEER_REC_ORCH_KIND" --slurpfile p "$PEERS_FILE" '
+            ((($p[0] // {})[$n]) // {}) + {name: $n, session: $s, tmux_target: $s}
+            + (if $r == "" then {} else {role: $r, orch_kind: $k} end)' -n 2>/dev/null)" \
             || peer_json="$(jq -cn --arg n "$PEER_REC_PEER_NAME" --arg s "$s" '{name: $n, session: $s, tmux_target: $s}')"
         _peer_doorbell_enabled_for "$peer_json" && PEER_REC_DOORBELL=true
     fi
@@ -10643,7 +10781,7 @@ _peer_caller_attest() {
     local role="" orch_kind="" host_id="" origin_host="" walk_077=skipped walk_bound=false
     local origin_status="" origin_claims="" ssh_client=""
     local table chain="" panes="" pid line found=false claude_pid="" claude_s="" claude_p=""
-    local bind_target="" bind_host="" meta rec a_pane_id="" a_pane_pid="" a_started="" live_started=""
+    local bind_target="" bind_host="" meta rec a_pane_id="" a_pane_pid="" a_started="" live_started="" opt_role="" opt_kind=""
     local local_label="${CCTRL_HOST_PREFIX:-local}"
     local -a words=()
     PEER_ATTEST_JSON=""
@@ -10668,9 +10806,11 @@ _peer_caller_attest() {
                 # tmux prints the tab separators as `_` under a non-UTF-8
                 # locale (seen with tmux 3.8, LC_ALL=C): parse from the right,
                 # since pane_id and pane_pid never contain either.
-                [[ "$line" =~ ^(.+)[$'\t'_](%[0-9]+)[$'\t'_]([0-9]+)$ ]] || continue
+                # The two role fields may be missing (a fake) or empty.
+                [[ "$line" =~ ^(.+)[$'\t'_](%[0-9]+)[$'\t'_]([0-9]+)([$'\t'_]([a-z]*)[$'\t'_]([a-z]*))?$ ]] || continue
                 [[ "${BASH_REMATCH[3]}" == "$pid" ]] || continue
                 session="${BASH_REMATCH[1]}"; pane_id="${BASH_REMATCH[2]}"; pane_pid="${BASH_REMATCH[3]}"; found=true
+                opt_role="${BASH_REMATCH[5]:-}"; opt_kind="${BASH_REMATCH[6]:-}"
                 break
             done <<< "$panes"
             $found && break
@@ -10733,6 +10873,8 @@ _peer_caller_attest() {
                 fi
             fi
         fi
+        _role_effective_into "$opt_role" "$opt_kind" "$role" "$orch_kind"
+        role="$_RE_ROLE"; orch_kind="$_RE_KIND"
     else
         # No pane: env and flag claims may only give a level below session.
         # `user` is never an agent session: always none.
@@ -14518,7 +14660,7 @@ _peer_doorbell_eval() {
 _peer_doorbell_dbg() { printf 'doorbell: %s\n' "$*" >&2; return 0; } # stderr: a debug log or /dev/null
 
 _peer_doorbell_eval_inner() {
-    local mode="$1" input="" cfg_file state_dir state_file="" gates live_name session_created pane_pid managed
+    local mode="$1" input="" cfg_file state_dir state_file="" gates live_name session_created pane_pid managed opt_role="" opt_kind=""
     # 1. Env gate: no forks. Covers every non-cctrl Claude session.
     [[ "${CCTRL_SESSION_KIND:-}" == "tmux" && -n "${CCTRL_SESSION_NAME:-}" && -n "${TMUX:-}" ]] || { _peer_doorbell_dbg "off: not a cctrl tmux session"; return 0; }
     [[ "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] || { _peer_doorbell_dbg "off: TMUX_PANE is not %N"; return 0; }
@@ -14576,8 +14718,8 @@ _peer_doorbell_eval_inner() {
     # 4. Live name from the hook's own pane. A %N pane id is exact: no prefix
     # match is possible (a bare -t NAME would resolve TMUX--x to TMUX--x--2).
     local display
-    display="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}|#{session_created}|#{pane_pid}|#{@cctrl_managed}' 2>/dev/null)" || { _peer_doorbell_dbg "off: tmux display failed for $TMUX_PANE"; return 0; }  # tmux-target:exact-id (TMUX_PANE is validated as %N above)
-    IFS='|' read -r live_name session_created pane_pid managed <<< "$display"
+    display="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}|#{session_created}|#{pane_pid}|#{@cctrl_managed}|#{@cctrl_role}|#{@cctrl_orch_kind}' 2>/dev/null)" || { _peer_doorbell_dbg "off: tmux display failed for $TMUX_PANE"; return 0; }  # tmux-target:exact-id (TMUX_PANE is validated as %N above)
+    IFS='|' read -r live_name session_created pane_pid managed opt_role opt_kind <<< "$display"
     [[ -n "$live_name" && "$pane_pid" =~ ^[0-9]+$ ]] || { _peer_doorbell_dbg "off: unreadable pane display"; return 0; }
     [[ "$live_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0
     # 5+7. Candidate names and the mailbox prefilter in one jq: queued mail
@@ -14657,6 +14799,8 @@ _peer_doorbell_eval_inner() {
     if [[ -n "$meta_file" ]]; then
         { IFS= read -r meta_role; IFS= read -r meta_kind; } < <(jq -r '(.role // ""), (.orch_kind // "")' "$meta_file" 2>/dev/null)
     fi
+    _role_effective_into "$opt_role" "$opt_kind" "$meta_role" "$meta_kind"
+    meta_role="$_RE_ROLE"; meta_kind="$_RE_KIND"
     for cand in $(jq -r '.cands[]' <<< "$pre"); do
         [[ " $allow_peers " == *" $cand "* ]] && enabled_for=true
     done
@@ -14950,7 +15094,8 @@ _peer_doorbell_enabled_for() { # peer_json -> 0 when the doorbell is enabled FOR
     # uses: doorbell.json enabled, and one of the recipient's names (canonical,
     # session, aliases, manual peers bound to its session) is in .peers, or
     # its role is in .roles (fleet-manager = orchestrator of kind fleet); it is
-    # a local peer. jq and files only, no tmux: watch runs this per recipient.
+    # a local peer. watch runs this per recipient, so jq and files only; one
+    # tmux read is made only for a manual peer without a role of its own.
     # .peers/.roles must be arrays of single-word strings; anything else in
     # them (an object, a number, "a b") matches nothing, as in the bell.
     # Sets PEER_PUSH_REASON on every non-zero return, and PEER_PUSH_ROLE /
@@ -14977,12 +15122,16 @@ _peer_doorbell_enabled_for() { # peer_json -> 0 when the doorbell is enabled FOR
         meta="$(_session_metadata_file "$target" 2>/dev/null)" || meta=""
         [[ -n "$meta" && -f "$meta" ]] || meta=""
     fi
-    if [[ -n "$meta" ]] && [[ -z "$role" || -z "$agent" || "$agent" == "unknown" ]]; then
+    if [[ -n "$target" ]] && [[ -z "$role" || -z "$agent" || "$agent" == "unknown" ]]; then
         # A manual peer bound to a session (e.g. a `fleet-manager` alias)
-        # carries no role of its own; use the session's recorded one.
-        local m_role m_kind m_agent
-        { IFS= read -r m_role; IFS= read -r m_kind; IFS= read -r m_agent; } < <(jq -r '(.role // ""), (.orch_kind // ""), (.agent // "")' "$meta" 2>/dev/null)
-        [[ -z "$role" ]] && { role="$m_role"; kind="$m_kind"; }
+        # carries no role of its own; use the session's (tmux options, record).
+        local m_role="" m_kind="" m_agent=""
+        [[ -z "$meta" ]] || { IFS= read -r m_role; IFS= read -r m_kind; IFS= read -r m_agent; } < <(jq -r '(.role // ""), (.orch_kind // ""), (.agent // "")' "$meta" 2>/dev/null)
+        if [[ -z "$role" ]]; then
+            _session_role_option_into "$target" || true
+            _role_effective_into "$_RO_ROLE" "$_RO_KIND" "$m_role" "$m_kind"
+            role="$_RE_ROLE"; kind="$_RE_KIND"
+        fi
         [[ -z "$agent" || "$agent" == "unknown" ]] && agent="$m_agent"
     fi
     PEER_PUSH_ROLE="$role"; PEER_PUSH_KIND="$kind"; PEER_PUSH_AGENT="$agent"; PEER_PUSH_TARGET="$target"
@@ -18476,13 +18625,22 @@ _session_ls_role_footers() {
     # Plan 100 D10: one line for orchestrators of unknown kind, one per
     # runtime with two live fleet managers. Unknown-kind sessions never count
     # as fleet managers.
-    local name info role kind unknown="" rt live n
-    while IFS= read -r name; do
+    local line name role kind rest info unknown="" rt live n
+    while IFS= read -r line; do
+        role=""; kind=""; name="$line"
+        if [[ "$line" == *'|'*'|'*'|'* ]]; then
+            name="${line#*|*|*|}"
+            IFS='|' read -r role kind rest <<< "$line"
+        fi
         [[ "$name" == TMUX--* ]] || continue
-        info="$(_session_role_of "$name")"
-        role="${info%%|*}"; info="${info#*|}"; kind="${info%%|*}"
+        if _role_option_into "$role" "$kind" && [[ "$_RO_ROLE" != none ]]; then
+            role="$_RO_ROLE"; kind="$_RO_KIND"
+        else
+            info="$(_session_role_of "$name")"
+            role="${info%%|*}"; info="${info#*|}"; kind="${info%%|*}"
+        fi
         [[ "$role" == orchestrator && -z "$kind" ]] && unknown+="${unknown:+, }$name"
-    done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+    done < <(_fleet_session_rows)
     for rt in claude codex; do
         live="$(_fleet_live_managers "$rt")"
         n=0
@@ -18535,21 +18693,22 @@ _session_list() {
     # named per-row calls below (N4).
     _tmux_route_cache_prime
 
-    local -a names=() execution_ids=()
-    local listed_tmux_id listed_name listed_server_id listed_server_pid listed_server_started execution_id line
+    local -a names=() execution_ids=() role_opts=() kind_opts=()
+    local listed_role listed_kind listed_tmux_id listed_name listed_server_id listed_server_pid listed_server_started execution_id line
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         if [[ "$line" == *'|'* ]]; then
-            # Four fixed-grammar fields precede the opaque name. The sentinel
+            # Six fixed-grammar fields precede the opaque name. The sentinel
             # keeps Bash read from trimming a trailing pipe in that name.
             IFS='|' read -r listed_tmux_id listed_server_id listed_server_pid \
-                listed_server_started listed_name <<< "${line}."
+                listed_server_started listed_role listed_kind listed_name <<< "${line}."
             listed_name="${listed_name%.}"
         else
             # Compatibility with older/fake tmux implementations that ignore
             # -F: keep listing the row, but do not claim it is safely stoppable.
             listed_tmux_id=""; listed_name="$line"; listed_server_id=""
             listed_server_pid=""; listed_server_started=""
+            listed_role=""; listed_kind=""
         fi
         [[ -n "$listed_name" ]] || continue
         # A placeholder (server keeper) session is not a worker (mdec-1110).
@@ -18567,7 +18726,8 @@ _session_list() {
         fi
         names+=("$listed_name")
         execution_ids+=("$execution_id")
-    done < <(tmux -u list-sessions -F '#{session_id}|#{@cctrl_server_instance_id}|#{pid}|#{start_time}|#{session_name}' 2>/dev/null)
+        role_opts+=("$listed_role"); kind_opts+=("$listed_kind")
+    done < <(tmux -u list-sessions -F '#{session_id}|#{@cctrl_server_instance_id}|#{pid}|#{start_time}|#{@cctrl_role}|#{@cctrl_orch_kind}|#{session_name}' 2>/dev/null)
 
     if [[ ${#names[@]} -eq 0 ]]; then
         $json && { echo "[]"; return 0; }
@@ -18579,7 +18739,7 @@ _session_list() {
     $json || echo -e "${DIM}✦ = cctrl-managed · rc = remote-control bridge (live/dead/off/na/na-inferred/unknown) · profile = personal/work·bedrock/none/? (? = pre-071 record). Repair: cctrl session doctor --fix${RESET}"
     local name cmd dir attached state kind model managed claude_yes marker disp_dir base agent agent_meta purpose created_at peer metadata_managed purpose_display rc_state bridge_id cpid display_label
     local session_id transcript last_active_ms last_active_disp last_active_iso i idx base_state recap_text recap_display
-    local profile profile_source auth_backend profile_display has_profile_raw has_profile role orch_kind role_fb mcp_mode
+    local profile profile_source auth_backend profile_display has_profile_raw has_profile role orch_kind mcp_mode
     local record_schema provider origin host_id registered_by_cctrl launched_by_cctrl execution_runtime control_owner lifecycle_state restore_strategy last_observed_at lineage_json evidence_json normalized_record
     for i in "${!names[@]}"; do
         name="${names[i]}"
@@ -18645,11 +18805,9 @@ _session_list() {
             kind="shell (${base:-sh})"
         fi
         if $peer_lite; then
-            if [[ -z "$role" ]]; then
-                role_fb="$(_session_role_fallback "$name")"
-                role="${role_fb%%|*}"; role_fb="${role_fb#*|}"; orch_kind="${role_fb%%|*}"
-                [[ "${role_fb#*|}" == default ]] && { role=""; orch_kind=""; }
-            fi
+            _role_effective_into "${role_opts[i]}" "${kind_opts[i]}" "$role" "$orch_kind"
+            role="$_RE_ROLE"; orch_kind="$_RE_KIND"
+            [[ -n "$role" ]] || role="$(_role_infer_from_name "$name")"
             sort_keys+=("-1")
             json_items+=("$(jq -nc --arg name "$name" --argjson managed "$managed" --arg agent "$agent" \
                 --arg dir "$dir" --arg purpose "$purpose" --arg created_at "$created_at" --arg peer "$peer" \
@@ -18732,11 +18890,9 @@ _session_list() {
         fi
 
         if $json; then
-            if [[ -z "$role" ]]; then
-                role_fb="$(_session_role_fallback "$name")"
-                role="${role_fb%%|*}"; role_fb="${role_fb#*|}"; orch_kind="${role_fb%%|*}"
-                [[ "${role_fb#*|}" == default ]] && { role=""; orch_kind=""; }
-            fi
+            _role_effective_into "${role_opts[i]}" "${kind_opts[i]}" "$role" "$orch_kind"
+            role="$_RE_ROLE"; orch_kind="$_RE_KIND"
+            [[ -n "$role" ]] || role="$(_role_infer_from_name "$name")"
             json_items+=("$(jq -n \
                 --arg role "$role" --arg orch_kind "$orch_kind" --arg mcp_mode "$mcp_mode" \
                 --arg name "$name" --arg kind "$kind" --arg dir "$dir" \
@@ -20417,8 +20573,13 @@ _session_realign_flags() {
     # hand-adding just --profile. One flag (value, if any) per line; a
     # bare flag (--no-bridge) is printed alone. Best-effort: a metadata read
     # failure here must never block the realign itself.
-    local old_name="$1" out profile role role_info role_kind role_src
-    out="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" launch-flags --metadata-dir "$SESSION_METADATA_DIR" --name "$old_name" 2>/dev/null)" || return 0
+    # The flags are those of the conversation running in the session, never of
+    # another one recorded under its name (without a record: none).
+    local old_name="$1" out='{}' profile role role_info role_kind role_src rec
+    rec="$(_session_live_record_file "$old_name" || true)"
+    if [[ -n "$rec" ]]; then
+        out="$(python3 "$SCRIPT_DIR/lib/snapshot_restore.py" launch-flags --record "$rec" 2>/dev/null)" || return 0
+    fi
     profile="$(jq -r '.profile // empty' <<< "$out" 2>/dev/null)"
     # The caller kills the old tmux session before relaunching; a profile
     # since renamed or deleted must not turn that into a hard failure after
@@ -20438,7 +20599,7 @@ _session_realign_flags() {
     ' <<< "$out" 2>/dev/null
     # Role and kind (plan 100 D7). A pure default worker adds nothing; a
     # recorded worker is kept explicit so name inference cannot upgrade it.
-    role_info="$(_session_role_of "$old_name")"
+    role_info="$(_session_role_of "$old_name" "$rec")"
     role="${role_info%%|*}"; role_info="${role_info#*|}"
     role_kind="${role_info%%|*}"; role_src="${role_info#*|}"
     if [[ "$role_src" != default && "${2:-}" != no-role ]]; then
@@ -20555,7 +20716,7 @@ _session_doctor() {
 
     local -a json_items=()
     local name cmd pid bridge prefix expected aligned copy_mode st verdict repaired detail do_fix ans newid
-    local sid mtarget mpurpose realign_cmd
+    local sid mrec mtarget mpurpose realign_cmd
     local n_total=0 n_live=0 n_dead=0 n_off=0 n_misnamed=0 n_fixed=0 n_realigned=0 n_skipped=0 n_collision=0
     local n_orphan_locks=0 n_locks_quarantined=0 n_locks_skipped=0
     local n_na=0 n_na_inferred=0 n_unknown=0
@@ -20604,9 +20765,12 @@ _session_doctor() {
         sid=""; mtarget=""; mpurpose=""; realign_cmd=""
         if [[ "$aligned" == "MISMATCH" ]]; then
             sid="$(_session_id "$name")"
-            mtarget="$(_session_metadata_field "$name" target)"
-            [[ -n "$mtarget" ]] || mtarget="$(_session_metadata_field "$name" cwd)"
-            mpurpose="$(_session_metadata_field "$name" purpose)"
+            # The running conversation's own record: with another one's, the
+            # relaunch would resume in the wrong directory. None: no realign.
+            mrec="$(_session_live_record_file "$name" || true)"
+            mtarget="$(_session_metadata_field "$name" target "$mrec")"
+            [[ -n "$mtarget" ]] || mtarget="$(_session_metadata_field "$name" cwd "$mrec")"
+            mpurpose="$(_session_metadata_field "$name" purpose "$mrec")"
             [[ -n "$sid" && -n "$mtarget" ]] && \
                 realign_cmd="$(_session_realign_cmd "$name" "$mtarget" "$sid" "$mpurpose")"
         fi
@@ -21954,6 +22118,12 @@ _restore_do_row() {
         esac
     done < <(if [[ "${_RS_DEATH:-false}" == true ]]; then printf '%s\n' "$flags_tsv"
              else jq -r '.launch_flags // {} | to_entries[] | [.key,(.value|tostring)] | @tsv' <<< "$row"; fi)
+    if ! value="$(jq -r '.launch_flags_note // empty' <<< "$row" 2>/dev/null)" && [[ "${_RS_DEATH:-false}" == true ]]; then
+        _restore_death_fail "a row could not be read; nothing more is started"
+        _RR_RESULT=failed; _RR_RETRY=false
+        return 0
+    fi
+    [[ -z "$value" ]] || echo "Restoring ${recorded:-$resume} with default launch options: $value" >&2
     _restore_row_role "$row"
     flag_role="$_RR_ROLE"; flag_kind="$_RR_KIND"
     if [[ "${_RS_DEATH:-false}" == true && "${_RR_ROLE_OK:-false}" != true ]]; then

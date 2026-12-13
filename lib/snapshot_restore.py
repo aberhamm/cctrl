@@ -186,34 +186,93 @@ def select_tmux_source(candidates: list[dict[str, Any]], session: dict[str, Any]
 
 
 @functools.lru_cache(maxsize=4)
-def launch_records(metadata_dir: str) -> dict[str, dict[str, Any]]:
-    """tmux name -> full metadata record, first record by sorted path wins (read once per capture)."""
+def launch_records(metadata_dir: str) -> tuple[dict[str, Any], ...]:
+    """Every readable launch record, in path order (read once per run)."""
     root = Path(metadata_dir)
-    records: dict[str, dict[str, Any]] = {}
+    records: list[dict[str, Any]] = []
     if not root.is_dir():
-        return records
+        return ()
     for path in sorted(root.glob("*.json")):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if not isinstance(value, dict):
-            continue
-        for name in {value.get("tmux_session"), value.get("name")}:
-            if isinstance(name, str) and name and name not in records:
-                records[name] = value
-    return records
+        if isinstance(value, dict):
+            records.append(value)
+    return tuple(records)
 
 
-def launch_commands(metadata_dir: str) -> dict[str, str]:
-    """tmux name -> launch_command, derived from launch_records."""
-    return {name: text(record.get("launch_command")) for name, record in launch_records(metadata_dir).items() if text(record.get("launch_command"))}
+def _record_task_id(record: dict[str, Any]) -> str | None:
+    return text(record.get("provider_task_id")) or text(record.get("conversation_id"))
 
 
-def launch_flags_for(metadata_dir: str, tmux_name: str | None) -> dict[str, Any]:
-    if not tmux_name:
-        return {}
-    record = launch_records(metadata_dir).get(tmux_name, {})
+def _claims_name(record: dict[str, Any], tmux_name: str | None) -> bool:
+    return bool(tmux_name) and tmux_name in (record.get("tmux_session"), record.get("name"))
+
+
+def own_record(metadata_dir: str | None, tmux_name: str | None, provider: str | None, task_id: str | None, host_id: str | None) -> dict[str, Any] | None:
+    """The launch record of one conversation, or None when it cannot be identified.
+
+    A tmux name is not an identity: names are reused, so several records can
+    claim one. The conversation id decides. The name is asked only when it
+    leads to a single conversation: its records carry no id yet (a legacy or
+    fresh record), or the caller has no id to compare.
+    """
+    if not metadata_dir:
+        return None
+
+    def fits(record: dict[str, Any]) -> bool:
+        recorded = text(record.get("provider")) or text(record.get("agent"))
+        if recorded in ("claude", "codex") and provider in ("claude", "codex") and recorded != provider:
+            return False
+        return not (host_id and text(record.get("host_id")) and record.get("host_id") != host_id)
+
+    def rank(record: dict[str, Any]) -> tuple[bool, bool, str]:
+        return (record.get("schema_version") == 2, text(record.get("host_id")) == host_id,
+                text(record.get("last_observed_at")) or text(record.get("created_at")) or "")
+
+    records = [r for r in launch_records(metadata_dir) if fits(r)]
+    claims = [r for r in records if _claims_name(r, tmux_name)]
+    if task_id:
+        own = [r for r in records if _record_task_id(r) == task_id]
+        if own:
+            return max(own, key=rank)
+        return claims[0] if len(claims) == 1 and _record_task_id(claims[0]) is None else None
+    if len(claims) > 1 and (None in {_record_task_id(r) for r in claims} or len({_record_task_id(r) for r in claims}) > 1):
+        return None
+    return max(claims, key=rank) if claims else None
+
+
+def launch_flags_for(metadata_dir: str | None, tmux_name: str | None, provider: str | None = None, task_id: str | None = None, host_id: str | None = None) -> dict[str, Any]:
+    """Replay flags from the conversation's own record; {} when it has none."""
+    record = own_record(metadata_dir, tmux_name, provider, task_id, host_id)
+    return record_flags(record) if record is not None else {}
+
+
+def replay_flags(row: dict[str, Any], metadata_dir: str | None, host_id: str) -> tuple[dict[str, Any], str | None]:
+    """(flags, note): what a restore of this snapshot row may replay.
+
+    Older versions looked the flags up by tmux name, so a snapshot can hold
+    those of another conversation that had the name. The conversation's own
+    record, as it is now, always wins. Without one the snapshot's flags count
+    only if this version captured them for this conversation, or no other
+    conversation's record claims the name they were looked up by.
+    """
+    saved = row.get("launch_flags") if isinstance(row.get("launch_flags"), dict) else {}
+    provider, task_id, name = text(row.get("provider")), text(row.get("provider_task_id")), text(row.get("tmux_session"))
+    if not metadata_dir:
+        return saved, None
+    own = own_record(metadata_dir, name, provider, task_id, host_id)
+    if own is not None:
+        return record_flags(own), None
+    if not saved or row.get("launch_flags_own") is True:
+        return saved, None
+    if any(_claims_name(r, name) for r in launch_records(metadata_dir)):
+        return {}, "the snapshot's launch flags may be another conversation's, and this one has no launch record; they are not used"
+    return saved, None
+
+
+def record_flags(record: dict[str, Any]) -> dict[str, Any]:
     flags: dict[str, Any] = {}
     command = text(record.get("launch_command"))
     if command:
@@ -385,6 +444,51 @@ def tie_break(claims: list[dict[str, Any]], host_id: str, projects_dirs: list[st
     return chosen, evidence, ""
 
 
+def receipt_break(claims: list[dict[str, Any]], metadata_dir: str | None, host_id: str, projects_dirs: list[str], tmux_name: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Who held a dead tmux name last, by the pane receipts in the records.
+
+    Asked only when the activity tie-break refused. A tmux name has one holder
+    at a time, and a launch stores the start time of its pane in the record:
+    when every claim has such a receipt for this name, the newest pane held it
+    last. None when a receipt is missing or unreadable, the newest two are
+    equal, the newest is not a claim cctrl can resume, or its conversation was
+    active before another one (that one may have been resumed inside the pane).
+    """
+    timed: list[tuple[float, dict[str, Any]]] = []
+    active: dict[int, float] = {}
+    for claim in claims:
+        task_id, provider = text(claim.get("provider_task_id")), text(claim.get("provider"))
+        record = own_record(metadata_dir, None, provider, task_id, text(claim.get("host_id")) or host_id) if task_id else None
+        if record is None or record.get("tmux_session") != tmux_name or not record.get("pane_pid"):
+            return None
+        try:
+            # ps prints local time.
+            started = dt.datetime.strptime(_squash(record.get("pane_started")), "%a %b %d %H:%M:%S %Y").timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+        stat = transcript_stat(task_id, projects_dirs) if provider == "claude" else None
+        moment = stat[0] if stat else (_parse_time(claim.get("recency")) if provider == "codex" else None)
+        if moment is not None:
+            active[id(claim)] = moment
+        timed.append((started, claim))
+    timed.sort(key=lambda item: item[0], reverse=True)
+    if len(timed) < 2 or timed[0][0] == timed[1][0]:
+        return None
+    chosen = timed[0][1]
+    if not ((text(chosen.get("host_id")) or host_id) == host_id
+            and chosen.get("registered_by_cctrl") is True and chosen.get("launched_by_cctrl") is True
+            and chosen.get("restore_strategy") in ("tmux", "tmux-resume")):
+        return None
+    if active and active.get(id(chosen)) != max(active.values()):
+        return None
+    return chosen, {
+        "basis": "pane-receipt",
+        "chosen": text(chosen.get("provider_task_id")),
+        "margin_s": int(timed[0][0] - timed[1][0]),
+        "candidates": [{"id": text(c.get("provider_task_id")), "pane_started": _iso(t), "cwd": text(c.get("cwd"))} for t, c in timed],
+    }
+
+
 def process_running(process: dict[str, Any], task_ids: list[str]) -> tuple[int, str] | None:
     """(pid, matched id) of a claude/codex/cctrl process that resumes one of the ids.
 
@@ -476,7 +580,7 @@ def claude_config_sessions_dirs(explicit: list[str], metadata_dir: str | None) -
     <claude_config_dir>/sessions for every config dir a launch record names."""
     dirs: list[str] = [d for d in explicit if d]
     if metadata_dir:
-        for record in launch_records(metadata_dir).values():
+        for record in launch_records(metadata_dir):
             config = text(record.get("claude_config_dir"))
             if config and os.path.isabs(config):
                 dirs.append(os.path.join(config, "sessions"))
@@ -608,7 +712,8 @@ def capture(args: argparse.Namespace) -> int:
             "purpose": text(session.get("purpose")),
             "display_label": text(session.get("display_label")),
             "agent": agent,
-            "launch_flags": session.get("launch_flags") if isinstance(session.get("launch_flags"), dict) else launch_flags_for(args.metadata_dir, name),
+            "launch_flags": session.get("launch_flags") if isinstance(session.get("launch_flags"), dict) else launch_flags_for(args.metadata_dir, name, provider, task_id, host_id),
+            "launch_flags_own": True,
             "transcript_path": text(session.get("transcript")),
             "transcript_bytes": session.get("transcript_bytes"),
             "last_active": text(session.get("last_active")),
@@ -654,6 +759,10 @@ def capture(args: argparse.Namespace) -> int:
         name: tie_break(claims, args.host_id, list(args.claude_projects_dir or []), args.tie_margin)
         for name, claims in open_claims.items() if len(claims) > 1
     }
+    for name, decision in decisions.items():
+        held = receipt_break(open_claims[name], args.metadata_dir, args.host_id, list(args.claude_projects_dir or []), name) if decision[0] is None else None
+        if held:
+            decisions[name] = (*held, "")
     for source in rows:
         if not isinstance(source, dict):
             continue
@@ -706,7 +815,8 @@ def capture(args: argparse.Namespace) -> int:
             # Replay flags for rows that are not live too (the fleet after a
             # reboot, or while restore is only partly done), so a capture taken
             # then still carries what restore needs.
-            "launch_flags": launch_flags_for(args.metadata_dir, tmux_name),
+            "launch_flags": launch_flags_for(args.metadata_dir, tmux_name, provider, task_id, text(source.get("host_id")) or args.host_id),
+            "launch_flags_own": True,
             "transcript_path": None,
             "transcript_bytes": None,
             "last_active": text(source.get("recency")),
@@ -965,6 +1075,9 @@ def plan(args: argparse.Namespace) -> int:
         if not isinstance(source, dict):
             continue
         row = dict(source)
+        row["launch_flags"], flags_note = replay_flags(row, getattr(args, "metadata_dir", None), args.host_id)
+        if flags_note:
+            row["launch_flags_note"] = flags_note
         provider = text(row.get("provider")) or "unknown"
         task_id = text(row.get("provider_task_id"))
         disposition, reason = "insufficient-evidence", "closed restore predicate not satisfied"
@@ -1141,6 +1254,14 @@ def launch_flags_cmd(args: argparse.Namespace) -> int:
     # Plan 071 phase 6: shares launch_flags_for with capture() so a bash
     # caller (doctor's realign) gets the same profile/model/peer/no-bridge
     # resolution the restore path does, instead of a second hand-rolled copy.
+    # --record names the file of the conversation itself; --name answers only
+    # when the name leads to a single conversation.
+    if args.record:
+        record = load(args.record)
+        print(json.dumps(record_flags(record if isinstance(record, dict) else {})))
+        return 0
+    if not (args.metadata_dir and args.name):
+        raise ValueError("launch-flags needs --record, or --metadata-dir and --name")
     print(json.dumps(launch_flags_for(args.metadata_dir, args.name)))
     return 0
 
@@ -1516,7 +1637,6 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
     source = load(decision["source"]["path"])
     label = decision["label"]
     since = decision["since"]
-    records = launch_records(args.metadata_dir) if args.metadata_dir else {}
     server_key = [decision["new"]["pid"], decision["new"]["start_time"], since]
     rows: list[dict[str, Any]] = []
     for task in source.get("tasks", []):
@@ -1532,7 +1652,7 @@ def death_rows(args: argparse.Namespace) -> dict[str, Any]:
             continue
         if server != label:
             continue
-        rec = records.get(name or "") or {}
+        rec = own_record(args.metadata_dir or None, name, text(task.get("provider")), text(tid), text(task.get("host_id"))) or {}
         row["anchored"] = bool(rec.get("pane_id")) and bool(rec.get("pane_pid"))
         pr = plan_rows.get(tid)
         prior = (state.get("rows") or {}).get(tid) if isinstance(state.get("rows"), dict) else None
@@ -1627,8 +1747,9 @@ def main() -> int:
     plan_parser.add_argument("--strict", action="store_true", help="exit 75 on any conflict and 69 on any missing evidence (pre-boot-restore behaviour)")
     plan_parser.set_defaults(func=plan)
     flags_parser = sub.add_parser("launch-flags")
-    flags_parser.add_argument("--metadata-dir", required=True)
-    flags_parser.add_argument("--name", required=True)
+    flags_parser.add_argument("--metadata-dir")
+    flags_parser.add_argument("--name")
+    flags_parser.add_argument("--record", help="a launch record file, instead of --metadata-dir and --name")
     flags_parser.set_defaults(func=launch_flags_cmd)
     death_parser = sub.add_parser("death")
     death_sub = death_parser.add_subparsers(dest="death_command", required=True)

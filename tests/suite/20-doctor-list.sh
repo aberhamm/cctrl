@@ -287,6 +287,52 @@ JSON
     echo "ok: realign carries profile/model/peer forward"
 }
 
+test_session_doctor_realign_uses_the_running_conversations_record() {
+    # Two records claim the session's name. The relaunch takes directory, purpose
+    # and flags from the one of the conversation that runs in it, not from the
+    # one the name leads to; without such a record it is skipped.
+    local bin="$TMPDIR/rl7bin" sdir="$TMPDIR/rl7-sessions" relog="$TMPDIR/rl7-relaunch.log" out cmd own
+    local s="TMUX--ms--portal" meta="$TMPDIR/rl7-metadata" host=0123456789abcdef0123456789abcdef
+    _doctor_realign_fixture "$bin" "$sdir" "TMUX--ms--unstructured-data-portal-" "idle"
+    mkdir -p "$meta" "$TMPDIR/rl7-profiles" "$TMPDIR/rl7-state" "$TMPDIR/rl7-other"
+    printf '%s\n' "$host" > "$TMPDIR/rl7-state/host-id"
+    printf '{}\n' > "$TMPDIR/rl7-profiles/work.json"; printf '{}\n' > "$TMPDIR/rl7-profiles/home.json"
+    _rl7_record() { # ID TARGET PROFILE MODEL MCP ROLE OBSERVED
+        local file
+        file="$meta/task-$(printf 'claude\0%s\0%s' "$host" "$1" | shasum -a 256 | cut -d' ' -f1).json"
+        jq -n --arg id "$1" --arg h "$host" --arg s "$s" --arg t "$2" --arg p "$3" --arg m "$4" --arg mcp "$5" --arg r "$6" --arg at "$7" '
+            {schema_version:2, provider:"claude", agent:"claude", provider_task_id:$id, conversation_id:$id, host_id:$h, origin:"cctrl",
+             registered_by_cctrl:true, launched_by_cctrl:true, execution_runtime:"tmux", control_owner:"cctrl", lifecycle_state:"active",
+             restore_strategy:"tmux", tmux_session:$s, name:$s, target:$t, cwd:$t, purpose:("purpose of " + $id), profile:$p, mcp_mode:$mcp, role:$r,
+             launch_command:("cctrl start --foreground --model " + $m), created_at:$at, last_observed_at:$at, lineage:{}, ownership_evidence:[]}' > "$file"
+        printf '%s' "$file"
+    }
+    own="$(_rl7_record sess_uuid_1 "$TMPDIR/rl-proj" home MINE minimal worker 2026-01-01T00:00:00Z)"
+    _rl7_record sess_uuid_2 "$TMPDIR/rl7-other" work OTHER none orchestrator 2026-02-01T00:00:00Z >/dev/null
+    _rl7_doctor() {
+        : > "$relog"
+        PATH="$bin:$PATH" CCTRL_HOST_ID_FILE="$TMPDIR/rl7-state/host-id" CCTRL_SESSION_METADATA_DIR="$meta" CCTRL_PROFILES_DIR="$TMPDIR/rl7-profiles" \
+            CCTRL_CLAUDE_SESSIONS_DIR="$sdir" CCTRL_DOCTOR_RELAUNCH_LOG="$relog" TMUX_FAKE_SESSIONS="$s" TMUX_FAKE_PANE_PID=4242 \
+            "$ROOT/cctrl" session doctor --fix --yes --json
+    }
+    out="$(_rl7_doctor)"
+    assert_contains "$out" '"action": "realigned'
+    cmd="$(cat "$relog")"
+    assert_contains "$cmd" "-d $TMPDIR/rl-proj "
+    assert_contains "$cmd" '--resume sess_uuid_1'
+    assert_contains "$cmd" 'sess_uuid_1 --purpose'
+    assert_contains "$cmd" '--profile home'
+    assert_contains "$cmd" '--model MINE'
+    assert_contains "$cmd" '--mcp minimal'
+    assert_contains "$cmd" '--role worker'
+    assert_not_contains "$cmd" OTHER
+    mv "$own" "$TMPDIR/rl7-own.json"
+    out="$(_rl7_doctor)"
+    assert_contains "$out" 'skipped-no-target'
+    [[ ! -s "$relog" ]] || { echo "FAIL: realigned with another conversation's record: $(cat "$relog")" >&2; exit 1; }
+    echo "ok: realign uses the record of the running conversation, or skips"
+}
+
 # --- plan 021: opt-in autoheal of DEAD remote-control bridges ---------------
 # All autoheal tests stub the repair path (CCTRL_AUTOHEAL_REPAIR_LOG captures
 # whether a repair fired, instead of injecting real keystrokes) and stub
