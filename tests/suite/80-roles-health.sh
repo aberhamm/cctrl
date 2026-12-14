@@ -1508,7 +1508,7 @@ _hc_readiness_fixture() {
     cat > "$dir/bin/tmux" <<FAKESH
 #!/usr/bin/env bash
 case "\${1:-}" in
-    has-session) [[ -e "$dir/gone" ]] && exit 1; exit 0 ;;
+    has-session) [[ ! -e "$dir/gone" ]] || { echo "can't find session: test-session" >&2; exit 1; }; exit 0 ;;
     capture-pane)
         n=\$(( \$(cat "$dir/count") + 1 )); echo "\$n" > "$dir/count"
         f="$dir/screen.\$n"
@@ -1525,7 +1525,8 @@ _hc_readiness_run() {
     (
         RED="" GREEN="" YELLOW="" BOLD="" DIM="" RESET=""
         _session_update_metadata_field() { printf '%s=%s\n' "$2" "$3" >> "$dir/meta.log"; }
-        _tmux_run_with_timeout() { TMUX_RUN_OUTPUT="$(tmux "$@" 2>/dev/null)" || return $?; }
+        _tmux_run_with_timeout() { TMUX_RUN_ERROR=""; TMUX_RUN_OUTPUT="$(tmux "$@" 2>"$dir/err")" || { local rc=$?; TMUX_RUN_ERROR="$(cat "$dir/err")"; return "$rc"; }; }
+        eval "$(sed -n '/^_tmux_says_gone() {/,/^}/p' "$ROOT/cctrl")"
         _HC_SCRIPT_DIR="$ROOT/lib"; _HC_PATTERNS_LOADED=""
         source "$ROOT/lib/health-check.sh"
         PATH="$dir/bin:$PATH" CCTRL_HC_POLL_INTERVAL=0 _health_check_run "test-session" "$agent" "$timeout"

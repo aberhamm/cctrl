@@ -2671,19 +2671,29 @@ _launch_wait_for_pane() {
         if answer="$(_launch_ask_session "$1" 2>&1)"; then
             gone=0; answer=""
         else
-            case "$answer" in
-                *"can't find session"*|*"no server running"*|*"error connecting to "*"(No such file or directory)"*|*"error connecting to "*"(Connection refused)"*)
-                    gone=$((gone + 1))
-                    (( gone < 2 )) || return 1
-                    sleep 0.2 ;;
-                *) gone=0; answer="${answer:-no reason given}" ;;
-            esac
+            if _tmux_says_gone "$answer"; then
+                gone=$((gone + 1))
+                (( gone < 2 )) || return 1
+                sleep 0.2
+            else
+                gone=0; answer="${answer:-no reason given}"
+            fi
         fi
         sleep 0.1
         tries=$((tries + 1))
     done
     [[ -z "$answer" ]] || return 2
     return 0
+}
+
+# Does the error text of a failed has-session say that the session or its
+# server does not exist? Anything else is no answer. Also used by
+# lib/health-check.sh.
+_tmux_says_gone() {
+    case "$1" in
+        *"can't find session"*|*"no server running"*|*"error connecting to "*"(No such file or directory)"*|*"error connecting to "*"(Connection refused)"*) return 0 ;;
+    esac
+    return 1
 }
 
 # With routing on, ask the primary itself, where every launch is created: the
@@ -4210,10 +4220,13 @@ cmd_start() {
     fi
 
     if ! $foreground; then
+        # For this launch only. Never exported: a tmux server started by it
+        # would hand the value to every later launch on that server.
+        local _CCTRL_ATTACH_AFTER_START=1
         if _start_args_have_explicit_target "$@"; then
-            CCTRL_ATTACH_AFTER_START=1 _launch_detached "$@"
+            _launch_detached "$@"
         else
-            CCTRL_ATTACH_AFTER_START=1 _launch_detached "$PWD" "$@"
+            _launch_detached "$PWD" "$@"
         fi
         return
     fi
@@ -7490,7 +7503,7 @@ _launch_detached() {
     # a shortcut/dir match above) BEFORE spawning tmux. The child's own
     # resolver would also fail closed on a bad name, but that failure would
     # happen inside the new detached pane after this function has already
-    # reported success -- CCTRL_ATTACH_AFTER_START (plain `cctrl start`)
+    # reported success -- _CCTRL_ATTACH_AFTER_START (plain `cctrl start`)
     # skips the post-spawn health check entirely, and even with it on, the
     # reported reason is only "exited during startup", not the real one.
     # Resolve the profile once, unconditionally -- both the explicit/shortcut
@@ -8044,7 +8057,7 @@ _launch_detached() {
     # fails the launch instead of being reported as a started session.
     # CCTRL_NO_HEALTH_CHECK=1 env var also skips (for tests and scripting).
     if [[ "$no_health_check" != "true" && "${CCTRL_NO_HEALTH_CHECK:-}" != "1" \
-          && "${CCTRL_ATTACH_AFTER_START:-}" != "1" ]]; then
+          && "${_CCTRL_ATTACH_AFTER_START:-}" != "1" ]]; then
         if [[ -f "$SCRIPT_DIR/lib/health-check.sh" ]]; then
             if [[ -z "${_HC_PATTERNS_LOADED:-}" ]]; then
                 _HC_SCRIPT_DIR="$SCRIPT_DIR/lib"
@@ -8163,7 +8176,7 @@ _launch_detached() {
     fi
 
     local attach_default="no"
-    [[ "${CCTRL_ATTACH_AFTER_START:-}" == "1" ]] && attach_default="yes"
+    [[ "${_CCTRL_ATTACH_AFTER_START:-}" == "1" ]] && attach_default="yes"
     _prompt_attach_session "$session_name" "$attach_default"
 }
 
@@ -29568,9 +29581,9 @@ main() {
     # Plan 100: interactivity is decided once, here, on the script's own file
     # descriptors (stdin and stderr, never stdout, never /dev/tty), before any
     # command substitution. Agent markers force non-interactive even on a pty.
-    # The replay and resolve-only markers are plain shell variables: clear
-    # them so nothing inherited can switch them on.
-    unset _CCTRL_REPLAY _CCTRL_REPLAY_TMUX _CCTRL_ROLE_RESOLVE_ONLY _CCTRL_LAUNCH_CHECK
+    # The replay, resolve-only and attach markers are plain shell variables:
+    # clear them so nothing inherited can switch them on.
+    unset _CCTRL_REPLAY _CCTRL_REPLAY_TMUX _CCTRL_ROLE_RESOLVE_ONLY _CCTRL_LAUNCH_CHECK _CCTRL_ATTACH_AFTER_START
     _CCTRL_CAN_ASK=0
     if [[ -t 0 && -t 2 && "${CCTRL_NO_INPUT:-}" != "1" && "${CCTRL_TMUX_CONTEXT:-}" != "1" \
           && -z "${CCTRL_SESSION_KIND:-}" && -z "${CLAUDECODE:-}" ]]; then

@@ -6,6 +6,8 @@
 # readiness via session metadata.
 #
 # Exports: _health_check_run <session_name> <agent_type> <timeout_seconds>
+# Needs from cctrl: _tmux_run_with_timeout, _tmux_says_gone,
+# _session_update_metadata_field.
 #
 # Returns 0, except 1 when the agent exited during startup (health_status
 # "exited"). Status is also recorded in session metadata (health_status).
@@ -108,13 +110,35 @@ _health_check_run() {
     local stable_count=0
     local capture="" last_capture=""
 
+    # With routing on, ask the primary itself, where every launch is created:
+    # the router asks another server when the primary does not answer.
+    local gone=0 unanswered="" asked_at
+    local -a ask=(has-session -t "=$session_name")
+    [[ -z "${_CCTRL_TMUX_PRIMARY:-}" ]] || ask=(-S "$_CCTRL_TMUX_PRIMARY" "${ask[@]}")
+
     echo -e "${DIM}  Health check: polling $session_name (${timeout_seconds}s timeout)...${RESET}" >&2
 
     while (( elapsed < timeout_seconds )); do
         # A session that is gone died during startup; nothing will become ready.
-        if ! _tmux_run_with_timeout has-session -t "=$session_name" 2>/dev/null; then
-            _hc_report_exit "$session_name" "tmux session ended during startup" "$last_capture"
-            return 1
+        # That needs two answers in a row, a pause apart, that the session or
+        # its server is gone. Any other failure is no answer: ask again at the
+        # next poll, and count the time a hanging tmux took.
+        asked_at=$SECONDS
+        if _tmux_run_with_timeout "${ask[@]}" 2>/dev/null; then
+            gone=0; unanswered=""
+        elif _tmux_says_gone "${TMUX_RUN_ERROR:-}"; then
+            gone=$((gone + 1))
+            if (( gone >= 2 )); then
+                _hc_report_exit "$session_name" "tmux session ended during startup" "$last_capture"
+                return 1
+            fi
+            sleep 0.3
+            continue
+        else
+            gone=0; unanswered=" (tmux did not answer)"
+            elapsed=$((elapsed + elapsed_incr + SECONDS - asked_at))
+            sleep "$poll_interval"
+            continue
         fi
         # Capture the last 40 lines of pane output
         if ! _tmux_run_with_timeout capture-pane -p -S -40 -t "=$session_name:" 2>/dev/null; then
@@ -219,7 +243,7 @@ _health_check_run() {
 
     # Timeout
     _session_update_metadata_field "$session_name" health_status "timeout" 2>/dev/null || true
-    echo -e "${YELLOW}⚠${RESET}  Health check: timed out after ${timeout_seconds}s" >&2
+    echo -e "${YELLOW}⚠${RESET}  Health check: timed out after ${timeout_seconds}s${unanswered}" >&2
     if [[ -n "$last_capture" ]]; then
         echo -e "${DIM}  Last 20 lines of pane:${RESET}" >&2
         printf '%s\n' "$last_capture" | tail -20 >&2

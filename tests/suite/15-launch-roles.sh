@@ -2496,12 +2496,44 @@ FORMS
     echo "ok: a launch that ends before its agent starts is reported as failed"
 }
 
-test_start_believes_only_a_confirmed_end_of_its_session() {
-    _rlf_setup rlfconfirm
-    local rc out what fails msg want state="$RLF_DIR/ask"
+test_startup_check_is_skipped_only_by_the_launch_that_attaches() {
+    _crash_setup rlfattach
+    local rc=0 out bad="" form want s
+    _rlf_snapshot
+    # A plain start, which attaches afterwards, creates the server: nothing of it stays there.
+    CRASH_OUT="$(cd "$RF_PROJ" && _crash _rf start --agent claude --profile old)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "start: exit $rc: $CRASH_OUT"
+    s="$(_rf_session "$CRASH_OUT")"
+    _crash_agent start "$s" "--settings"
+    out="$("$TMPDIR/tmux" show-environment -g)" || fail "no server environment"
+    out="$(grep -o '^[A-Z_]*ATTACH_AFTER_START=.*' <<< "$out" || true)"
+    [[ -z "$out" ]] || bad="the server keeps $out; "
+    # On a server that already hands the value to its panes, a session whose
+    # agent dies during startup is still reported, by start -d and by a restore.
+    printf '#!/usr/bin/env bash\necho x >> "%s"\nexit 3\n' "$RLF_DIR/died" > "$TMPDIR/claude"
+    while IFS='|' read -r form want; do
+        rm -f "$RLF_DIR/died"; rc=0
+        if [[ "$form" == restore ]]; then
+            out="$(export CCTRL_ATTACH_AFTER_START=1 _CCTRL_ATTACH_AFTER_START=1; _crash _rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || rc=$?
+        else
+            # shellcheck disable=SC2086
+            out="$(export CCTRL_ATTACH_AFTER_START=1 _CCTRL_ATTACH_AFTER_START=1; _crash _rf $form)" || rc=$?
+        fi
+        [[ -s "$RLF_DIR/died" ]] || fail "$form: the fixture ran no agent: $out"
+        [[ "$rc" != 0 && "$out" == *"$want"* ]] || bad+="$form: exit $rc for a dead agent; "
+    done <<FORMS
+start -d $RF_PROJ --agent claude --profile old|exited during startup
+restore|restored=0 failed=1
+FORMS
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: only the launch that attaches skips the startup check, whatever the tmux server's environment holds"
+}
+
+_rlf_ask_faults() { # args: directory. From new-session on, the first ASK_FAILS questions about the session fail with ASK_MSG
+    # The pane says that its agent runs once one was answered, and shows its prompt.
+    local state="$1"
     mkdir -p "$state"
-    # From new-session on, the first ASK_FAILS questions about the session fail
-    # with ASK_MSG. The pane says that its agent runs once one was answered.
     mv "$TMPDIR/tmux-lrec" "$TMPDIR/tmux-fake-lrec"; mv "$TMPDIR/tmux" "$TMPDIR/tmux-fake"
     cat > "$TMPDIR/tmux" <<SH
 #!/usr/bin/env bash
@@ -2517,14 +2549,24 @@ case "\$1" in
             : > "$state/answered"
             exit 0
         fi ;;
+    capture-pane) [[ ! -e "$state/new" ]] || { echo '❯ '; exit 0; } ;;
     show-options) [[ "\$*" != *@cctrl_agent_started* ]] || { [[ ! -e "$state/answered" ]] || echo 1; exit 0; } ;;
 esac
 exec "$TMPDIR/tmux-fake" "\$@"
 SH
     chmod +x "$TMPDIR/tmux"
+}
+_rlf_ask_reset() { # args: directory. Before each launch of a fault case
+    rm -f "$1/new" "$1/asked" "$1/answered"
+    jq 'del(.health_status,.health_reason)' "$RLF_REC" > "$RLF_REC.tmp" && mv "$RLF_REC.tmp" "$RLF_REC"
+}
+
+test_start_believes_only_a_confirmed_end_of_its_session() {
+    _rlf_setup rlfconfirm
+    local rc out what fails msg want state="$RLF_DIR/ask"
+    _rlf_ask_faults "$state"
     while IFS='|' read -r what fails msg want; do
-        rm -f "$state/new" "$state/asked" "$state/answered"
-        jq 'del(.health_status,.health_reason)' "$RLF_REC" > "$RLF_REC.tmp" && mv "$RLF_REC.tmp" "$RLF_REC"
+        _rlf_ask_reset "$state"
         rc=0; out="$(ASK_FAILS="$fails" ASK_MSG="$msg" CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --no-health-check --profile new "$RF_PROJ")" || rc=$?
         [[ -s "$state/asked" ]] || fail "$what: the fixture injected nothing: $out"
         if [[ "$want" == ended ]]; then
@@ -2543,6 +2585,35 @@ the session is gone|999|can't find session: x|ended
 the server is gone|999|error connecting to /tmp/x (No such file or directory)|ended
 CASES
     echo "ok: a launch counts as ended only when tmux confirms that its session is gone"
+}
+
+test_health_check_believes_only_a_confirmed_end_of_its_session() {
+    _rlf_setup rlfhconf
+    local rc out what fails msg want state="$RLF_DIR/ask" bad="" began
+    _rlf_ask_faults "$state"
+    while IFS='|' read -r what fails msg want; do
+        _rlf_ask_reset "$state"
+        rc=0; began=$SECONDS
+        out="$(ASK_FAILS="$fails" ASK_MSG="$msg" CCTRL_NO_HEALTH_CHECK='' _rlf -r "$RLF_ID" --health-check-timeout 8 --profile new "$RF_PROJ")" || rc=$?
+        [[ -s "$state/asked" ]] || fail "$what: the fixture injected nothing: $out"
+        (( SECONDS - began < 25 )) || bad+="$what: took $((SECONDS - began)) s; "
+        if [[ "$want" == exited ]]; then
+            [[ "$rc" == 1 && "$out" == *"did not start"* && "$(wc -l < "$state/asked")" -eq 2 ]] || bad+="$what: exit $rc after $(wc -l < "$state/asked") questions; "
+        else
+            [[ "$rc" == 0 && "$out" == *"session started"* ]] || bad+="$what: a live session was reported as ended, exit $rc; "
+        fi
+        [[ "$(jq -r '.health_status // "-"' "$RLF_REC")" == "$want" ]] || bad+="$what: health $(jq -r '.health_status // "-"' "$RLF_REC"), not $want; "
+        if [[ "$want" == timeout ]]; then [[ "$out" == *"tmux did not answer"* ]] || bad+="$what: the reason is not named; "; fi
+    done <<'CASES'
+one failure without a word|1||ready
+one wrong answer|1|can't find session: x|ready
+one refused connection|1|no server running on /tmp/x|ready
+tmux never answers|999|server exited unexpectedly|timeout
+the session is gone|999|can't find session: x|exited
+the server is gone|999|error connecting to /tmp/x (No such file or directory)|exited
+CASES
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: the startup check reports an end only when tmux confirms that the session is gone"
 }
 
 test_failed_or_refused_resume_keeps_the_recorded_launch() {
