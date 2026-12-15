@@ -2566,6 +2566,35 @@ SH
     echo "ok: a restored agent that dies after it started is reported as failed; one that already ran stays already-live"
 }
 
+test_restore_leaves_nothing_of_its_own_in_the_tmux_server() {
+    _crash_setup rlfleak
+    local rc=0 out bad="" form s
+    _rlf_snapshot
+    # The restore starts the server.
+    CRASH_OUT="$(_crash _rlf_snap_env session restore --from "$RLF_DIR/snapshots/latest.json" --yes)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "restore: exit $rc: $CRASH_OUT"
+    _crash_agent restore "$RLF_S" "--resume $RLF_ID"
+    out="$("$TMPDIR/tmux" show-environment -g)" || fail "no server environment"
+    out="$(grep -E '^CCTRL_(LAUNCH_RECEIPT_FILE|ATTACH_PROMPT)=' <<< "$out" || true)"
+    [[ -z "$out" ]] || bad+="the server keeps ${out//$'\n'/, }; "
+    # A server that already hands a stale receipt path to its panes.
+    while IFS= read -r form; do
+        rc=0
+        # shellcheck disable=SC2086
+        CRASH_OUT="$(export CCTRL_LAUNCH_RECEIPT_FILE="$RLF_DIR/restore-gone/receipt-1.json"; cd "$RF_PROJ" && _crash _rf $form)" || rc=$?
+        s="$(_rf_session "$CRASH_OUT")"
+        if [[ "$rc" != 0 || -z "$s" ]]; then bad+="$form: exit $rc with a stale receipt path; "; continue; fi
+        _crash_agent "$form" "$s" "--settings"
+    done <<FORMS
+start -d $RF_PROJ --agent claude --profile old
+start -d $RF_PROJ --agent claude --profile old --no-health-check
+start --agent claude --profile old
+FORMS
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: a restore leaves its receipt path and attach answer out of the tmux server, and a stale receipt path fails no launch"
+}
+
 _rlf_ask_faults() { # args: directory. From new-session on, the first ASK_FAILS questions about the session fail with ASK_MSG
     # The pane says that its agent runs once one was answered, and shows its prompt.
     local state="$1"

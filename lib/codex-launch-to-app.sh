@@ -147,6 +147,9 @@ _codex_launch_to_app() {
     local scratch launch_log session="" launch_id="" provider_task_id="" record_file="" health_status=""
     local proof="" proof_rc=1 apply_result="" apply_rc=1 recovery_applied=false attest="" release=""
     local result error="" required_action="" status="launch-failed" rc=0 elapsed=0 hint_prefix="cctrl"
+    # Never exported (a `local` keeps the export of an inherited value): a tmux
+    # server started by this launch would hand them to every later launch.
+    unset CCTRL_ATTACH_PROMPT CCTRL_LAUNCH_RECEIPT_FILE
     local CCTRL_ATTACH_PROMPT=never _CCTRL_ATTACH_AFTER_START=0 CCTRL_NO_HEALTH_CHECK=0
     local CCTRL_RESUME_POLL_TIMEOUT=0 CCTRL_CODEX_TITLE_POLL_TIMEOUT=0
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/cctrl-launch-to-app.XXXXXX")" || return 74

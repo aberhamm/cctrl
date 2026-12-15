@@ -8037,17 +8037,23 @@ _launch_detached() {
         || ! _session_capture_tmux_attestation_anchor "$session_name" "$launch_rec" 2>/dev/null; then
         echo -e "${YELLOW}⚠  Could not persist the launch pane receipt; session remains running. Attestation/release will require identity recovery.${RESET}" >&2
     fi
+    # The session runs from here on: a receipt that cannot be written is
+    # reported, never a failed launch. Its caller (restore, launch-to-app)
+    # then goes by the recorded name. A path in a folder that is gone is
+    # usually a value a tmux server kept from an older cctrl restore.
     if [[ -n "${CCTRL_LAUNCH_RECEIPT_FILE:-}" ]]; then
-        local _launch_receipt_tmp
-        _launch_receipt_tmp="$(mktemp "${CCTRL_LAUNCH_RECEIPT_FILE}.XXXXXX")" || return 1
-        chmod 600 "$_launch_receipt_tmp" 2>/dev/null || true
-        if ! jq -n --arg session "$session_name" --arg launch_id "${CCTRL_LAST_LAUNCH_ID:-}" \
-            --arg record "${CCTRL_LAST_LAUNCH_RECORD:-}" --arg name_source "$name_source" \
-            '{schema_version:1,session:$session,launch_id:$launch_id,record:$record,name_source:$name_source}' > "$_launch_receipt_tmp"; then
-            rm -f "$_launch_receipt_tmp"
-            return 1
+        local _launch_receipt_tmp=""
+        if [[ ! -d "$(dirname "$CCTRL_LAUNCH_RECEIPT_FILE")" ]]; then
+            echo -e "${YELLOW}⚠  No launch receipt written: the folder of CCTRL_LAUNCH_RECEIPT_FILE does not exist ($CCTRL_LAUNCH_RECEIPT_FILE).${RESET}" >&2
+        elif ! _launch_receipt_tmp="$(mktemp "${CCTRL_LAUNCH_RECEIPT_FILE}.XXXXXX")" \
+            || ! chmod 600 "$_launch_receipt_tmp" \
+            || ! jq -n --arg session "$session_name" --arg launch_id "${CCTRL_LAST_LAUNCH_ID:-}" \
+                --arg record "${CCTRL_LAST_LAUNCH_RECORD:-}" --arg name_source "$name_source" \
+                '{schema_version:1,session:$session,launch_id:$launch_id,record:$record,name_source:$name_source}' > "$_launch_receipt_tmp" \
+            || ! mv "$_launch_receipt_tmp" "$CCTRL_LAUNCH_RECEIPT_FILE"; then
+            [[ -z "$_launch_receipt_tmp" ]] || rm -f "$_launch_receipt_tmp"
+            echo -e "${YELLOW}⚠  Could not write the launch receipt $CCTRL_LAUNCH_RECEIPT_FILE; session $session_name runs.${RESET}" >&2
         fi
-        mv "$_launch_receipt_tmp" "$CCTRL_LAUNCH_RECEIPT_FILE" || return 1
     fi
 
     # Post-spawn health check (plan 056): poll the pane for known blocking
@@ -22727,7 +22733,11 @@ _restore_do_row() {
         # reads it, but a tmux server started from here never inherits it.
         unset CCTRL_HC_AUTO_RESUME_SUMMARY
         if [[ "$_RS_BOOT" == true ]]; then CCTRL_HC_AUTO_RESUME_SUMMARY=1; fi
-        export CCTRL_LAUNCH_RECEIPT_FILE="$receipt"
+        # Plain variables too, for the same reason: a server started from here
+        # would hand them to every later launch on it.
+        unset CCTRL_LAUNCH_RECEIPT_FILE CCTRL_ATTACH_PROMPT
+        CCTRL_LAUNCH_RECEIPT_FILE="$receipt"
+        CCTRL_ATTACH_PROMPT=never
         if [[ -n "${CCTRL_RESTORE_LAUNCH_LOG:-}" ]]; then
             # TEST SEAMS: the launch is only logged. CCTRL_RESTORE_FAKE_FAIL=<task id>:<n>
             # fails the first n attempts of that conversation.
@@ -22747,7 +22757,7 @@ _restore_do_row() {
         fi
         _CCTRL_REPLAY=restore
         _CCTRL_REPLAY_TMUX="$recorded"
-        CCTRL_ATTACH_PROMPT=never _launch_detached "${launch_argv[@]}" >/dev/null 2>"$launch_err"
+        _launch_detached "${launch_argv[@]}" >/dev/null 2>"$launch_err"
     ) || spawn_rc=$?
     if (( spawn_rc != 0 )); then
         local why
