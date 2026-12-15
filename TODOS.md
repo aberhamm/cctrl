@@ -227,3 +227,28 @@ plan 104. Test harness items are now plan 105; the MCP helper census / lean MCP 
 - `cctrl session list --json` takes about 22 s with 31 tmux sessions (about 0.7 s per session, many subprocesses); every `peer` command pays it. The peer MCP server no longer waits on it (plan 106 P3b), but speeding it up is a separate follow-up.
 - A symlinked `$PWD` does not match the `.projects` key in `~/.claude.json` when `--mcp minimal` reads local-scope definitions (known limit, plan 106).
 - `launch-to-app --mcp ...` prints its notice before the launch result is known (also for a value the launch then rejects).
+
+## Old pane can delete the settings file of its same-name successor
+
+**What:** `lib/session-wrapper.sh` `_cleanup` (lines 96-97, and the normal exit path
+at 183-184) deletes `$CCTRL_PROFILE_SETTINGS_FILE` and `$CCTRL_PROFILE_MCP_FILE`.
+Both paths are keyed by the tmux session name (`_profile_settings_write ... "$CCTRL_SESSION_NAME"`).
+`session doctor --fix` realign runs `tmux kill-session` and then `_launch_detached`
+under the same name at once, so the new pane writes the same two paths while the old
+wrapper may still be waiting for its agent (up to `CCTRL_WRAPPER_TERM_GRACE`, 10 s).
+When the old wrapper then reaches its `rm -f`, it deletes the new session's files.
+
+**Why:** The relaunched agent loses its `--settings` overlay (profile env, MCP
+config) on its next restart, with no message. Not reached in normal use: the old
+agent normally exits on SIGHUP well before the new pane has written its files.
+
+**Pros:** Closes a silent loss of profile settings after a realign.
+**Cons:** Small; the obvious fixes touch every launch (per-launch file names need
+the `_profile_settings_gc` sweep and every reader of the key to follow).
+
+**Context:** Options: delete only when the file still belongs to this pane (compare
+an id written into it, or its inode, captured at launch); or name the files per
+launch id instead of per session name. Found while fixing the restore reports
+(2026-12-15).
+
+**Depends on / blocked by:** nothing.
