@@ -2230,6 +2230,13 @@ _rlf_snap_env() {
         CCTRL_FAKE_MEM_FREE_PCT=80 CCTRL_FAKE_SWAP_MB=0 CCTRL_FAKE_LOAD1=1 CCTRL_FAKE_COMPRESSED_PCT=1 CCTRL_FAKE_SWAPINS=0 CCTRL_RESTORE_GATE_SAMPLE=0 \
         CCTRL_RESTORE_WAVE_PAUSE=0 CCTRL_CODEX_TITLE_POLL_TIMEOUT=0 TMUX_FAKE_PANE_ID=%9 _p2 "$@"
 }
+_rlf_live_restore() { # args: restore options. Restore the snapshot on live evidence: the real catalogue, process table and Codex pass
+    jq -r .host_id "$RLF_REC" > "$RLF_DIR/host-id"
+    CCTRL_HOST_ID_FILE="$RLF_DIR/host-id" CCTRL_DATA_DIR="$RLF_DIR/data" CCTRL_SNAPSHOT_CATALOGUE_FILE='' CCTRL_SNAPSHOT_PROCESS_FILE='' \
+        CCTRL_RESTORE_CATALOGUE_FILE='' CCTRL_RESTORE_PROCESS_FILE='' CCTRL_RESTORE_CODEX_EVIDENCE_FILE='' \
+        CCTRL_FAKE_MEM_FREE_PCT=80 CCTRL_FAKE_SWAP_MB=0 CCTRL_FAKE_LOAD1=1 CCTRL_FAKE_COMPRESSED_PCT=1 CCTRL_FAKE_SWAPINS=0 CCTRL_RESTORE_GATE_SAMPLE=0 \
+        CCTRL_RESTORE_WAVE_PAUSE=0 CCTRL_CODEX_TITLE_POLL_TIMEOUT=0 _crash _p2 session restore --from "$RLF_DIR/snapshots/latest.json" --yes "$@"
+}
 _rlf_snapshot() { # [directory]
     printf '[]\n' > "$RLF_DIR/sessions.json"
     local out
@@ -2528,6 +2535,35 @@ FORMS
     _crash_end
     [[ -z "$bad" ]] || fail "$bad"
     echo "ok: only the launch that attaches skips the startup check, whatever the tmux server's environment holds"
+}
+
+test_restore_reports_an_agent_that_dies_after_it_started() {
+    _crash_setup rlfdies
+    local rc=0 out bad="" json
+    RLF_ALSO="$RLF_OTHER" _rlf_snapshot
+    # The other conversation already runs before this restore.
+    out="$(cd "$RF_PROJ" && _crash _rf start -d "$RF_PROJ" -r "conv-rlfdies-other" --agent claude --profile old --purpose "label other")" || fail "the live row did not start: $out"
+    _crash_agent "live row" "$(_rf_session "$out")" "conv-rlfdies-other"
+    # This one shows its prompt, then dies about a second later.
+    cat > "$TMPDIR/claude" <<SH
+#!/usr/bin/env bash
+printf '%s %s\n' "\$CCTRL_SESSION_NAME" "\$*" >> "$RLF_DIR/agents"
+printf '❯ \n'
+sleep 1
+echo "fixture: lost the API key" >&2
+exit 3
+SH
+    out="$(RLF_ALSO="$RLF_OTHER" _rlf_live_restore --json 2>&1)" || rc=$?
+    json="$(sed -n '/^{/,$p' <<< "$out")"
+    grep -qF -- "--resume $RLF_ID" "$RLF_DIR/agents" || fail "the fixture never ran the agent: $out"
+    [[ "$rc" != 0 ]] || bad+="exit 0; "
+    jq -e --arg id "$RLF_ID" 'any(.results[]; .provider_task_id == $id and .result == "failed")' <<< "$json" >/dev/null || bad+="the dead row is not failed: $(jq -c --arg id "$RLF_ID" '[.results[] | select(.provider_task_id == $id) | {result,reason}]' <<< "$json"); "
+    jq -e --arg id "$RLF_ID" 'any(.results[]; .provider_task_id == $id and (.reason | test("exited") and (test("polling") | not))) ' <<< "$json" >/dev/null || bad+="no real reason; "
+    jq -e 'any(.results[]; .provider_task_id == "conv-rlfdies-other" and .result == "already-live")' <<< "$json" >/dev/null || bad+="the live row is not already-live; "
+    [[ "$(jq -r '.result_counts.failed' <<< "$json")" == 1 ]] || bad+="summary: $(jq -c .result_counts <<< "$json"); "
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: a restored agent that dies after it started is reported as failed; one that already ran stays already-live"
 }
 
 _rlf_ask_faults() { # args: directory. From new-session on, the first ASK_FAILS questions about the session fail with ASK_MSG

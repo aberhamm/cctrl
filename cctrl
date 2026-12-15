@@ -22464,6 +22464,20 @@ _restore_fresh_health() {
     return 0
 }
 
+_restore_launch_reason() { # launch stderr file -> the line that says why the launch failed
+    # The first line is often only the health check's "polling ..." notice.
+    local text line
+    text="$(sed $'s/\x1b\\[[0-9;]*m//g' "$1" 2>/dev/null || true)"
+    line="$(grep -m 1 -F 'exited during startup — ' <<< "$text" || true)"
+    if [[ -n "$line" ]]; then line="agent exited during startup: ${line#*exited during startup — }"
+    else
+        line="$(grep -m 1 -F 'did not start' <<< "$text" || true)"
+        [[ -n "$line" ]] || line="$(grep -v -e 'Health check: polling' -e '^[[:space:]]*$' <<< "$text" | head -n 1 || true)"
+    fi
+    line="${line#"${line%%[![:space:]✗]*}"}"
+    printf '%s' "${line:-launch failed}"
+}
+
 _restore_recheck_row() {
     # Fresh evidence right before a launch (the plan can be minutes old after
     # confirmation, wave pauses and gate holds): re-plan exactly this row from
@@ -22585,6 +22599,20 @@ _restore_do_row() {
     if [[ "$phase" == fm ]]; then launch_argv+=(--health-check-timeout "$_RS_FM_TIMEOUT"); fi
 
     _restore_recheck_row "$row"
+    # The live owner of a conversation whose launch failed earlier in this run
+    # is that launch's own session: its dead agent's pane is held open for a
+    # while so its output can be read. That is the earlier failure, not a
+    # session that was live before this restore.
+    local died_why=""
+    if [[ "$_RR_CHECK" == already-live && -f "$_RS_SCRATCH/died-launches" ]]; then
+        died_why="$(awk -F '\t' -v id="$resume" '$1 == id { why = $2 } END { print why }' "$_RS_SCRATCH/died-launches" 2>/dev/null || true)"
+    fi
+    if [[ -n "$died_why" ]]; then
+        _RR_RESULT=failed; _RR_RETRY=false
+        echo "${recorded:-$resume}: $died_why" >&2
+        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$died_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
+        return 0
+    fi
     case "$_RR_CHECK" in
         already-live)
             _RR_RESULT=already-live
@@ -22722,9 +22750,15 @@ _restore_do_row() {
         CCTRL_ATTACH_PROMPT=never _launch_detached "${launch_argv[@]}" >/dev/null 2>"$launch_err"
     ) || spawn_rc=$?
     if (( spawn_rc != 0 )); then
-        echo "${recorded:-$resume}: $(head -n 1 "$launch_err" 2>/dev/null)" >&2
+        local why
+        why="$(_restore_launch_reason "$launch_err")"
+        echo "${recorded:-$resume}: $why" >&2
         _RR_RESULT=failed
-        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$(head -n 1 "$launch_err" 2>/dev/null || echo "launch failed")" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
+        # A receipt means the session was created: a retry finds its pane.
+        if [[ -s "$receipt" ]]; then
+            printf '%s\t%s\n' "$resume" "${why//$'\t'/ }" >> "$_RS_SCRATCH/died-launches" 2>/dev/null || true
+        fi
+        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
         return 0
     fi
     _RR_NAME="$(jq -r '.session // empty' "$receipt" 2>/dev/null || true)"
