@@ -2414,6 +2414,14 @@ FORMS
 # tmux server: the launch command has to get as far as the (fake) agent.
 
 _crash_setup() { # args: tag. The fixture of _rlf_setup on a private tmux server, with leftovers
+    # This test's own records, data and agent stores: a restore on live
+    # evidence reads every record in the metadata folder, so a record another
+    # test left in the suite-wide one would decide its outcome. (Each test
+    # runs in its own subshell, so these exports end with it.)
+    local own="$TMPDIR/crash-$1"
+    mkdir -p "$own/session-metadata" "$own/data" "$own/no-codex-home" "$own/no-claude-config"
+    export CCTRL_SESSION_METADATA_DIR="$own/session-metadata" CCTRL_DATA_DIR="$own/data" CCTRL_HOST_ID_FILE="$own/data/host-id"
+    export CODEX_HOME="$own/no-codex-home" CLAUDE_CONFIG_DIR="$own/no-claude-config"
     _rlf_setup "$1"
     [[ -n "${CCTRL_TEST_TMUX_SHIM:-}" ]] || fail "tmux is required for crash coverage"
     CRASH_SOCK="$(mktemp -d "$CCTRL_TEST_TMUX_TMPDIR/cr.XXXXXX")/sock"
@@ -2593,6 +2601,57 @@ FORMS
     _crash_end
     [[ -z "$bad" ]] || fail "$bad"
     echo "ok: a restore leaves its receipt path and attach answer out of the tmux server, and a stale receipt path fails no launch"
+}
+
+test_restore_fails_a_row_whose_launch_wrote_no_receipt() {
+    _crash_setup rlfnorcpt
+    local rc=0 out bad="" json stub="$TMPDIR/rlfnorcpt-stub" sess other
+    # mktemp fails for the launch receipt only (a full or read-only scratch folder).
+    mkdir -p "$stub"
+    cat > "$stub/mktemp" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *receipt-*.json.*) echo "fixture: no space left on device" >&2; exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+SH
+    chmod +x "$stub/mktemp"
+    RLF_ALSO="$RLF_OTHER" _rlf_snapshot
+    # The other conversation runs before the restore (and keeps the tmux server up).
+    out="$(cd "$RF_PROJ" && _crash _rf start -d "$RF_PROJ" -r "conv-rlfnorcpt-other" --agent claude --profile old --purpose "label other")" || fail "the live row did not start: $out"
+    other="$(_rf_session "$out")"
+    _crash_agent "live row" "$other" "conv-rlfnorcpt-other"
+    # 1. The agent runs, but restore cannot tell which session it is: failed, not restored on a guess.
+    out="$(PATH="$stub:$PATH" RLF_ALSO="$RLF_OTHER" _rlf_live_restore --json 2>&1)" || rc=$?
+    json="$(sed -n '/^{/,$p' <<< "$out")"
+    grep -qF -- "--resume $RLF_ID" "$RLF_DIR/agents" || fail "the fixture never ran the agent: $out"
+    [[ "$rc" != 0 ]] || bad+="running agent: exit 0; "
+    jq -e --arg id "$RLF_ID" 'any(.results[]; .provider_task_id == $id and .result == "failed" and (.reason | test("receipt")))' <<< "$json" >/dev/null \
+        || bad+="running agent: $(jq -c --arg id "$RLF_ID" '[.results[] | select(.provider_task_id == $id) | {result,reason}]' <<< "$json"), counts $(jq -c .result_counts <<< "$json"); "
+    # 2. The agent dies after it started: failed, never already-live on a retry.
+    while IFS= read -r sess; do
+        [[ -z "$sess" || "$sess" == "$other" ]] || "$TMPDIR/tmux" kill-session -t "=$sess" 2>/dev/null || true
+    done < <("$TMPDIR/tmux" list-sessions -F '#{session_name}' 2>/dev/null || true)
+    : > "$RLF_DIR/agents"
+    cat > "$TMPDIR/claude" <<SH
+#!/usr/bin/env bash
+printf '%s %s\n' "\$CCTRL_SESSION_NAME" "\$*" >> "$RLF_DIR/agents"
+printf '❯ \n'
+sleep 1
+echo "fixture: lost the API key" >&2
+exit 3
+SH
+    rc=0
+    out="$(PATH="$stub:$PATH" RLF_ALSO="$RLF_OTHER" _rlf_live_restore --json 2>&1)" || rc=$?
+    json="$(sed -n '/^{/,$p' <<< "$out")"
+    grep -qF -- "--resume $RLF_ID" "$RLF_DIR/agents" || fail "the fixture never ran the dying agent: $out"
+    [[ "$rc" != 0 ]] || bad+="dying agent: exit 0; "
+    jq -e --arg id "$RLF_ID" 'any(.results[]; .provider_task_id == $id and .result == "failed" and (.reason | test("exited") and test("receipt")))' <<< "$json" >/dev/null \
+        || bad+="dying agent: $(jq -c --arg id "$RLF_ID" '[.results[] | select(.provider_task_id == $id) | {result,reason}]' <<< "$json"); "
+    jq -e 'any(.results[]; .provider_task_id == "conv-rlfnorcpt-other" and .result == "already-live")' <<< "$json" >/dev/null || bad+="the live row is not already-live; "
+    [[ "$(jq -r '"\(.result_counts.failed)/\(.result_counts.already_live)/\(.result_counts.restored)"' <<< "$json")" == 1/1/0 ]] \
+        || bad+="dying agent summary: $(jq -c .result_counts <<< "$json"); "
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: a restored row whose launch wrote no receipt is failed, never restored on a guess or counted as already live"
 }
 
 _rlf_ask_faults() { # args: directory. From new-session on, the first ASK_FAILS questions about the session fail with ASK_MSG

@@ -8038,9 +8038,11 @@ _launch_detached() {
         echo -e "${YELLOW}⚠  Could not persist the launch pane receipt; session remains running. Attestation/release will require identity recovery.${RESET}" >&2
     fi
     # The session runs from here on: a receipt that cannot be written is
-    # reported, never a failed launch. Its caller (restore, launch-to-app)
-    # then goes by the recorded name. A path in a folder that is gone is
-    # usually a value a tmux server kept from an older cctrl restore.
+    # reported, never a failed launch. A path in a folder that is gone is
+    # usually a value a tmux server kept from an older cctrl restore. Restore
+    # finds these two warnings in the launch's stderr (_restore_receipt_missed)
+    # and fails the row, as it cannot tell the session's name: keep the
+    # wording in step.
     if [[ -n "${CCTRL_LAUNCH_RECEIPT_FILE:-}" ]]; then
         local _launch_receipt_tmp=""
         if [[ ! -d "$(dirname "$CCTRL_LAUNCH_RECEIPT_FILE")" ]]; then
@@ -22484,6 +22486,15 @@ _restore_launch_reason() { # launch stderr file -> the line that says why the la
     printf '%s' "${line:-launch failed}"
 }
 
+_restore_receipt_missed() { # launch stderr file: did _launch_detached warn that it wrote no receipt?
+    # The two warnings of _launch_detached's receipt block; keep them in step.
+    # Read first, then match: `grep -q` would close the pipe under sed, and
+    # pipefail would turn that SIGPIPE into a "no".
+    local text
+    text="$(sed $'s/\x1b\\[[0-9;]*m//g' "$1" 2>/dev/null || true)"
+    grep -q -e 'No launch receipt written' -e 'Could not write the launch receipt' <<< "$text"
+}
+
 _restore_recheck_row() {
     # Fresh evidence right before a launch (the plan can be minutes old after
     # confirmation, wave pauses and gate holds): re-plan exactly this row from
@@ -22759,19 +22770,37 @@ _restore_do_row() {
         _CCTRL_REPLAY_TMUX="$recorded"
         _launch_detached "${launch_argv[@]}" >/dev/null 2>"$launch_err"
     ) || spawn_rc=$?
+    # The launch created a session but could not write its receipt (the
+    # launcher only warns about that). Restore then cannot tell the name the
+    # session runs under, and a retry would find its pane and call the row
+    # already live: the row fails here and is not retried.
+    local no_receipt=false
+    if [[ -z "${CCTRL_RESTORE_LAUNCH_LOG:-}" && ! -s "$receipt" ]] && _restore_receipt_missed "$launch_err"; then no_receipt=true; fi
     if (( spawn_rc != 0 )); then
         local why
         why="$(_restore_launch_reason "$launch_err")"
+        if [[ "$no_receipt" == true ]]; then
+            why+="; its launch receipt could not be written, so it is not retried"
+            _RR_RETRY=false
+        fi
         echo "${recorded:-$resume}: $why" >&2
         _RR_RESULT=failed
         # A receipt means the session was created: a retry finds its pane.
-        if [[ -s "$receipt" ]]; then
+        if [[ -s "$receipt" || "$no_receipt" == true ]]; then
             printf '%s\t%s\n' "$resume" "${why//$'\t'/ }" >> "$_RS_SCRATCH/died-launches" 2>/dev/null || true
         fi
         _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
         return 0
     fi
     _RR_NAME="$(jq -r '.session // empty' "$receipt" 2>/dev/null || true)"
+    if [[ -z "$_RR_NAME" && -z "${CCTRL_RESTORE_LAUNCH_LOG:-}" ]]; then
+        # Never a guess: with --N the session can run under another name than the recorded one.
+        local no_name_why="the session started, but its launch receipt could not be written or read, so restore cannot tell which tmux session it is; not counted as restored (find it with: cctrl session ls)"
+        echo "${recorded:-$resume}: $no_name_why" >&2
+        _RR_RESULT=failed; _RR_RETRY=false
+        _restore_record_attempt "$_RS_SCRATCH/attempts.jsonl" "$row" failed "$no_name_why" "$started" "$phase" "$flag_role" "$flag_kind" "$attempt"
+        return 0
+    fi
     [[ -n "$_RR_NAME" ]] || _RR_NAME="$recorded"
     _RR_HEALTH="$(_restore_fresh_health "$_RR_NAME" "$recorded")"
     if [[ -z "$_RR_HEALTH" && -n "${CCTRL_RESTORE_LAUNCH_LOG:-}" ]]; then _RR_HEALTH=ready; fi
