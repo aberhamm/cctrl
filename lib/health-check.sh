@@ -19,7 +19,8 @@
 # The prompt alone is not enough either: an agent can draw it and die a few
 # seconds later (a probe died 6 s in, after the check had said ready at 2 s).
 # Ready therefore also needs the agent to be up CCTRL_HC_MIN_ALIVE_SECONDS
-# (default 8) into the check; until then the check only watches for its end.
+# (default 8; 0 turns the wait off) into the check; until then the check only
+# watches for its end. A healthy launch takes about 8 s longer for it.
 # An agent that dies after that window is not caught here.
 #
 # Compatible with bash 3.2 (macOS default) — no associative arrays.
@@ -103,6 +104,9 @@ _health_check_run() {
     local session_name="$1"
     local agent_type="${2:-claude}"
     local timeout_seconds="${3:-30}"
+    # Read in base 10: bash arithmetic takes a leading 0 as octal, so "08"
+    # was an error ("value too great for base") rather than 8.
+    [[ "$timeout_seconds" =~ ^[0-9]+$ ]] && timeout_seconds=$(( 10#$timeout_seconds ))
     local poll_interval="${CCTRL_HC_POLL_INTERVAL:-1}"
     local stable_threshold="${CCTRL_HC_STABLE_THRESHOLD:-2}"
     # elapsed_incr: always at least 1 to prevent infinite loops when poll_interval=0
@@ -113,6 +117,7 @@ _health_check_run() {
     # comes before the window closes.
     local min_alive="${CCTRL_HC_MIN_ALIVE_SECONDS:-8}"
     [[ "$min_alive" =~ ^[0-9]+$ ]] || min_alive=8
+    min_alive=$(( 10#$min_alive ))
     (( min_alive < timeout_seconds )) || min_alive=$(( timeout_seconds > 0 ? timeout_seconds - 1 : 0 ))
     local prompt_seen=false
 

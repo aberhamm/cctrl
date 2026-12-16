@@ -1592,6 +1592,63 @@ test_health_check_waits_until_the_agent_stays_up() {
     echo "ok: the startup check reports ready only once the agent has stayed up, and reports a late death"
 }
 
+test_health_check_reads_leading_zero_values_in_base_10() {
+    # Bash arithmetic reads "08" as octal, an error. CCTRL_HC_MIN_ALIVE_SECONDS=08
+    # stretched the window to timeout-1; `--health-check-timeout 08` under
+    # set -e abandoned the whole check with no health_status. The check runs
+    # in its own bash process here so that set -e is live in it (an || in
+    # this test would turn it off for everything below).
+    local dir out rc
+    _hc_lz_run() { # <dir> <timeout> [min alive]: prints the check's stderr
+        local d="$1"
+        cat > "$d/run.sh" <<'DRIVER'
+set -e
+d="$1" timeout="$2"
+RED="" GREEN="" YELLOW="" BOLD="" DIM="" RESET=""
+_session_update_metadata_field() { printf '%s=%s\n' "$2" "$3" >> "$d/meta.log"; }
+_tmux_run_with_timeout() { TMUX_RUN_ERROR=""; TMUX_RUN_OUTPUT="$(tmux "$@" 2>"$d/err")" || { local rc=$?; TMUX_RUN_ERROR="$(cat "$d/err")"; return "$rc"; }; }
+eval "$(sed -n '/^_tmux_says_gone() {/,/^}/p' "$ROOT/cctrl")"
+_HC_SCRIPT_DIR="$ROOT/lib"; _HC_PATTERNS_LOADED=""
+source "$ROOT/lib/health-check.sh"
+PATH="$d/bin:$PATH"
+_health_check_run "test-session" claude "$timeout"
+echo "check-returned" >> "$d/meta.log"
+DRIVER
+        { ROOT="$ROOT" CCTRL_HC_POLL_INTERVAL=0 CCTRL_HC_MIN_ALIVE_SECONDS="${3:-}" \
+            "$BASH" "$d/run.sh" "$d" "$2" >/dev/null; } 2>&1
+    }
+
+    # CCTRL_HC_MIN_ALIVE_SECONDS=08 is an 8 s window, not timeout-1 (29).
+    dir="$(mktemp -d "$TMPDIR/hclz-alive.XXXXXX")"
+    _hc_readiness_fixture "$dir"
+    printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.1"
+    rc=0; out="$(_hc_lz_run "$dir" 30 08)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "min alive 08: the check exited $rc: $out"
+    ! grep -q 'value too great' <<< "$out" || fail "min alive 08 was read as octal: $out"
+    grep -qx 'health_status=ready' "$dir/meta.log" || fail "min alive 08 was not ready: $(cat "$dir/meta.log")"
+    (( $(cat "$dir/count") >= 9 && $(cat "$dir/count") <= 12 )) \
+        || fail "min alive 08 did not wait about 8 polls (captures: $(cat "$dir/count"))"
+
+    # A timeout of 08 is 8 s: ready on a healthy agent (window clamps to 7),
+    # timeout on a pane that never draws a prompt; the check is never abandoned.
+    dir="$(mktemp -d "$TMPDIR/hclz-timeout.XXXXXX")"
+    _hc_readiness_fixture "$dir"
+    printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.1"
+    rc=0; out="$(_hc_lz_run "$dir" 08)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "timeout 08: the check exited $rc: $out"
+    ! grep -q 'value too great' <<< "$out" || fail "timeout 08 was read as octal: $out"
+    grep -qx 'health_status=ready' "$dir/meta.log" || fail "timeout 08 was not ready: $(cat "$dir/meta.log")"
+    grep -qx 'check-returned' "$dir/meta.log" || fail "timeout 08 abandoned the check: $(cat "$dir/meta.log")"
+    dir="$(mktemp -d "$TMPDIR/hclz-blank.XXXXXX")"
+    _hc_readiness_fixture "$dir"
+    printf 'Loading...\n' > "$dir/screen.1"
+    rc=0; out="$(_hc_lz_run "$dir" 08)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "timeout 08 on a blank pane: the check exited $rc: $out"
+    grep -qx 'health_status=timeout' "$dir/meta.log" || fail "timeout 08 on a blank pane did not time out: $(cat "$dir/meta.log")"
+    grep -q 'timed out after 8s' <<< "$out" || fail "timeout 08 did not run 8 s: $out"
+    echo "ok: the startup check reads leading-zero timeout and min-alive values in base 10"
+}
+
 test_health_check_startup_selectors_need_human() {
     # Plan 072: unnumbered startup selectors put "❯ No, …" on screen, which
     # looks exactly like the composer line. Screens below are the real ones
