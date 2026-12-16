@@ -2574,6 +2574,36 @@ SH
     echo "ok: a restored agent that dies after it started is reported as failed; one that already ran stays already-live"
 }
 
+test_restore_fails_an_agent_that_dies_seconds_after_its_prompt() {
+    _crash_setup rlflate
+    local rc=0 out bad="" json
+    RLF_ALSO="$RLF_OTHER" _rlf_snapshot
+    # A restore on live evidence needs a running tmux server.
+    "$TMPDIR/tmux" new-session -d -s rlflate-keepalive 'sleep 120' || fail "no tmux server"
+    # Both rows draw their prompt at once. This row's agent dies about 6 s
+    # later, after two polls have seen the prompt; the other one stays up.
+    cat > "$TMPDIR/claude" <<SH
+#!/usr/bin/env bash
+printf '%s %s\n' "\$CCTRL_SESSION_NAME" "\$*" >> "$RLF_DIR/agents"
+printf '❯ \n'
+case "\$*" in *"$RLF_ID"*) sleep 6; echo "fixture: died late" >&2; exit 3 ;; esac
+exec sleep 60
+SH
+    out="$(RLF_ALSO="$RLF_OTHER" _rlf_live_restore --json 2>&1)" || rc=$?
+    json="$(sed -n '/^{/,$p' <<< "$out")"
+    grep -qF -- "--resume $RLF_ID" "$RLF_DIR/agents" || fail "the fixture never ran the dying agent: $out"
+    grep -qF -- "--resume conv-rlflate-other" "$RLF_DIR/agents" || fail "the fixture never ran the healthy agent: $out"
+    [[ "$rc" != 0 ]] || bad+="exit 0; "
+    jq -e --arg id "$RLF_ID" 'any(.results[]; .provider_task_id == $id and .result == "failed" and (.reason | test("exited") and (test("polling") | not)))' <<< "$json" >/dev/null \
+        || bad+="the late death: $(jq -c --arg id "$RLF_ID" '[.results[] | select(.provider_task_id == $id) | {result,reason}]' <<< "$json"); "
+    jq -e 'any(.results[]; .provider_task_id == "conv-rlflate-other" and .result == "restored")' <<< "$json" >/dev/null \
+        || bad+="the healthy row: $(jq -c '[.results[] | select(.provider_task_id == "conv-rlflate-other") | {result,reason}]' <<< "$json"); "
+    [[ "$(jq -r '"\(.result_counts.failed)/\(.result_counts.restored)"' <<< "$json")" == 1/1 ]] || bad+="summary: $(jq -c .result_counts <<< "$json"); "
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: a restored agent that dies seconds after its prompt is failed with its exit message; a healthy one is restored"
+}
+
 test_restore_leaves_nothing_of_its_own_in_the_tmux_server() {
     _crash_setup rlfleak
     local rc=0 out bad="" form s

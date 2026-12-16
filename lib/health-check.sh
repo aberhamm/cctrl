@@ -16,6 +16,11 @@
 # blocking modal, on consecutive polls. A blank or still-booting pane is not
 # ready; the old "no modal seen for 3s" rule reported ready before Claude
 # had drawn its composer, so a brief sent right after start was lost.
+# The prompt alone is not enough either: an agent can draw it and die a few
+# seconds later (a probe died 6 s in, after the check had said ready at 2 s).
+# Ready therefore also needs the agent to be up CCTRL_HC_MIN_ALIVE_SECONDS
+# (default 8) into the check; until then the check only watches for its end.
+# An agent that dies after that window is not caught here.
 #
 # Compatible with bash 3.2 (macOS default) — no associative arrays.
 
@@ -89,6 +94,11 @@ _hc_report_exit() {
     fi
 }
 
+_hc_report_ready() {
+    _session_update_metadata_field "$1" health_status "ready" 2>/dev/null || true
+    echo -e "${GREEN}✓${RESET}  Health check: session ready" >&2
+}
+
 _health_check_run() {
     local session_name="$1"
     local agent_type="${2:-claude}"
@@ -98,6 +108,13 @@ _health_check_run() {
     # elapsed_incr: always at least 1 to prevent infinite loops when poll_interval=0
     local elapsed_incr="$poll_interval"
     (( elapsed_incr < 1 )) && elapsed_incr=1
+    # Counted in the check's own poll time (elapsed), which never runs ahead
+    # of the clock. Kept below the timeout, so the last look at the pane
+    # comes before the window closes.
+    local min_alive="${CCTRL_HC_MIN_ALIVE_SECONDS:-8}"
+    [[ "$min_alive" =~ ^[0-9]+$ ]] || min_alive=8
+    (( min_alive < timeout_seconds )) || min_alive=$(( timeout_seconds > 0 ? timeout_seconds - 1 : 0 ))
+    local prompt_seen=false
 
     # Load patterns for this agent type
     _hc_patterns_for_agent "$agent_type"
@@ -156,6 +173,19 @@ _health_check_run() {
         if [[ -n "$exit_line" ]]; then
             _hc_report_exit "$session_name" "$exit_line" "$capture"
             return 1
+        fi
+
+        # The prompt was up on consecutive polls: only the agent's end can
+        # change the answer now (the checks above), until it has stayed up.
+        if $prompt_seen; then
+            if (( elapsed >= min_alive )); then
+                _hc_report_ready "$session_name"
+                return 0
+            fi
+            last_capture="$capture"
+            sleep "$poll_interval"
+            elapsed=$((elapsed + elapsed_incr))
+            continue
         fi
 
         # Match against pattern table
@@ -230,9 +260,12 @@ _health_check_run() {
         elif ! $matched; then
             stable_count=$((stable_count + 1))
             if (( stable_count >= stable_threshold )); then
-                _session_update_metadata_field "$session_name" health_status "ready" 2>/dev/null || true
-                echo -e "${GREEN}✓${RESET}  Health check: session ready" >&2
-                return 0
+                if (( elapsed >= min_alive )); then
+                    _hc_report_ready "$session_name"
+                    return 0
+                fi
+                prompt_seen=true
+                echo -e "${DIM}  Health check: prompt is up; watching that the agent stays up for ${min_alive}s...${RESET}" >&2
             fi
         fi
 
@@ -240,6 +273,13 @@ _health_check_run() {
         sleep "$poll_interval"
         elapsed=$((elapsed + elapsed_incr))
     done
+
+    # The prompt was up and no end was seen (a hanging tmux can use up the
+    # time before the window closes).
+    if $prompt_seen; then
+        _hc_report_ready "$session_name"
+        return 0
+    fi
 
     # Timeout
     _session_update_metadata_field "$session_name" health_status "timeout" 2>/dev/null || true

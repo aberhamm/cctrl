@@ -1563,6 +1563,35 @@ test_health_check_ready_requires_visible_prompt() {
     echo "ok: health check reports ready only when the agent prompt is visible"
 }
 
+test_health_check_waits_until_the_agent_stays_up() {
+    # The prompt alone is not enough: an agent that draws it and dies a few
+    # polls later is "exited", with session-wrapper's exit line as the reason.
+    local dir="$TMPDIR/hclate" rc=0 i
+    _hc_readiness_fixture "$dir"
+    for i in 1 2 3 4 5 6 7; do printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.$i"; done
+    printf '❯ \n\ncctrl: claude exited with status 3 after 6s during startup\ncctrl: this pane closes in 10s (Enter closes now)\n' > "$dir/screen.8"
+    _hc_readiness_run "$dir" claude 30 || rc=$?
+    [[ "$rc" == 1 ]] || fail "a late death returned $rc: $(cat "$dir/meta.log")"
+    grep -qx 'health_status=exited' "$dir/meta.log" || fail "a late death was not exited: $(cat "$dir/meta.log")"
+    grep -q '^health_reason=cctrl: claude exited with status 3' "$dir/meta.log" || fail "no exit reason: $(cat "$dir/meta.log")"
+    ! grep -qx 'health_status=ready' "$dir/meta.log" || fail "ready was recorded before the death: $(cat "$dir/meta.log")"
+
+    # A healthy agent is ready once it has stayed up for the window, and a
+    # timeout shorter than the window still ends in ready, not timeout.
+    dir="$TMPDIR/hclate-ok"
+    _hc_readiness_fixture "$dir"
+    printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.1"
+    _hc_readiness_run "$dir" claude 30 || fail "a healthy agent failed"
+    grep -qx 'health_status=ready' "$dir/meta.log" || fail "a healthy agent was not ready: $(cat "$dir/meta.log")"
+    (( $(cat "$dir/count") >= 9 )) || fail "ready before the agent stayed up (captures: $(cat "$dir/count"))"
+    dir="$TMPDIR/hclate-short"
+    _hc_readiness_fixture "$dir"
+    printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.1"
+    _hc_readiness_run "$dir" claude 4 || fail "a healthy agent with a short timeout failed"
+    grep -qx 'health_status=ready' "$dir/meta.log" || fail "a short timeout was not ready: $(cat "$dir/meta.log")"
+    echo "ok: the startup check reports ready only once the agent has stayed up, and reports a late death"
+}
+
 test_health_check_startup_selectors_need_human() {
     # Plan 072: unnumbered startup selectors put "❯ No, …" on screen, which
     # looks exactly like the composer line. Screens below are the real ones
