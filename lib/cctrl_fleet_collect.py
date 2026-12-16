@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import shlex
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,47 @@ def _write(path: Path, data: bytes | str) -> None:
         path.write_text(data, encoding="utf-8")
 
 
+def _split_command(text: str, windows: bool | None = None) -> list[str]:
+    """Split a configured command line into an argv list for this OS.
+
+    On Windows, shlex in non-POSIX mode keeps the quotes around a token such as
+    "C:\\Program Files\\chm\\chm.exe", and subprocess would then quote them again,
+    so the program is never found. Drop one pair of surrounding quotes per token.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return shlex.split(text)
+    return [token[1:-1] if len(token) >= 2 and token[0] == token[-1] == '"' else token
+            for token in shlex.split(text, posix=False)]
+
+
+def _ssh_argv(ssh_bin: str) -> list[str]:
+    """An --ssh-bin that names an existing program is one argument, even with spaces."""
+    if os.path.isfile(ssh_bin) or shutil.which(ssh_bin):
+        return [ssh_bin]
+    return _split_command(ssh_bin)
+
+
+def _end_tree_windows(process: subprocess.Popen) -> tuple[bytes, bytes]:
+    """End a timed-out Windows process tree and collect its output, never waiting forever.
+
+    terminate() ends only the direct child; launchers (chm.exe, .cmd) leave a
+    grandchild holding the pipes, so end the whole tree. If taskkill fails or a
+    grandchild survives and keeps the pipes open, give up on the output.
+    """
+    subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        return process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+    try:
+        return process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        return b"", b"process tree did not exit after taskkill; output abandoned\n"
+
+
 def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[str, Any]:
     """Run one complete SSH process under the remaining per-host deadline."""
     stdout_path = cwd / f"{prefix}.stdout"
@@ -59,11 +101,7 @@ def _run(command: list[str], cwd: Path, prefix: str, deadline: float) -> dict[st
     except subprocess.TimeoutExpired:
         timed_out = True
         if os.name == "nt":
-            # terminate() ends only the direct child; launchers (chm.exe, .cmd) leave a
-            # grandchild holding the pipes, so end the whole tree.
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            stdout, stderr = process.communicate()
+            stdout, stderr = _end_tree_windows(process)
         else:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -242,9 +280,9 @@ def _collect_chm(index: int, alias: str, registration: dict[str, Any], args: arg
     else:
         try:
             if config.get("local") is True:
-                invocation = shlex.split(command, posix=os.name != "nt")
+                invocation = _split_command(command)
             else:
-                invocation = [*shlex.split(args.ssh_bin, posix=os.name != "nt"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", _target(registration), command]
+                invocation = [*_ssh_argv(args.ssh_bin), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", _target(registration), command]
             run = _run(invocation, host_dir, "chm", deadline)
             if run["timed_out"]:
                 result = _envelope(
@@ -292,7 +330,7 @@ def _collect_one(index: int, alias: str, registration: dict[str, Any], args: arg
             deadline = time.monotonic() + min(float(configured_timeout), args.timeout)
         return _collect_chm(index, alias, registration, args, host_dir, deadline)
     target = _target(registration)
-    base = [*shlex.split(args.ssh_bin, posix=os.name != "nt"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target]
+    base = [*_ssh_argv(args.ssh_bin), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target]
     task_command = "source ~/.zprofile 2>/dev/null; cctrl task ls --json"
     try:
         task = _run(base + [task_command], host_dir, "task", deadline)

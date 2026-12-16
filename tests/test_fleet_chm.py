@@ -171,5 +171,85 @@ class ChmFleetCollectorTests(unittest.TestCase):
                 self.assertEqual(self.merge(paths)["status"], "partial")
 
 
+def load_collector():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cctrl_fleet_collect_under_test", COLLECTOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ChmCommandSplitTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = load_collector()
+
+    def test_windows_quoted_path_with_spaces_loses_its_quotes(self):
+        argv = self.collector._split_command(
+            '"C:\\Program Files\\chm\\chm.exe" sessions --json', windows=True)
+        self.assertEqual(["C:\\Program Files\\chm\\chm.exe", "sessions", "--json"], argv)
+        # subprocess must see one plain program path, not a quoted one.
+        self.assertEqual('"C:\\Program Files\\chm\\chm.exe" sessions --json',
+                         subprocess.list2cmdline(argv))
+
+    def test_windows_unquoted_backslash_path_is_kept(self):
+        self.assertEqual(["C:\\Tools\\chm.exe", "sessions", "--json"],
+                         self.collector._split_command("C:\\Tools\\chm.exe sessions --json", windows=True))
+
+    def test_posix_split_is_unchanged(self):
+        self.assertEqual(["/opt/my tools/chm", "sessions"],
+                         self.collector._split_command("'/opt/my tools/chm' sessions", windows=False))
+
+    def test_ssh_bin_naming_a_program_with_a_space_is_one_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "my ssh"
+            program.write_text("#!/bin/sh\n", encoding="utf-8")
+            program.chmod(0o755)
+            self.assertEqual([str(program)], self.collector._ssh_argv(str(program)))
+
+    def test_ssh_bin_with_options_is_split(self):
+        self.assertEqual(["ssh", "-F", "/dev/null"], self.collector._ssh_argv("ssh -F /dev/null"))
+
+
+class WindowsTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = load_collector()
+
+    def test_tree_that_never_closes_its_pipes_does_not_hang(self):
+        class StuckProcess:
+            pid = 4242
+            killed = False
+
+            def communicate(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError("communicate() without a timeout can wait forever")
+                raise subprocess.TimeoutExpired("chm", timeout)
+
+            def kill(self):
+                self.killed = True
+
+        process = StuckProcess()
+        from unittest import mock
+        with mock.patch.object(self.collector.subprocess, "run") as run:
+            stdout, stderr = self.collector._end_tree_windows(process)
+        self.assertEqual("taskkill", run.call_args.args[0][0])
+        self.assertTrue(process.killed)
+        self.assertEqual(b"", stdout)
+        self.assertIn(b"abandoned", stderr)
+
+    def test_tree_that_exits_returns_its_output(self):
+        class ExitingProcess:
+            pid = 4242
+
+            def communicate(self, timeout=None):
+                return b"out", b"err"
+
+            def kill(self):
+                raise AssertionError("kill() not needed once the tree exited")
+
+        from unittest import mock
+        with mock.patch.object(self.collector.subprocess, "run"):
+            self.assertEqual((b"out", b"err"), self.collector._end_tree_windows(ExitingProcess()))
+
+
 if __name__ == "__main__":
     unittest.main()
