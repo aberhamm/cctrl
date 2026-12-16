@@ -7338,6 +7338,10 @@ _launch_detached() {
                     echo -e "${RED}--health-check-timeout needs a value${RESET}" >&2
                     return 1
                 fi
+                if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                    printf '%b--health-check-timeout takes whole seconds (digits only), got: %q%b\n' "$RED" "$2" "$RESET" >&2
+                    return 64
+                fi
                 health_check_timeout="$2"
                 shift 2
                 ;;

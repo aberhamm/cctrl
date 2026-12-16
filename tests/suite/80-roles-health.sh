@@ -1649,6 +1649,59 @@ DRIVER
     echo "ok: the startup check reads leading-zero timeout and min-alive values in base 10"
 }
 
+test_health_check_timeout_that_is_not_digits_never_aborts() {
+    # "8s", "1.5" and "abc" are not base-10 numbers: in the check's arithmetic
+    # they raised a bash error that under set -e abandoned the launch (exit 1,
+    # no health_status, the session left running). `start -d` now refuses them
+    # as a usage error, and the check itself falls back to its 30 s default.
+    # The check runs in its own bash process so that set -e is live in it.
+    local dir out rc v
+    cat > "$TMPDIR/hcnd-run.sh" <<'DRIVER'
+set -euo pipefail
+d="$1" timeout="$2"
+RED="" GREEN="" YELLOW="" BOLD="" DIM="" RESET=""
+_session_update_metadata_field() { printf '%s=%s\n' "$2" "$3" >> "$d/meta.log"; }
+_tmux_run_with_timeout() { TMUX_RUN_ERROR=""; TMUX_RUN_OUTPUT="$(tmux "$@" 2>"$d/err")" || { local rc=$?; TMUX_RUN_ERROR="$(cat "$d/err")"; return "$rc"; }; }
+eval "$(sed -n '/^_tmux_says_gone() {/,/^}/p' "$ROOT/cctrl")"
+_HC_SCRIPT_DIR="$ROOT/lib"; _HC_PATTERNS_LOADED=""
+source "$ROOT/lib/health-check.sh"
+PATH="$d/bin:$PATH"
+_health_check_run "test-session" claude "$timeout"
+echo "check-returned" >> "$d/meta.log"
+DRIVER
+    for v in 8s 1.5 abc; do
+        # A healthy agent: ready, and the check returns.
+        dir="$(mktemp -d "$TMPDIR/hcnd-ready.XXXXXX")"
+        _hc_readiness_fixture "$dir"
+        printf '  Claude Code\n────\n❯ \n────\n' > "$dir/screen.1"
+        rc=0; out="$( { ROOT="$ROOT" CCTRL_HC_POLL_INTERVAL=0 CCTRL_HC_MIN_ALIVE_SECONDS=2 \
+            "$BASH" "$TMPDIR/hcnd-run.sh" "$dir" "$v" >/dev/null; } 2>&1)" || rc=$?
+        [[ "$rc" == 0 ]] || fail "timeout $v: the check exited $rc: $out"
+        grep -qx 'health_status=ready' "$dir/meta.log" || fail "timeout $v was not ready: $(cat "$dir/meta.log") $out"
+        grep -qx 'check-returned' "$dir/meta.log" || fail "timeout $v abandoned the check: $out"
+        # A pane that never draws a prompt: the default 30 s timeout.
+        dir="$(mktemp -d "$TMPDIR/hcnd-blank.XXXXXX")"
+        _hc_readiness_fixture "$dir"
+        printf 'Loading...\n' > "$dir/screen.1"
+        rc=0; out="$( { ROOT="$ROOT" CCTRL_HC_POLL_INTERVAL=0 \
+            "$BASH" "$TMPDIR/hcnd-run.sh" "$dir" "$v" >/dev/null; } 2>&1)" || rc=$?
+        [[ "$rc" == 0 ]] || fail "timeout $v on a blank pane: the check exited $rc: $out"
+        grep -qx 'health_status=timeout' "$dir/meta.log" || fail "timeout $v on a blank pane did not time out: $(cat "$dir/meta.log") $out"
+        grep -q 'timed out after 30s' <<< "$out" || fail "timeout $v did not fall back to 30 s: $out"
+        grep -qx 'check-returned' "$dir/meta.log" || fail "timeout $v on a blank pane abandoned the check: $out"
+    done
+
+    # The flag refuses them before anything is launched.
+    for v in 8s 1.5 abc; do
+        _p2_setup "hcnd-${v//[^a-z0-9]/}" '{}'
+        rc=0; out="$(CCTRL_NO_HEALTH_CHECK='' _p2 start -d --agent codex --health-check-timeout "$v" "$RF_PROJ")" || rc=$?
+        [[ "$rc" -eq 64 ]] || fail "--health-check-timeout $v must exit 64, got $rc: $out"
+        grep -qF -- "--health-check-timeout takes whole seconds" <<< "$out" || fail "--health-check-timeout $v gave no clear message: $out"
+        [[ "$(_p2_new_count)" == 0 ]] || fail "--health-check-timeout $v still launched: $(cat "$RF_LOG")"
+    done
+    echo "ok: a health-check timeout that is not digits is refused by start -d and never aborts the check"
+}
+
 test_health_check_startup_selectors_need_human() {
     # Plan 072: unnumbered startup selectors put "❯ No, …" on screen, which
     # looks exactly like the composer line. Screens below are the real ones

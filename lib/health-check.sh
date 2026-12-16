@@ -105,8 +105,14 @@ _health_check_run() {
     local agent_type="${2:-claude}"
     local timeout_seconds="${3:-30}"
     # Read in base 10: bash arithmetic takes a leading 0 as octal, so "08"
-    # was an error ("value too great for base") rather than 8.
-    [[ "$timeout_seconds" =~ ^[0-9]+$ ]] && timeout_seconds=$(( 10#$timeout_seconds ))
+    # was an error ("value too great for base") rather than 8. Anything that
+    # is not all digits ("8s", "1.5", "abc") falls back to 30: in arithmetic
+    # it would raise a bash error that abandons the caller under set -e.
+    if [[ "$timeout_seconds" =~ ^[0-9]+$ ]]; then
+        timeout_seconds=$(( 10#$timeout_seconds ))
+    else
+        timeout_seconds=30
+    fi
     local poll_interval="${CCTRL_HC_POLL_INTERVAL:-1}"
     local stable_threshold="${CCTRL_HC_STABLE_THRESHOLD:-2}"
     # elapsed_incr: always at least 1 to prevent infinite loops when poll_interval=0
