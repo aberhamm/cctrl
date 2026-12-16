@@ -7526,7 +7526,10 @@ _launch_detached() {
     [[ "$resolved_profile" == "none" ]] && resolved_profile=""
     local agent_profile="$resolved_profile"
     detach_agent="$(_resolve_agent_or_prompt "$detach_agent" "Choose agent runtime" "$agent_profile")" || return 1
-    export CCTRL_AGENT="$detach_agent"
+    # Never exported: a tmux server this launch starts would keep it, and a
+    # plain pane there would take it over the configured default agent. The
+    # pane's command carries it instead (base_env_q below); a CCTRL_AGENT
+    # the user exported stays as it is.
     # Phase 6 session identity: resolved profile file, auth backend and
     # requested model, computed once here (side-effect-free reads of the
     # profile file) so metadata and the display tmux options below both see
@@ -7593,7 +7596,8 @@ _launch_detached() {
     local metadata_cwd="" metadata_target=""
     cctrl_q="$(_launch_quote "$SCRIPT_DIR/cctrl")"
     local env_name env_val
-    for env_name in CCTRL_AGENT CCTRL_HOST_PREFIX CCTRL_DEVICE_TAG CCTRL_DATA_DIR CCTRL_SESSION_METADATA_DIR; do
+    base_env_q+=" CCTRL_AGENT=$(_launch_quote "$detach_agent")"
+    for env_name in CCTRL_HOST_PREFIX CCTRL_DEVICE_TAG CCTRL_DATA_DIR CCTRL_SESSION_METADATA_DIR; do
         env_val="${!env_name:-}"
         [[ -n "$env_val" ]] && base_env_q+=" $env_name=$(_launch_quote "$env_val")"
     done

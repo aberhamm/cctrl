@@ -2604,6 +2604,33 @@ SH
     echo "ok: a restored agent that dies seconds after its prompt is failed with its exit message; a healthy one is restored"
 }
 
+test_start_leaves_no_agent_choice_in_the_tmux_server() {
+    _crash_setup rlfagent
+    local rc=0 out bad=""
+    # start -d creates the server: the agent it chose stays out of the
+    # server's environment, so a plain pane there keeps the configured default.
+    CRASH_OUT="$(unset CCTRL_AGENT; cd "$RF_PROJ" && _crash _rf start -d "$RF_PROJ" --agent claude --profile old)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "start -d: exit $rc: $CRASH_OUT"
+    _crash_agent "start -d" "$(_rf_session "$CRASH_OUT")" "--settings"
+    out="$("$TMPDIR/tmux" show-environment -g)" || fail "no server environment"
+    out="$(grep '^CCTRL_AGENT=' <<< "$out" || true)"
+    [[ -z "$out" ]] || bad+="cctrl planted $out; "
+    # A value the user exported is theirs: a new server keeps it as it was.
+    while IFS= read -r out; do
+        [[ -z "$out" ]] || "$TMPDIR/tmux" kill-session -t "=$out" 2>/dev/null || true
+    done < <("$TMPDIR/tmux" list-sessions -F '#{session_name}' 2>/dev/null || true)
+    ! "$TMPDIR/tmux" list-sessions >/dev/null 2>&1 || fail "the first server still runs"
+    rc=0
+    CRASH_OUT="$(export CCTRL_AGENT=codex; cd "$RF_PROJ" && _crash _rf start -d "$RF_PROJ" --agent claude --profile old)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "start -d with the user's CCTRL_AGENT: exit $rc: $CRASH_OUT"
+    _crash_agent "start -d, user value" "$(_rf_session "$CRASH_OUT")" "--settings"
+    out="$("$TMPDIR/tmux" show-environment -g CCTRL_AGENT 2>/dev/null || true)"
+    [[ "$out" == CCTRL_AGENT=codex ]] || bad+="the user's CCTRL_AGENT=codex became: ${out:-nothing}; "
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: start -d leaves its agent choice out of a tmux server it starts, and keeps a CCTRL_AGENT the user set"
+}
+
 test_restore_leaves_nothing_of_its_own_in_the_tmux_server() {
     _crash_setup rlfleak
     local rc=0 out bad="" form s
