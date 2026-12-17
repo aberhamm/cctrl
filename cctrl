@@ -1910,6 +1910,9 @@ _apply_profile_overlay() {
 # call and _profile_overlay_show re-applies the profile's values after it.
 # The pane still gets the profile: its own cctrl applies it again.
 _PROFILE_OVL_KEYS=() _PROFILE_OVL_WAS=() _PROFILE_OVL_OLD=() _PROFILE_OVL_NEWSET=() _PROFILE_OVL_NEW=()
+# The global `--agent` flag (main) is handled the same way: the caller's own
+# CCTRL_AGENT around the tmux call, the flag's value again after it.
+_CCTRL_AGENT_FLAG=0 _CCTRL_AGENT_FLAG_VAL="" _CCTRL_AGENT_USER_SET=0 _CCTRL_AGENT_USER_VAL=""
 _profile_overlay_forget() {
     _PROFILE_OVL_KEYS=() _PROFILE_OVL_WAS=() _PROFILE_OVL_OLD=() _PROFILE_OVL_NEWSET=() _PROFILE_OVL_NEW=()
 }
@@ -1942,9 +1945,17 @@ _profile_overlay_hide() {
             unset "$key"
         fi
     done
+    if [[ "$_CCTRL_AGENT_FLAG" == 1 ]]; then
+        if [[ "$_CCTRL_AGENT_USER_SET" == 1 ]]; then
+            export CCTRL_AGENT="$_CCTRL_AGENT_USER_VAL"
+        else
+            unset CCTRL_AGENT
+        fi
+    fi
 }
 _profile_overlay_show() {
     local i key
+    [[ "$_CCTRL_AGENT_FLAG" == 1 ]] && export CCTRL_AGENT="$_CCTRL_AGENT_FLAG_VAL"
     for (( i = 0; i < ${#_PROFILE_OVL_NEWSET[@]}; i++ )); do
         key="${_PROFILE_OVL_KEYS[$i]}"
         if [[ "${_PROFILE_OVL_NEWSET[$i]}" == 1 ]]; then
@@ -28167,8 +28178,11 @@ _remote_exec() {
     fi
 
     local env_prefix="CCTRL_HOST_PREFIX=$(printf '%q' "$host_alias")"
+    # The agent goes as the remote's global --agent flag, not as an exported
+    # CCTRL_AGENT: a tmux server the remote launch starts would keep that.
+    local agent_q=""
     if [[ -n "${CCTRL_AGENT:-}" ]]; then
-        env_prefix+=" CCTRL_AGENT=$(printf '%q' "$CCTRL_AGENT")"
+        agent_q=" --agent $(printf '%q' "$CCTRL_AGENT")"
     fi
 
     # Remote tmux-backed launches may run over non-interactive SSH, especially
@@ -28299,7 +28313,7 @@ _remote_exec() {
             local pre_q="" pre_out="" pre_rc=0 pre_err pre_a
             for pre_a in "${rp_launch[@]}"; do pre_q+=" $(printf '%q' "$pre_a")"; done
             pre_err="$(mktemp "${TMPDIR:-/tmp}/cctrl-preflight.XXXXXX")" || return 1
-            pre_out="$(ssh -n "$ssh_target" "source ~/.zprofile 2>/dev/null; CCTRL_NO_INPUT=1 $env_prefix cctrl _role-resolve$pre_q" 2>"$pre_err")" || pre_rc=$?
+            pre_out="$(ssh -n "$ssh_target" "source ~/.zprofile 2>/dev/null; CCTRL_NO_INPUT=1 $env_prefix cctrl$agent_q _role-resolve$pre_q" 2>"$pre_err")" || pre_rc=$?
             local pre_role="" pre_kind="" pre_line="" add_role=false
             case "$pre_rc" in
                 0)
@@ -28391,7 +28405,7 @@ _remote_exec() {
         # name (rather than reconstructing the slug) handles auto-increment
         # suffixes and git-root basenames without guessing.
         local launch_out rc
-        launch_out="$(ssh "$ssh_target" "source ~/.zprofile 2>/dev/null; CCTRL_EMIT_SESSION=1 $env_prefix cctrl$quoted_args")"
+        launch_out="$(ssh "$ssh_target" "source ~/.zprofile 2>/dev/null; CCTRL_EMIT_SESSION=1 $env_prefix cctrl$agent_q$quoted_args")"
         rc=$?
         # Echo the launch output, minus the machine-readable marker line.
         printf '%s\n' "$launch_out" | grep -v '^CCTRL_SESSION=' || true
@@ -28417,8 +28431,8 @@ _remote_exec() {
     case "$first_arg:${2:-}" in
         session:attach|session:a|peer:attach|peer:a) remote_guard="$(_remote_cctrl_guard "$host_alias") " ;;
     esac
-    echo -e "${DIM}ssh ${ssh_opts[*]+${ssh_opts[*]}} $ssh_target cctrl$quoted_args${RESET}" >&2
-    exec ssh ${ssh_opts[@]+"${ssh_opts[@]}"} "$ssh_target" "source ~/.zprofile 2>/dev/null; $remote_guard$env_prefix cctrl$quoted_args"
+    echo -e "${DIM}ssh ${ssh_opts[*]+${ssh_opts[*]}} $ssh_target cctrl$agent_q$quoted_args${RESET}" >&2
+    exec ssh ${ssh_opts[@]+"${ssh_opts[@]}"} "$ssh_target" "source ~/.zprofile 2>/dev/null; $remote_guard$env_prefix cctrl$agent_q$quoted_args"
 }
 
 # ── Fleet (cross-host aggregation) ───────────────────────────────────
@@ -29766,6 +29780,15 @@ main() {
                     return 1
                 fi
                 _agent="$(_normalize_agent "$_agent")" || return 1
+                # Exported so in-process readers and child commands see it,
+                # but remembered: a tmux new-session puts the caller's own
+                # state back (see _profile_overlay_hide), so a server this
+                # run starts never keeps the flag's value.
+                if [[ "$_CCTRL_AGENT_FLAG" != 1 ]]; then
+                    _CCTRL_AGENT_USER_SET=0 _CCTRL_AGENT_USER_VAL=""
+                    [[ -n "${CCTRL_AGENT+x}" ]] && _CCTRL_AGENT_USER_SET=1 _CCTRL_AGENT_USER_VAL="$CCTRL_AGENT"
+                fi
+                _CCTRL_AGENT_FLAG=1 _CCTRL_AGENT_FLAG_VAL="$_agent"
                 export CCTRL_AGENT="$_agent"
                 shift
                 ;;

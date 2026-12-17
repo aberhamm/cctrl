@@ -2657,6 +2657,29 @@ SH
     echo "ok: start -d --peer gives the profile's env to its pane only, never to a tmux server it starts"
 }
 
+test_global_agent_flag_stays_out_of_the_tmux_server() {
+    _crash_setup rlfgagent
+    local rc=0 out bad=""
+    # `cctrl --agent claude start -d` starts the server: the pane runs claude,
+    # the server's environment gets no CCTRL_AGENT.
+    CRASH_OUT="$(unset CCTRL_AGENT; cd "$RF_PROJ" && _crash _rf --agent claude start -d "$RF_PROJ" --profile old)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "--agent claude start -d: exit $rc: $CRASH_OUT"
+    _crash_agent "--agent claude start -d" "$(_rf_session "$CRASH_OUT")" "--settings"
+    out="$("$TMPDIR/tmux" show-environment -g CCTRL_AGENT 2>&1 || true)"
+    [[ "$out" != CCTRL_AGENT=* ]] || bad+="the server keeps $out; "
+    _crash_end
+    # Through --host the agent goes as the remote's own --agent flag (an
+    # exported CCTRL_AGENT would stay in a server the remote launch starts).
+    _remote_role_fixture gagent
+    SSH_PRE_OUT='role=worker orch_kind=-' _remote_role --agent claude @k >/dev/null || true
+    out="$(cat "$RR_LOG")"
+    [[ "$out" != *CCTRL_AGENT=* ]] || bad+="--host still exports CCTRL_AGENT: $out; "
+    [[ "$(tail -n 1 "$RR_LOG")" == *"cctrl\\ --agent\\ claude\\ @k"* ]] || bad+="--host lost the agent: $(tail -n 1 "$RR_LOG"); "
+    [[ "$(head -n 1 "$RR_LOG")" == *"cctrl\\ --agent\\ claude\\ _role-resolve"* ]] || bad+="the preflight lost the agent: $(head -n 1 "$RR_LOG"); "
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: the global --agent flag reaches the pane (locally or through --host), never a tmux server the launch starts"
+}
+
 test_restore_leaves_nothing_of_its_own_in_the_tmux_server() {
     _crash_setup rlfleak
     local rc=0 out bad="" form s
