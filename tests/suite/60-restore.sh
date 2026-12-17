@@ -114,6 +114,23 @@ test_restore_cap_on_total() {
     echo "ok: restore cap on total managed count"
 }
 
+test_restore_timeout_reads_leading_zero_in_base_10() {
+    # Bash arithmetic reads "0900" and "08" as octal: both raised "value too
+    # great for base" and abandoned the run. They mean 900 s and 8 s.
+    local dir="$TMPDIR/restore-tmo-octal" value out rc
+    _restore_fixture "$dir"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/bin/sleep"; chmod +x "$dir/bin/sleep"
+    for value in 0900 08; do
+        : > "$dir/launch.log"
+        rc=0
+        out="$(CCTRL_RESTORE_TIMEOUT="$value" _restore_run "$dir" --yes --json 2>&1)" || rc=$?
+        [[ "$out" != *"value too great for base"* ]] || fail "CCTRL_RESTORE_TIMEOUT=$value read as octal: $out"
+        [[ "$rc" -eq 0 ]] || fail "CCTRL_RESTORE_TIMEOUT=$value: exit $rc: $out"
+        [[ "$(_restore_spawn_count "$dir")" -gt 0 ]] || fail "CCTRL_RESTORE_TIMEOUT=$value restored nothing: $out"
+    done
+    echo "ok: CCTRL_RESTORE_TIMEOUT with a leading zero is read in base 10"
+}
+
 test_restore_null_conversation_id_skipped() {
     local dir="$TMPDIR/restore-nullconv"
     _restore_fixture "$dir"
