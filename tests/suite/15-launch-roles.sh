@@ -2631,6 +2631,32 @@ test_start_leaves_no_agent_choice_in_the_tmux_server() {
     echo "ok: start -d leaves its agent choice out of a tmux server it starts, and keeps a CCTRL_AGENT the user set"
 }
 
+test_start_peer_leaves_profile_env_out_of_the_tmux_server() {
+    _crash_setup rlfprofenv
+    local rc=0 out bad=""
+    cat > "$RF_COPY/profiles/secret.json" <<'JSON'
+{"agents":{"claude":{"env":{"CCTRL_TEST_PROFILE_SECRET":"fake"}}}}
+JSON
+    # The fake agent also says what the profile gave it.
+    cat > "$TMPDIR/claude" <<SH
+#!/usr/bin/env bash
+printf '%s secret=%s %s\n' "\$CCTRL_SESSION_NAME" "\${CCTRL_TEST_PROFILE_SECRET:-unset}" "\$*" >> "$RLF_DIR/agents"
+printf '❯ \n'
+exec sleep 60
+SH
+    chmod +x "$TMPDIR/claude"
+    # A --peer launch with a profile that starts the server: the pane gets
+    # the profile's env, the server's global environment does not.
+    CRASH_OUT="$(unset CCTRL_TEST_PROFILE_SECRET; cd "$RF_PROJ" && _crash _rf start -d "$RF_PROJ" --agent claude --profile secret --peer peer-profenv)" || rc=$?
+    [[ "$rc" == 0 ]] || fail "start -d --peer: exit $rc: $CRASH_OUT"
+    _crash_agent "start -d --peer" "$(_rf_session "$CRASH_OUT")" "secret=fake"
+    out="$("$TMPDIR/tmux" show-environment -g CCTRL_TEST_PROFILE_SECRET 2>&1 || true)"
+    [[ "$out" != CCTRL_TEST_PROFILE_SECRET=* ]] || bad+="the server keeps $out; "
+    _crash_end
+    [[ -z "$bad" ]] || fail "$bad"
+    echo "ok: start -d --peer gives the profile's env to its pane only, never to a tmux server it starts"
+}
+
 test_restore_leaves_nothing_of_its_own_in_the_tmux_server() {
     _crash_setup rlfleak
     local rc=0 out bad="" form s

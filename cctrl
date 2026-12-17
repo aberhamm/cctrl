@@ -1901,6 +1901,60 @@ _apply_profile_overlay() {
     done < <(_profile_env_entries_for_agent "$agent" "$pf")
 }
 
+# A detached launch applies a profile's env in its own process (the --peer
+# paths need it) and then runs tmux new-session. A tmux server that call
+# starts keeps its starter's environment as its global one, so every later
+# pane in the fleet would see the profile's values (possibly credentials).
+# _profile_overlay_remember records, before the overlay, the caller's own
+# state of each key; _profile_overlay_hide puts that back around the tmux
+# call and _profile_overlay_show re-applies the profile's values after it.
+# The pane still gets the profile: its own cctrl applies it again.
+_PROFILE_OVL_KEYS=() _PROFILE_OVL_WAS=() _PROFILE_OVL_OLD=() _PROFILE_OVL_NEWSET=() _PROFILE_OVL_NEW=()
+_profile_overlay_forget() {
+    _PROFILE_OVL_KEYS=() _PROFILE_OVL_WAS=() _PROFILE_OVL_OLD=() _PROFILE_OVL_NEWSET=() _PROFILE_OVL_NEW=()
+}
+_profile_overlay_remember() { # agent profile_file
+    _profile_overlay_forget
+    local key _b64
+    while IFS=$'\t' read -r key _b64; do
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        _PROFILE_OVL_KEYS+=("$key")
+        if [[ -n "${!key+x}" ]]; then
+            _PROFILE_OVL_WAS+=(1); _PROFILE_OVL_OLD+=("${!key}")
+        else
+            _PROFILE_OVL_WAS+=(0); _PROFILE_OVL_OLD+=("")
+        fi
+    done < <(_profile_env_entries_for_agent "$1" "$2")
+}
+_profile_overlay_hide() {
+    local i key
+    _PROFILE_OVL_NEWSET=() _PROFILE_OVL_NEW=()
+    for (( i = 0; i < ${#_PROFILE_OVL_KEYS[@]}; i++ )); do
+        key="${_PROFILE_OVL_KEYS[$i]}"
+        if [[ -n "${!key+x}" ]]; then
+            _PROFILE_OVL_NEWSET+=(1); _PROFILE_OVL_NEW+=("${!key}")
+        else
+            _PROFILE_OVL_NEWSET+=(0); _PROFILE_OVL_NEW+=("")
+        fi
+        if [[ "${_PROFILE_OVL_WAS[$i]}" == 1 ]]; then
+            export "$key=${_PROFILE_OVL_OLD[$i]}"
+        else
+            unset "$key"
+        fi
+    done
+}
+_profile_overlay_show() {
+    local i key
+    for (( i = 0; i < ${#_PROFILE_OVL_NEWSET[@]}; i++ )); do
+        key="${_PROFILE_OVL_KEYS[$i]}"
+        if [[ "${_PROFILE_OVL_NEWSET[$i]}" == 1 ]]; then
+            export "$key=${_PROFILE_OVL_NEW[$i]}"
+        else
+            unset "$key"
+        fi
+    done
+}
+
 # Hermetic launch env (plan 071 phase 4, D2/D3/D4/D7): scrub every exported
 # CLAUDE_*/ANTHROPIC_*/CLAUDECODE var inherited from the caller's shell or a
 # leaky tmux server env, THEN apply the resolved profile's overlay, so a
@@ -7558,10 +7612,13 @@ _launch_detached() {
         esac
     done
     resolved_requested_model="$(_resolve_model "$detach_agent" "$cli_model_for_metadata" "$resolved_profile_file")"
+    _profile_overlay_forget
     if [[ -n "$peer_identity" ]]; then
         if [[ -n "$resolved_profile" ]]; then
             local profile_agent
             profile_agent="$(_normalize_agent "$detach_agent")" || return 1
+            # Remembered so the tmux new-session below runs without it.
+            _profile_overlay_remember "$profile_agent" "$resolved_profile_file"
             _apply_profile_overlay "$profile_agent" "$resolved_profile_file"
             _peer_refresh_paths
             _session_refresh_paths
@@ -7970,9 +8027,16 @@ _launch_detached() {
     # The caller's umask, not cctrl's 077, for the session: if no server is
     # running, this call starts one, and every pane inherits the server's.
     local _new_session_rc=0
+    # Nor the profile env the --peer overlay above put in this process: a
+    # server this call starts would keep it for every pane (the pane's own
+    # cctrl applies the profile again). Hidden before the umask goes back
+    # and shown again after cctrl's own is set, so the umask restore stays
+    # right before new-session.
+    _profile_overlay_hide
     _cctrl_user_umask
     tmux new-session -d -s "$session_name" "$shell_cmd" || _new_session_rc=$?
     _cctrl_own_umask
+    _profile_overlay_show
     if (( _new_session_rc != 0 )); then
         # D10b 3.5: remove only a provisional launch-*.json this call wrote.
         # A resume's canonical task-*.json holds the conversation's role,
@@ -21085,9 +21149,12 @@ _session_realign() {
     while IFS= read -r extra; do rl+=("$extra"); done < <(_session_realign_flags "$name")
     tmux kill-session -t "=$name" 2>/dev/null || true
     local realign_rc=0
-    _CCTRL_REPLAY=realign
-    _launch_detached "${rl[@]}" || realign_rc=$?
-    unset _CCTRL_REPLAY
+    # In a subshell: a --peer relaunch applies its profile's env (and the
+    # paths it moves) to the launching process. In this one it would outlive
+    # the realign, and `session doctor --fix` realigns several sessions in
+    # one process: a later relaunch that starts the tmux server would hand
+    # the earlier profile's values to the server.
+    ( _CCTRL_REPLAY=realign; _launch_detached "${rl[@]}" ) || realign_rc=$?
     if (( realign_rc != 0 )); then
         {
             printf '%b\n' "${RED}$name was closed, but its relaunch failed. Its conversation is kept.${RESET}"

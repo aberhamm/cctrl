@@ -611,6 +611,37 @@ test_realign_reports_a_relaunch_that_fails() {
     echo "ok: a relaunch that fails after the close exits 1 and gives the command that brings the session back"
 }
 
+test_realign_keeps_each_relaunch_env_to_itself() {
+    # session doctor --fix realigns several sessions in one process. A --peer
+    # relaunch exports its profile's env in the launching process; that must
+    # end with the realign, or a later relaunch that starts the tmux server
+    # hands the earlier profile's values to the server.
+    local seen="$TMPDIR/rlscope-seen" out
+    : > "$seen"
+    out="$(CCTRL_NO_MAIN=1 RLSCOPE_SEEN="$seen" "$BASH" -c '
+        source "$0"
+        unset CCTRL_TEST_REALIGN_LEAK CCTRL_DOCTOR_RELAUNCH_LOG
+        _tmux_refuse_placeholder() { return 0; }
+        _tmux_refuse_ambiguous() { return 0; }
+        _session_realign_blocked() { return 0; }
+        _launch_resource_guardrail() { return 0; }
+        _session_realign_cmd() { echo "cctrl start -d x"; }
+        _session_realign_flags() { :; }
+        tmux() { :; }
+        _launch_detached() {
+            printf "%s leak=%s\n" "$5" "${CCTRL_TEST_REALIGN_LEAK:-unset}" >> "$RLSCOPE_SEEN"
+            export CCTRL_TEST_REALIGN_LEAK=from-$5
+        }
+        _session_realign one /tmp/x sid1 "" || exit 1
+        _session_realign two /tmp/x sid2 "" || exit 1
+        printf "after leak=%s replay=%s\n" "${CCTRL_TEST_REALIGN_LEAK:-unset}" "${_CCTRL_REPLAY:-unset}"
+    ' "$ROOT/cctrl" 2>&1)" || fail "realign: $out"
+    assert_contains "$(cat "$seen")" "one leak=unset"
+    assert_contains "$(cat "$seen")" "two leak=unset"
+    assert_contains "$out" "after leak=unset replay=unset"
+    echo "ok: each realign's relaunch env ends with that realign"
+}
+
 # --- plan 021: opt-in autoheal of DEAD remote-control bridges ---------------
 # All autoheal tests stub the repair path (CCTRL_AUTOHEAL_REPAIR_LOG captures
 # whether a repair fired, instead of injecting real keystrokes) and stub
