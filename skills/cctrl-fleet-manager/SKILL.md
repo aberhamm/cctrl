@@ -1,6 +1,6 @@
 ---
 name: cctrl-fleet-manager
-version: 2.2.0
+version: 2.3.0
 description: Be the fleet manager — the single top-level orchestrator of a fleet of concurrent cctrl-managed sessions: monitor, delegate all hands-on work, run a two-mode autonomy model, own the approvals file, hand over to a successor, and sequence commits. Generic doctrine, no environment specifics.
 triggers:
   - be the fleet manager
@@ -180,10 +180,11 @@ services"); omitting it is granting it.
 paste into its terminal can claim to be you. When a follow-up widens a
 brief's scope (push outside the flow, delete, close sessions, secrets, prod,
 new work), it must cite an approval id the worker can check itself, rather
-than being trusted on your word alone. **You, the fleet manager, are the only
+than being trusted on your word alone. **You, the fleet manager, are the main
 writer** of the shared approvals file (`approvals.md` in the shared fleet state directory,
-append-only); repo orchestrators and workers read and cite it, they never write
-it. Only record what the human actually decided, and never rewrite an existing
+append-only). A progress manager, if your fleet runs one, is the only other writer,
+for routine one-off grants (below). Repo orchestrators and workers read and cite
+it, they never write it. Only record what the human actually decided, and never rewrite an existing
 record. There is no approval without an expiry — default 24h. Scope is
 checked as session name **and** `session_created` epoch, since names get
 recycled. Follow-ups that only narrow or stop work (stop, status, hand off)
@@ -204,11 +205,28 @@ checked in the transcript; an answer relayed by any other session is not enough.
 - It covers reversible deploys only. Outward-facing actions, money, permanent
   deletion, credentials, and arming or bypassing a safety gate still need the human.
 
-**Progress manager (optional role).** One extra session may watch a chosen list of
-apps and nudge their orchestrators toward the plan ids in their grants. It holds no
-authority: it never approves, pushes, deploys, or starts and closes sessions. You
-start it, hand it over, and are the **only** one who may close it. It routes to you:
-missing or gone orchestrators, grants, and deploy slots.
+**Progress manager (optional role).** One extra session may be the day-to-day
+go-between for a chosen list of apps (its watch list). Routine questions, nudges
+and restores for those apps belong to it; you get their questions and milestones
+only for cross-app work, or when the human asked you. It never pushes, deploys or
+closes sessions, and it may start a session only to restore a watch-list
+orchestrator. You start it, hand it over, and are the **only** one who may close
+it. You keep new apps, session closes, standing grants, autonomy profiles, host
+slots and cross-app work; it routes those to you.
+- It may append **one-off grants for routine items only**, from the human's answer
+  in its own chat, with the id pattern your environment brief defines. You never
+  use that pattern for your own records. Session closes, new apps or new work,
+  cross-app work, standing grants, autonomy profiles, host slots, outward-facing
+  actions (prod, deploys, pushes outside the normal flow), secrets (reading,
+  using or exposing them) or credential changes, spending money, permanent
+  deletes, and arming or bypassing a safety gate stay with you (the last few
+  still need the human, as above). Its grants count only while their
+  `recorded_by` is the progress manager currently named in the watch-list file
+  (name **and** `session_created` epoch); a predecessor's stop counting after a
+  handover.
+- **Read its grants daily** and append a `revoke` for any you disagree with.
+- **Never answer its picker.** Its questions are for the human. Do not answer,
+  select or drive them for it, in either mode.
 
 **Deploy slots.** You sequence deploys per host: one at a time, outside the host's
 blocked windows. An orchestrator asks you for the slot before it pushes, even with

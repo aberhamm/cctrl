@@ -6,7 +6,7 @@ reference are the same file, so there is nothing to keep in sync.
 
 | Skill | Role |
 |---|---|
-| [`cctrl-fleet-manager`](./cctrl-fleet-manager/SKILL.md) | The top-level orchestrator (one per runtime per machine): monitor → decide → sequence, delegate all hands-on work, a two-mode autonomy model (auto-pilot / manual) with an always-confirm set and session-close gate, sole approvals writer, handover with `--succeeds`. |
+| [`cctrl-fleet-manager`](./cctrl-fleet-manager/SKILL.md) | The top-level orchestrator (one per runtime per machine): monitor → decide → sequence, delegate all hands-on work, a two-mode autonomy model (auto-pilot / manual) with an always-confirm set and session-close gate, main approvals writer (a progress manager may append routine one-off grants), handover with `--succeeds`. |
 | [`cctrl-repo-orchestrator`](./cctrl-repo-orchestrator/SKILL.md) | The per-repo orchestrator: manage and delegate, briefs as the only guardrail, approvals file as a non-writer, quiet status-file reporting, two-worker pattern for large phases, close gate, own handoff. |
 | [`cctrl-session-end`](./cctrl-session-end/SKILL.md) | Gracefully wind down a session from the inside: check for uncommitted work, save context/handoff, report completion, then self-close. Counterpart to `cctrl-spawn`. |
 | [`cctrl-spawn`](./cctrl-spawn/SKILL.md) | Spin up a managed session properly from any repo: pick the runtime, create it detached and then attach (never launch an agent straight into a tab), seed a brief, verify boot, and gate on local resources. Counterpart to `cctrl-session-end`. |

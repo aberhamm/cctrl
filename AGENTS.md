@@ -28,7 +28,9 @@ with the flag they chose, never with a guessed kind.
   top-level orchestrator (at most one live per runtime per machine; a second is
   exit 65): monitor → decide → sequence, delegate all hands-on work (incl.
   validation), the two-mode autonomy model (auto-pilot / manual) with its
-  always-confirm set and session-close gate, sole writer of the approvals file,
+  always-confirm set and session-close gate, main writer of the approvals file
+  (a progress manager may append routine one-off grants; the fleet manager reviews
+  them daily),
   handover with `--orch-kind fleet --succeeds <old>`, tmux driving gotchas,
   resource gating, and the handoff/startup-hang lessons.
 - **[skills/cctrl-repo-orchestrator/SKILL.md](./skills/cctrl-repo-orchestrator/SKILL.md)** — the

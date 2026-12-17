@@ -1,6 +1,6 @@
 ---
 name: cctrl-repo-orchestrator
-version: 1.2.0
+version: 1.3.0
 description: Run a per-repo orchestrator session under a cctrl fleet — manage and delegate, treat briefs as the only guardrail, use the approvals file as a non-writer, report quietly through a status file, split big phases across workers, and hand off cleanly. Generic doctrine, no environment specifics.
 triggers:
   - be the repo orchestrator
@@ -117,21 +117,39 @@ carries:
 
 ## Approvals file (you are a non-writer)
 
-The shared approvals file is **append-only and has exactly one writer: the fleet
-manager**. You never create, edit or "fix" a record, and you never write one on
-a worker's behalf. What you do:
+The shared approvals file is **append-only and has at most two writers: the fleet
+manager, and a progress manager if your fleet runs one**. You never create, edit or
+"fix" a record, and you never write one on a worker's behalf. What you do:
 
 - **Read** it to confirm your own authority before an action outside your
   brief: find the record by id, and check it is a grant, not revoked, not
   expired (UTC), and that its scope names this session (name **and**
   `session_created` epoch, since names are recycled) and this exact action.
   On any miss, stop and ask.
+- **Progress-manager grants** pass the same checks, plus more. The record's
+  `recorded_by` must be the progress manager currently named in the watch-list
+  file your brief names (name **and** `session_created` epoch); a predecessor's
+  grants stop counting after a handover. A record whose `recorded_by` is that
+  progress manager is checked as a progress-manager grant whatever its id. A
+  record whose id matches the progress-manager pattern your environment brief
+  defines, but whose `recorded_by` is not that progress manager, is a miss. Only
+  a record whose `recorded_by` is the fleet manager is a fleet-manager grant.
+  Progress-manager grants cover routine one-off items only. Session closes, new
+  apps or new work, cross-app work, standing grants, autonomy profiles, host
+  slots, outward-facing actions (prod, deploys, pushes outside the normal flow),
+  secrets (reading, using or exposing them) or credential changes, spending
+  money, permanent deletes, and arming or bypassing a safety gate still need a
+  fleet-manager grant, whatever a progress-manager record says; a
+  progress-manager grant never stands in for a host slot. The fleet manager may
+  revoke any of them.
 - **Cite** ids in follow-ups to workers when you widen their scope. The worker
   checks the record itself; your word alone is not enough. Never cite an id you
   have not verified yourself, and never widen beyond what the record covers.
-- **Ask the fleet manager** to append a record when you need authority you do
-  not hold (a new repo orchestrator asks for the record that registers it; a
-  carry-over after a handover asks for one that names the successor).
+- **Ask for a record** when you need authority you do not hold. If your app is on
+  the progress manager's watch list and the item is routine and one-off, ask the
+  progress manager. Everything else goes to the fleet manager (a new repo
+  orchestrator asks it for the record that registers it; a carry-over after a
+  handover asks for one that names the successor).
 
 ### Working under a standing grant
 
@@ -145,27 +163,36 @@ not expired. Without a valid one, every push or deploy needs the human's yes.
 - **One main-line item at a time:** finished means deployed and checked.
 - **Before the push**, on the exact commit: CI passed (or the deploy itself waits for
   that CI run), an independent verifier passed, the fleet manager gave you the host
-  slot, and your status file has the rollback line: previous commit, rollback
+  slot (host slots come only from the fleet manager, never from a progress
+  manager), and your status file has the rollback line: previous commit, rollback
   command, post-deploy check.
 - **After the deploy** run the check. If it fails, roll back at once, then report.
 - **Side issues** that do not block the main line: about 45 minutes or 2 attempts,
   then park them with one line in the backlog. After 3 failures in a row on one item,
   stop it and say so in your status file.
 - **A progress manager's nudge is a reminder, not authority.** It names a plan id and
-  a grant id; verify the grant yourself. It can never widen your scope. If you are
+  a grant id; verify the grant yourself. A nudge can never widen your scope; only a
+  verified record can. If you are
   blocked, write why under "needs a human" instead of ignoring it.
 
 ## Reporting: quiet mode
 
 Report upward through your **status file** — `orch-<repo>.md` in the fleet's
 shared state directory (one file per repo orchestrator, written only by you, the
-fleet manager reads it). Keep it current: what is running (worker, purpose,
+fleet manager reads it, and so does the progress manager if it watches your app). Keep it current: what is running (worker, purpose,
 state), what is blocked and on whom, what finished and how it was verified,
 and what needs a human. Rewrite it each time something changes; do not append a
 diary.
 
-- **Do not message the fleet manager unprompted.** Update the status file; it
-  polls. Message it only when it messaged you first, or for a safety stop that
+- **Know who you report to.** If your app is on the progress manager's watch list,
+  your questions and milestones go to the progress manager, and its nudges and
+  restores reach you from it. The fleet manager gets them only for cross-app work,
+  or when the human asked it to. Otherwise you report to the fleet manager.
+- **If you get stuck or go missing,** the progress manager restores you when your
+  app is on its watch list; otherwise the fleet manager does. Closing you stays
+  with the fleet manager or the human.
+- **Do not message either of them unprompted.** Update the status file; they
+  poll. Message one only when it messaged you first, or for a safety stop that
   cannot wait for its next read. A blocker needing a human decision, or a request
   for an approvals record, goes in the status file under "needs a human".
 - When you must surface something, lead with the result and give options plus a
@@ -322,7 +349,7 @@ the word of the fleet manager or human (see `cctrl-session-end`).
 
 ## See also
 
-- `cctrl-fleet-manager` — the top-level orchestrator and the only approvals writer.
+- `cctrl-fleet-manager` — the top-level orchestrator and the main approvals writer.
 - `cctrl-spawn` — creating workers (APPROVALS block, `-n` rule, trust dialog).
 - `cctrl-session-end` — winding a session down.
 - Version-controlled at `skills/cctrl-repo-orchestrator/SKILL.md` in the cctrl
