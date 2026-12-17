@@ -6952,8 +6952,11 @@ _fleet_lock_acquire() {
     # whatever its pid says, when its pid is dead, or when it has no pid file
     # and is more than a few seconds old. Returns 1 when held, 2 when the
     # registry dir cannot be created.
-    local runtime="$1" dir attempt now created pid age stale
+    local runtime="$1" dir attempt now created pid age stale max_age
     dir="$(_fleet_lock_dir "$runtime")"
+    # Base 10, never an expression (see _restore_int_env): "08" is 8, and a
+    # value such as a[$(cmd)] gets 120 rather than running cmd. 0 stays 0.
+    max_age="$(_restore_int_env CCTRL_FLEET_LOCK_MAX_AGE 120)"
     _cctrl_data_mkdir "$SESSION_METADATA_DIR" 700 2>/dev/null || return 2
     for attempt in 1 2; do
         if mkdir "$dir" 2>/dev/null; then
@@ -6971,7 +6974,7 @@ _fleet_lock_acquire() {
         age=$((now - created))
         pid="$(cat "$dir/pid" 2>/dev/null || true)"
         stale=0
-        if (( age > ${CCTRL_FLEET_LOCK_MAX_AGE:-120} )); then
+        if (( age > max_age )); then
             stale=1
         elif [[ -z "$pid" ]]; then
             (( age >= 5 )) && stale=1
@@ -21672,11 +21675,12 @@ _scratch_rm() {
     return 0
 }
 
-# A restore setting in base 10: bash arithmetic takes a leading 0 as octal,
-# so "0900" was 576 and "08" a "value too great for base" error. A value that
-# is not all digits gets the caller's default (as lib/health-check.sh does for
-# its timeout), and so does one with more than 18 significant digits, which
-# bash would wrap to a negative number. All zeros ("0", "00") stay 0.
+# A numeric setting in base 10 (restore's, and CCTRL_FLEET_LOCK_MAX_AGE): bash
+# arithmetic takes a leading 0 as octal, so "0900" was 576 and "08" a "value
+# too great for base" error. A value that is not all digits gets the caller's
+# default (as lib/health-check.sh does for its timeout), and so does one with
+# more than 18 significant digits, which bash would wrap to a negative number.
+# All zeros ("0", "00") stay 0.
 #   $1 = variable name, $2 = default
 _restore_int_env() {
     local v="${!1:-}" sig

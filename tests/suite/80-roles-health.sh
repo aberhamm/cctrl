@@ -947,6 +947,63 @@ test_fleet_lock_without_pid_file_is_held_only_briefly() {
     echo "ok: a lock without a pid file is held only briefly"
 }
 
+test_fleet_lock_max_age_is_read_in_base_10_and_never_evaluated() {
+    # CCTRL_FLEET_LOCK_MAX_AGE went into (( )) as written: "08" raised "value
+    # too great for base" (so an old lock with a live pid was never stale), a
+    # non-digit value such as "abc" made the command exit ("abc: unbound
+    # variable" under set -u), and BASH_VERSINFO[$(cmd)0] ran cmd. Now a
+    # non-digit value falls back to 120.
+    local meta="$TMPDIR/lock-age-meta" err="$TMPDIR/lock-age.err" marker="$TMPDIR/lock-age-marker"
+    _lk_try() { # max-age ("-" = unset) lock-age-seconds -> "rc=N" on stdout, stderr in $err
+        rm -rf "$meta"; mkdir -p "$meta/.fleet-manager-codex.lock"
+        printf '%s\n' "$(( $(date +%s) - $2 ))" > "$meta/.fleet-manager-codex.lock/created"
+        printf '%s\n' "$$" > "$meta/.fleet-manager-codex.lock/pid"
+        local body='SESSION_METADATA_DIR="$1"; rc=0; _fleet_lock_acquire codex || rc=$?; echo "rc=$rc"'
+        if [[ "$1" == "-" ]]; then
+            ( unset CCTRL_FLEET_LOCK_MAX_AGE; cctrl_source_eval "$body" "$meta" 2>"$err" )
+        else
+            CCTRL_FLEET_LOCK_MAX_AGE="$1" cctrl_source_eval "$body" "$meta" 2>"$err"
+        fi
+    }
+    local out
+    # "08" is 8: a 3 s old lock with a live pid is held, a 30 s old one is stale.
+    out="$(_lk_try 08 3)"
+    [[ "$out" == "rc=1" ]] || fail "max age 08: a 3 s old live lock must be held, got $out: $(cat "$err")"
+    out="$(_lk_try 08 30)"
+    [[ "$out" == "rc=0" ]] || fail "max age 08: a 30 s old lock must be reclaimed, got $out: $(cat "$err")"
+    ! grep -q "value too great for base" "$err" || fail "max age 08 read as octal: $(cat "$err")"
+    # An expression is never evaluated, and falls back to 120. BASH_VERSINFO
+    # is always set, so the old code would have run the substitution and then
+    # compared a number; the marker proves the injection without depending on
+    # whether bash runs a subscript before raising "unbound variable".
+    rm -f "$marker"
+    out="$(_lk_try "BASH_VERSINFO[\$(touch $marker)0]" 30)"
+    [[ ! -e "$marker" ]] || fail "CCTRL_FLEET_LOCK_MAX_AGE was evaluated as an expression"
+    [[ "$out" == "rc=1" ]] || fail "an expression must fall back to 120 (30 s lock held), got $out: $(cat "$err")"
+    # A non-digit value gets 120: held at 30 s, stale at 300 s.
+    out="$(_lk_try abc 30)"
+    [[ "$out" == "rc=1" ]] || fail "max age abc must fall back to 120 (30 s lock held), got $out: $(cat "$err")"
+    out="$(_lk_try abc 300)"
+    [[ "$out" == "rc=0" ]] || fail "max age abc must fall back to 120 (300 s lock stale), got $out: $(cat "$err")"
+    # More than 18 significant digits falls back to 120: held at 30 s, stale at 300 s.
+    out="$(_lk_try 99999999999999999999 30)"
+    [[ "$out" == "rc=1" ]] || fail "a 20-digit max age must fall back to 120 (30 s lock held), got $out: $(cat "$err")"
+    out="$(_lk_try 99999999999999999999 300)"
+    [[ "$out" == "rc=0" ]] || fail "a 20-digit max age must fall back to 120 (300 s lock stale), got $out: $(cat "$err")"
+    # Unset is 120, empty is 120, and 0 stays 0 (any lock older than 0 s is stale).
+    out="$(_lk_try - 30)"
+    [[ "$out" == "rc=1" ]] || fail "unset max age must be 120 (30 s lock held), got $out: $(cat "$err")"
+    out="$(_lk_try - 300)"
+    [[ "$out" == "rc=0" ]] || fail "unset max age must be 120 (300 s lock stale), got $out: $(cat "$err")"
+    out="$(_lk_try "" 30)"
+    [[ "$out" == "rc=1" ]] || fail "empty max age must be 120, got $out: $(cat "$err")"
+    out="$(_lk_try 0 3)"
+    [[ "$out" == "rc=0" ]] || fail "max age 0 must make a 3 s old lock stale, got $out: $(cat "$err")"
+    rm -rf "$meta"
+    unset -f _lk_try
+    echo "ok: CCTRL_FLEET_LOCK_MAX_AGE is read in base 10 and never evaluated"
+}
+
 test_override_env_is_unset_before_tmux_new_session() {
     _p2_setup ov1 '{}'
     _p2_fleet_live
