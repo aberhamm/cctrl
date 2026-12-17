@@ -161,6 +161,121 @@ test_restore_wave_size_and_fm_timeout_read_leading_zero_in_base_10() {
     echo "ok: CCTRL_RESTORE_WAVE_SIZE and CCTRL_RESTORE_FM_BOOT_TIMEOUT with a leading zero are read in base 10"
 }
 
+test_restore_numeric_settings_read_leading_zero_in_base_10() {
+    # The other CCTRL_RESTORE_* numbers: "0900" and "08" passed their digits
+    # check (or had none) and then raised "value too great for base" or took
+    # the octal value. They mean 900 and 8. The run timeouts bound a regression.
+    local dir="$TMPDIR/restore-ints-octal" value want out rc snaps line dg holds
+
+    # The helper: base 10, and more than 18 significant digits (which bash
+    # would wrap to a negative number) is invalid and gets the default.
+    (
+        CCTRL_NO_MAIN=1 source "$ROOT/cctrl"
+        local v w got
+        while IFS=' ' read -r v w; do
+            got="$(_RI_TEST="$v" _restore_int_env _RI_TEST 77)"
+            [[ "$got" == "$w" ]] || fail "_restore_int_env '$v' should give $w, got $got"
+        done <<'EOF'
+0900 900
+08 8
+0 0
+00 0
+000000000000000000000000 0
+999999999999999999 999999999999999999
+00000999999999999999999 999999999999999999
+9223372036854775807 77
+9223372036854775808 77
+0099999999999999999999 77
+-5 77
+abc 77
+EOF
+        true
+    ) || fail "_restore_int_env"
+
+    # CCTRL_RESTORE_MAX_ATTEMPTS: "08" raised an error and fell back to 2, so
+    # a row that fails three times failed for good; with 8 (or 900) it is
+    # restored on the fourth try.
+    _restore_fixture "$dir"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/bin/sleep"; chmod +x "$dir/bin/sleep"
+    for value in 0900 08; do
+        : > "$dir/launch.log"; rc=0
+        out="$(CCTRL_RESTORE_MAX_ATTEMPTS="$value" CCTRL_RESTORE_FAKE_FAIL="conv-bbb-222:3" CCTRL_RESTORE_TIMEOUT=60 \
+            _restore_run "$dir" --yes --json 2>"$dir/err")" || rc=$?
+        ! grep -q "value too great for base" "$dir/err" || fail "CCTRL_RESTORE_MAX_ATTEMPTS=$value read as octal: $(cat "$dir/err")"
+        [[ "$rc" -eq 0 ]] || fail "CCTRL_RESTORE_MAX_ATTEMPTS=$value: exit $rc: $(cat "$dir/err")"
+        [[ "$(grep -c -- '-r conv-bbb-222 ' "$dir/launch.log")" -eq 4 ]] || fail "CCTRL_RESTORE_MAX_ATTEMPTS=$value: expected 4 attempts: $(cat "$dir/launch.log")"
+    done
+
+    # CCTRL_RESTORE_GATE_SAMPLE, _GATE_POLL, _WAVE_PAUSE and _MAX_SWAPINS_PER_S:
+    # the first gate holds once (load 90), then passes. Every wait the run asks
+    # for is the setting read in base 10.
+    for value in 0900 08; do
+        want="$(( 10#$value ))"
+        _restore_fixture "$dir"; : > "$dir/launch.log"; : > "$dir/sleeps"
+        printf '90\n' > "$dir/load"
+        _restore_sleep_stub "$dir" "printf '%s\n' \"\$1\" >> '$dir/sleeps'; printf '1\n' > '$dir/load'"
+        rc=0
+        out="$(CCTRL_FAKE_LOAD1="" CCTRL_FAKE_LOAD1_FILE="$dir/load" CCTRL_RESTORE_GATE_SAMPLE="$value" CCTRL_RESTORE_GATE_POLL="$value" \
+            CCTRL_RESTORE_WAVE_PAUSE="$value" CCTRL_RESTORE_MAX_SWAPINS_PER_S="$value" CCTRL_RESTORE_TIMEOUT=60000 \
+            _restore_run "$dir" --yes --json 2>"$dir/err")" || rc=$?
+        ! grep -q "value too great for base" "$dir/err" || fail "gate settings=$value read as octal: $(cat "$dir/err")"
+        [[ "$rc" -eq 0 ]] || fail "gate settings=$value: exit $rc: $(cat "$dir/err")"
+        [[ "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "gate settings=$value: expected 4 spawns: $(cat "$dir/launch.log")"
+        assert_contains "$(cat "$dir/err")" "holding: load 90"
+        [[ -s "$dir/sleeps" ]] || fail "gate settings=$value: the run never waited"
+        while IFS= read -r line; do
+            [[ "$line" == "$want" ]] || fail "gate settings=$value: waited $line s, want $want: $(tr '\n' ' ' < "$dir/sleeps")"
+        done < "$dir/sleeps"
+    done
+
+    # CCTRL_RESTORE_MAX_SNAPSHOT_AGE (no check at all before): a snapshot 10
+    # minutes old is fresh under 900 s and stale under 8 s.
+    _restore_fixture "$dir"
+    jq --arg t "$(date -u -v-10M +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" \
+        '.generated_at = $t' "$dir/snapshots/latest.json" > "$dir/snapshots/old.json"
+    rc=0; out="$(SR_FROM="$dir/snapshots/old.json" CCTRL_RESTORE_MAX_SNAPSHOT_AGE=0900 _restore_run "$dir" --dry-run --json 2>&1)" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "CCTRL_RESTORE_MAX_SNAPSHOT_AGE=0900: a 10-minute-old snapshot must be fresh (rc=$rc): $out"
+    rc=0; out="$(SR_FROM="$dir/snapshots/old.json" CCTRL_RESTORE_MAX_SNAPSHOT_AGE=08 _restore_run "$dir" --dry-run --json 2>&1)" || rc=$?
+    [[ "$rc" -eq 64 ]] || fail "CCTRL_RESTORE_MAX_SNAPSHOT_AGE=08: a 10-minute-old snapshot must be stale (rc=$rc): $out"
+    assert_contains "$out" "snapshot is stale"
+
+    # CCTRL_RESTORE_BOOT_MAX_AGE, --boot --from latest (its cap also goes into
+    # the JSON refusal) and --from pre-boot: the same snapshot, 10 minutes old.
+    _restore_boot_fixture "$dir"
+    snaps="$dir/data/snapshots"; mkdir -p "$snaps"
+    jq '.tasks |= map(.live = true)' "$dir/snapshots/old.json" > "$snaps/latest.json"
+    rc=0; out="$(SR_FROM=latest CCTRL_RESTORE_BOOT_MAX_AGE=0900 CCTRL_FAKE_BOOTTIME="$(( $(date +%s) - 300 ))" _restore_run "$dir" --boot --json 2>&1)" || rc=$?
+    [[ "$rc" -eq 0 && "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "--boot CCTRL_RESTORE_BOOT_MAX_AGE=0900: a 10-minute-old snapshot must restore (rc=$rc): $out"
+    : > "$dir/launch.log"; rm -rf "$dir/data/restore"
+    rc=0; out="$(SR_FROM=latest CCTRL_RESTORE_BOOT_MAX_AGE=08 CCTRL_FAKE_BOOTTIME="$(( $(date +%s) - 300 ))" _restore_run "$dir" --boot --json 2>/dev/null)" || rc=$?
+    [[ "$rc" -eq 69 && ! -s "$dir/launch.log" ]] || fail "--boot CCTRL_RESTORE_BOOT_MAX_AGE=08: must refuse with 69 (rc=$rc): $out"
+    jq -e '.max_age_s == 8' <<< "$out" >/dev/null || fail "--boot CCTRL_RESTORE_BOOT_MAX_AGE=08: refusal should name 8 s: $out"
+    rc=0; out="$(SR_FROM=pre-boot CCTRL_RESTORE_BOOT_MAX_AGE=0900 CCTRL_FAKE_BOOTTIME="$(( $(date +%s) - 300 ))" _restore_run "$dir" --dry-run --json 2>&1)" || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "pre-boot CCTRL_RESTORE_BOOT_MAX_AGE=0900: a 10-minute-old snapshot must be picked (rc=$rc): $out"
+    rc=0; out="$(SR_FROM=pre-boot CCTRL_RESTORE_BOOT_MAX_AGE=08 CCTRL_FAKE_BOOTTIME="$(( $(date +%s) - 300 ))" _restore_run "$dir" --dry-run 2>&1)" || rc=$?
+    [[ "$rc" -eq 69 ]] || fail "pre-boot CCTRL_RESTORE_BOOT_MAX_AGE=08: must refuse with 69 (rc=$rc): $out"
+    assert_contains "$out" "older than 8s"
+
+    # CCTRL_RESTORE_DEATH_HOLD_MAX after a server death: a gate stuck on load
+    # holds for 8 s (or 900 s) of the run and then stops; "08" never stopped
+    # it before the 3000 s run timeout. One hold every 100 s.
+    for value in 08 0900; do
+        dir="$(_death_tmp "holdmax-$value")"
+        _death_fixture "$dir"
+        dg="$(_death_digest "$dir")"
+        _restore_sleep_stub "$dir" 'exit 0'
+        rc=0
+        out="$(CCTRL_FAKE_LOAD1=99 CCTRL_RESTORE_GATE_POLL=100 CCTRL_RESTORE_DEATH_HOLD_MAX="$value" CCTRL_RESTORE_TIMEOUT=3000 \
+            _death_run "$dir" --only-exact TMUX--homelab --plan "$dg" </dev/null 2>&1)" || rc=$?
+        [[ "$out" != *"value too great for base"* ]] || fail "CCTRL_RESTORE_DEATH_HOLD_MAX=$value read as octal: $out"
+        [[ "$rc" -ne 0 && "$(_restore_spawn_count "$dir")" -eq 0 ]] || fail "CCTRL_RESTORE_DEATH_HOLD_MAX=$value: launched past a held gate (rc=$rc): $out"
+        holds="$(grep -c 'holding: load 99' <<< "$out" || true)"
+        want=$(( 10#$value / 100 + 1 ))
+        [[ "$holds" -ge 1 && "$holds" -le $(( want + 1 )) ]] || fail "CCTRL_RESTORE_DEATH_HOLD_MAX=$value: expected about $want holds, got $holds: $out"
+    done
+    echo "ok: the other CCTRL_RESTORE_* numbers with a leading zero are read in base 10"
+}
+
 test_restore_null_conversation_id_skipped() {
     local dir="$TMPDIR/restore-nullconv"
     _restore_fixture "$dir"

@@ -19912,7 +19912,7 @@ _predecessor_protect_json() { # OUT
     local boot
     boot="$(_restore_boot_epoch 2>/dev/null)" || boot=""
     if [[ -n "$boot" && -n "$host_id" ]]; then
-        pick="$(_restore_select_preboot "$dir" "$host_id" "$boot" "${CCTRL_RESTORE_BOOT_MAX_AGE:-604800}" 2>/dev/null | head -n 1)" || pick=""
+        pick="$(_restore_select_preboot "$dir" "$host_id" "$boot" "$(_restore_int_env CCTRL_RESTORE_BOOT_MAX_AGE 604800)" 2>/dev/null | head -n 1)" || pick=""
         [[ -n "$pick" && -f "$pick" ]] && picks+=("$pick")
     fi
     (( ${#picks[@]} > 0 )) || return 0
@@ -21675,11 +21675,16 @@ _scratch_rm() {
 # A restore setting in base 10: bash arithmetic takes a leading 0 as octal,
 # so "0900" was 576 and "08" a "value too great for base" error. A value that
 # is not all digits gets the caller's default (as lib/health-check.sh does for
-# its timeout).
+# its timeout), and so does one with more than 18 significant digits, which
+# bash would wrap to a negative number. All zeros ("0", "00") stay 0.
 #   $1 = variable name, $2 = default
 _restore_int_env() {
-    local v="${!1:-}"
-    if [[ "$v" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( 10#$v ))"; else printf '%s\n' "$2"; fi
+    local v="${!1:-}" sig
+    if [[ "$v" =~ ^[0-9]+$ ]]; then
+        sig="${v#"${v%%[!0]*}"}"
+        if (( ${#sig} <= 18 )); then printf '%s\n' "$(( 10#$v ))"; return 0; fi
+    fi
+    printf '%s\n' "$2"
 }
 
 # CCTRL_RESTORE_TIMEOUT in base 10 (see _restore_int_env).
@@ -22301,7 +22306,7 @@ _restore_state_row() { # id result attempts launched_name: remember what happene
 
 _restore_wait() { # seconds: a real sleep that also advances the virtual clock
     local secs="${1:-1}"
-    [[ "$secs" =~ ^[0-9]+$ ]] || secs=1
+    if [[ "$secs" =~ ^[0-9]{1,18}$ ]]; then secs=$(( 10#$secs )); else secs=1; fi
     if (( secs < 1 )); then secs=1; fi
     if [[ "${_RS_DEATH:-false}" == true ]]; then sleep "$secs" || _RS_WAIT_FAILED=true
     else sleep "$secs"; fi
@@ -22352,11 +22357,11 @@ _restore_gate_probe() {
     # apart give the compressor trend and the swap-in rate; an unreadable
     # metric never holds (fail open for metrics, closed for the live count),
     # except after a server death, where anything unreadable holds.
-    local sample="${CCTRL_RESTORE_GATE_SAMPLE:-5}" max_load="${CCTRL_RESTORE_MAX_LOAD1:-40}"
-    local max_comp="${CCTRL_RESTORE_MAX_COMPRESSED_PCT:-15}" max_swap="${CCTRL_RESTORE_MAX_SWAPINS_PER_S:-50}"
+    local sample max_load="${CCTRL_RESTORE_MAX_LOAD1:-40}"
+    local max_comp="${CCTRL_RESTORE_MAX_COMPRESSED_PCT:-15}" max_swap
     local load c1 c2 s1 s2 dt rate="" mem pressure hold=1
-    [[ "$sample" =~ ^[0-9]+$ ]] || sample=5
-    [[ "$max_swap" =~ ^[0-9]+$ ]] || max_swap=50
+    sample="$(_restore_int_env CCTRL_RESTORE_GATE_SAMPLE 5)"
+    max_swap="$(_restore_int_env CCTRL_RESTORE_MAX_SWAPINS_PER_S 50)"
     _RS_GATE_REASON=""; _RS_NUM_UNKNOWN=false; _RS_WAIT_FAILED=false
     local swap="" unread=""
     load="$(_res_load1)"; c1="$(_res_compressed_pct)"; s1="$(_res_swapins)"
@@ -22406,8 +22411,8 @@ _restore_wait_gate() {
     # Block until the gates pass. 0 = pass, 1 = the total timeout ran out
     # first. Every pass through the loop either returns or waits at least one
     # (virtual) second, so it cannot spin.
-    local poll="${CCTRL_RESTORE_GATE_POLL:-30}"
-    [[ "$poll" =~ ^[0-9]+$ ]] || poll=30
+    local poll
+    poll="$(_restore_int_env CCTRL_RESTORE_GATE_POLL 30)"
     if (( poll < 1 )); then poll=1; fi
     local held_since=""
     while true; do
@@ -23038,8 +23043,8 @@ _restore_fm_phase() { # row_json: bring the fleet manager up first, retry once, 
     fi
     local a0="${_RS_FM_ATTEMPTS:-0}" failed0="$_RS_FAILED"
     if ! _restore_settle_row "$row" fm $(( a0 + 1 )); then
-        local poll="${CCTRL_RESTORE_GATE_POLL:-30}"
-        [[ "$poll" =~ ^[0-9]+$ ]] || poll=30
+        local poll
+        poll="$(_restore_int_env CCTRL_RESTORE_GATE_POLL 30)"
         _restore_wait "$poll"
         _restore_wait_gate || true
         _restore_settle_row "$row" fm $(( a0 + 2 )) || true
@@ -23063,10 +23068,9 @@ _restore_run_queue() {
     # ceiling, a batch of at most CCTRL_RESTORE_WAVE_SIZE rows, a pause, again.
     # Each pass launches rows or waits at least one (virtual) second, and rows
     # retry at most CCTRL_RESTORE_MAX_ATTEMPTS times, so it always ends.
-    local wave=1 batch_n room item attempt row i pause="${CCTRL_RESTORE_WAVE_PAUSE:-30}"
-    local poll="${CCTRL_RESTORE_GATE_POLL:-30}"
-    [[ "$pause" =~ ^[0-9]+$ ]] || pause=30
-    [[ "$poll" =~ ^[0-9]+$ ]] || poll=30
+    local wave=1 batch_n room item attempt row i pause poll
+    pause="$(_restore_int_env CCTRL_RESTORE_WAVE_PAUSE 30)"
+    poll="$(_restore_int_env CCTRL_RESTORE_GATE_POLL 30)"
     while (( _RS_QH < ${#_RS_QUEUE[@]} )); do
         if _restore_expired; then break; fi
         _restore_wait_gate || break
@@ -23770,7 +23774,7 @@ _restore_death_core() {
     _RS_BOOT=false; _RS_DEATH=true; _RS_BOOT_ID="$boot_id"; _RS_QUIET=false; _RS_NOTES=(); _RS_EXTRA_ATTENTION=0
     _RS_RESTORED=0; _RS_FAILED=0; _RS_DEFERRED=0; _RS_FM_PROBLEM=false; _RS_STOP=""; _RS_STOP_RC=0; _RS_STOP_OUTCOME=""
     _RS_WAITED=0; _RS_START="$(date +%s)"; _RS_GATE_LAST=""; _RS_GATE_N=0; _RS_LAUNCH_N=0; _RS_QUEUE=(); _RS_QH=0; _RS_PINNED=false
-    _RS_GATE_HOLD_MAX="${CCTRL_RESTORE_DEATH_HOLD_MAX:-600}"; [[ "$_RS_GATE_HOLD_MAX" =~ ^[0-9]+$ ]] || _RS_GATE_HOLD_MAX=600
+    _RS_GATE_HOLD_MAX="$(_restore_int_env CCTRL_RESTORE_DEATH_HOLD_MAX 600)"
     if ! [[ "$_RS_START" =~ ^[0-9]+$ ]]; then
         _restore_death_refuse "$json" 1 "the clock cannot be read; nothing launched"
         _scratch_rm "$scratch"; return 1
@@ -23778,8 +23782,8 @@ _restore_death_core() {
     _RS_MAX_ATTEMPTS=1
     _RS_FM_TIMEOUT="$(_restore_int_env CCTRL_RESTORE_FM_BOOT_TIMEOUT 180)"
     _RS_WAVE_SIZE="$(_restore_int_env CCTRL_RESTORE_WAVE_SIZE 2)"
-    local cap="${CCTRL_RESTORE_MAX_ACTIVE:-20}" at_death
-    [[ "$cap" =~ ^[0-9]+$ ]] && cap=$((10#$cap)) || cap=20
+    local cap at_death
+    cap="$(_restore_int_env CCTRL_RESTORE_MAX_ACTIVE 20)"
     (( cap <= 20 )) || cap=20
     at_death="$_DD_live_at_death"
     if [[ "$at_death" =~ ^[0-9]+$ ]] && (( at_death < cap )); then cap="$at_death"; fi
@@ -24083,10 +24087,10 @@ _session_restore_core() {
         _RS_TIMEOUT="$(_restore_timeout_env 900)"
     fi
     [[ -n "${_RS_RUN_ID:-}" ]] || _RS_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    _RS_MAX_ATTEMPTS="${CCTRL_RESTORE_MAX_ATTEMPTS:-2}"; [[ "$_RS_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] && (( _RS_MAX_ATTEMPTS >= 1 )) || _RS_MAX_ATTEMPTS=2
+    _RS_MAX_ATTEMPTS="$(_restore_int_env CCTRL_RESTORE_MAX_ATTEMPTS 2)"; (( _RS_MAX_ATTEMPTS >= 1 )) || _RS_MAX_ATTEMPTS=2
     _RS_FM_TIMEOUT="$(_restore_int_env CCTRL_RESTORE_FM_BOOT_TIMEOUT 180)"
     _RS_WAVE_SIZE="$(_restore_int_env CCTRL_RESTORE_WAVE_SIZE 2)"
-    _RS_MAX_ACTIVE="${CCTRL_RESTORE_MAX_ACTIVE:-20}"; if [[ "$_RS_MAX_ACTIVE" =~ ^[0-9]+$ ]]; then _RS_MAX_ACTIVE=$((10#$_RS_MAX_ACTIVE)); else _RS_MAX_ACTIVE=20; fi
+    _RS_MAX_ACTIVE="$(_restore_int_env CCTRL_RESTORE_MAX_ACTIVE 20)"
     # Restore only ever READS the durable host id: a missing file means the
     # data dir moved or was lost, and minting a new id here would make every
     # recorded row foreign for good.
@@ -24119,7 +24123,7 @@ _session_restore_core() {
             echo "Refusing to restore: cannot determine this boot's start time (sysctl kern.boottime); nothing launched." >&2
             return 69
         fi
-        max_age="${CCTRL_RESTORE_BOOT_MAX_AGE:-604800}"; [[ "$max_age" =~ ^[0-9]+$ ]] || max_age=604800
+        max_age="$(_restore_int_env CCTRL_RESTORE_BOOT_MAX_AGE 604800)"
         # Every re-run in one boot reads the snapshot the first run pinned, so
         # a capture taken in between can never change the source.
         local pin_path="" pin_digest="" pin_why=""
@@ -24151,8 +24155,8 @@ _session_restore_core() {
     if $boot && [[ "$from_mode" != pre-boot ]]; then
         # --boot never reads an old snapshot (D9), whichever way it was named
         # (--from latest and --from PATH alike; pre-boot has the cap built in).
-        local boot_snap_epoch boot_cap="${CCTRL_RESTORE_BOOT_MAX_AGE:-604800}"
-        [[ "$boot_cap" =~ ^[0-9]+$ ]] || boot_cap=604800
+        local boot_snap_epoch boot_cap
+        boot_cap="$(_restore_int_env CCTRL_RESTORE_BOOT_MAX_AGE 604800)"
         boot_snap_epoch="$(_restore_iso_epoch "$generated_at")"
         if [[ -z "$boot_snap_epoch" ]] || (( $(date +%s) - boot_snap_epoch > boot_cap )); then
             $json && _restore_refusal_json 69 "snapshot is older than the boot restore limit" "$(jq -n --arg g "$generated_at" --argjson cap "$boot_cap" '{generated_at:$g, max_age_s:$cap}')"
@@ -24165,7 +24169,7 @@ _session_restore_core() {
         now_epoch="$(date +%s)"
         if [[ -n "$snap_epoch" ]]; then
             age=$(( now_epoch - snap_epoch ))
-            if (( age > ${CCTRL_RESTORE_MAX_SNAPSHOT_AGE:-86400} )); then
+            if (( age > $(_restore_int_env CCTRL_RESTORE_MAX_SNAPSHOT_AGE 86400) )); then
                 $json && _restore_refusal_json 64 "snapshot is stale"
                 return 64
             fi
