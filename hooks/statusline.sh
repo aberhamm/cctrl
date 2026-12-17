@@ -29,7 +29,7 @@ project_path=$(echo "$input" | jq -r '.workspace.project_dir // .cwd // ""')
 project_leaf="${project_path##*/}"
 project_parent_path="${project_path%/*}"
 project_parent="${project_parent_path##*/}"
-if [[ "$project_parent" == "Obsidian Vault" ]]; then
+if [[ "$project_parent" == "Obsidian Vault" || "$project_parent" == "obsidian-vault-work" ]]; then
     project="Obsidian/$project_leaf"
 else
     project="$project_leaf"
