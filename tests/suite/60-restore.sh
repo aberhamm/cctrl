@@ -131,6 +131,36 @@ test_restore_timeout_reads_leading_zero_in_base_10() {
     echo "ok: CCTRL_RESTORE_TIMEOUT with a leading zero is read in base 10"
 }
 
+test_restore_wave_size_and_fm_timeout_read_leading_zero_in_base_10() {
+    # CCTRL_RESTORE_WAVE_SIZE "0900" or "08" raised "value too great for base"
+    # in the wave loop, which then spun without launching until the run
+    # timeout; CCTRL_RESTORE_FM_BOOT_TIMEOUT reached the fleet manager's launch
+    # as written. Both mean 900 and 8. The 60 s cap bounds a regression.
+    local dir="$TMPDIR/restore-wave-octal" bdir value want out rc first
+    _restore_fixture "$dir"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/bin/sleep"; chmod +x "$dir/bin/sleep"
+    for value in 0900 08; do
+        : > "$dir/launch.log"
+        rc=0
+        out="$(CCTRL_RESTORE_WAVE_SIZE="$value" CCTRL_RESTORE_WAVE_PAUSE=0 CCTRL_RESTORE_TIMEOUT=60 _restore_run "$dir" --yes --json 2>&1)" || rc=$?
+        [[ "$out" != *"value too great for base"* ]] || fail "CCTRL_RESTORE_WAVE_SIZE=$value read as octal: $out"
+        [[ "$rc" -eq 0 ]] || fail "CCTRL_RESTORE_WAVE_SIZE=$value: exit $rc: $out"
+        [[ "$(_restore_spawn_count "$dir")" -eq 4 ]] || fail "CCTRL_RESTORE_WAVE_SIZE=$value: expected 4 spawns: $(cat "$dir/launch.log")"
+    done
+    for value in 0900 08; do
+        want="$(( 10#$value ))"
+        bdir="$TMPDIR/restore-fmtmo-octal-$value"
+        _restore_boot_fixture "$bdir"
+        rc=0
+        out="$(CCTRL_RESTORE_FM_BOOT_TIMEOUT="$value" _restore_boot_run "$bdir" --json 2>&1)" || rc=$?
+        [[ "$rc" -eq 0 ]] || fail "CCTRL_RESTORE_FM_BOOT_TIMEOUT=$value: exit $rc: $out"
+        first="$(sed -n 1p "$bdir/launch.log")"
+        [[ "$first" =~ (^|\ )--health-check-timeout\ $want(\ |$) ]] \
+            || fail "CCTRL_RESTORE_FM_BOOT_TIMEOUT=$value: fleet manager launch should carry --health-check-timeout $want: $first"
+    done
+    echo "ok: CCTRL_RESTORE_WAVE_SIZE and CCTRL_RESTORE_FM_BOOT_TIMEOUT with a leading zero are read in base 10"
+}
+
 test_restore_null_conversation_id_skipped() {
     local dir="$TMPDIR/restore-nullconv"
     _restore_fixture "$dir"

@@ -21672,15 +21672,19 @@ _scratch_rm() {
     return 0
 }
 
-# CCTRL_RESTORE_TIMEOUT in base 10: bash arithmetic takes a leading 0 as
-# octal, so "0900" was 576 and "08" a "value too great for base" error that
-# abandons the run under set -e. A value that is not all digits gets the
-# caller's default (as lib/health-check.sh does for its timeout).
-#   $1 = default seconds
-_restore_timeout_env() {
-    local v="${CCTRL_RESTORE_TIMEOUT:-}"
-    if [[ "$v" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( 10#$v ))"; else printf '%s\n' "$1"; fi
+# A restore setting in base 10: bash arithmetic takes a leading 0 as octal,
+# so "0900" was 576 and "08" a "value too great for base" error. A value that
+# is not all digits gets the caller's default (as lib/health-check.sh does for
+# its timeout).
+#   $1 = variable name, $2 = default
+_restore_int_env() {
+    local v="${!1:-}"
+    if [[ "$v" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( 10#$v ))"; else printf '%s\n' "$2"; fi
 }
+
+# CCTRL_RESTORE_TIMEOUT in base 10 (see _restore_int_env).
+#   $1 = default seconds
+_restore_timeout_env() { _restore_int_env CCTRL_RESTORE_TIMEOUT "$1"; }
 
 _restore_busy() {
     # True while a restore holds the lock (a live pid, not older than the run
@@ -23772,8 +23776,8 @@ _restore_death_core() {
         _scratch_rm "$scratch"; return 1
     fi
     _RS_MAX_ATTEMPTS=1
-    _RS_FM_TIMEOUT="${CCTRL_RESTORE_FM_BOOT_TIMEOUT:-180}"; [[ "$_RS_FM_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_FM_TIMEOUT=180
-    _RS_WAVE_SIZE="${CCTRL_RESTORE_WAVE_SIZE:-2}"; [[ "$_RS_WAVE_SIZE" =~ ^[0-9]+$ ]] || _RS_WAVE_SIZE=2
+    _RS_FM_TIMEOUT="$(_restore_int_env CCTRL_RESTORE_FM_BOOT_TIMEOUT 180)"
+    _RS_WAVE_SIZE="$(_restore_int_env CCTRL_RESTORE_WAVE_SIZE 2)"
     local cap="${CCTRL_RESTORE_MAX_ACTIVE:-20}" at_death
     [[ "$cap" =~ ^[0-9]+$ ]] && cap=$((10#$cap)) || cap=20
     (( cap <= 20 )) || cap=20
@@ -24080,8 +24084,8 @@ _session_restore_core() {
     fi
     [[ -n "${_RS_RUN_ID:-}" ]] || _RS_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
     _RS_MAX_ATTEMPTS="${CCTRL_RESTORE_MAX_ATTEMPTS:-2}"; [[ "$_RS_MAX_ATTEMPTS" =~ ^[0-9]+$ ]] && (( _RS_MAX_ATTEMPTS >= 1 )) || _RS_MAX_ATTEMPTS=2
-    _RS_FM_TIMEOUT="${CCTRL_RESTORE_FM_BOOT_TIMEOUT:-180}"; [[ "$_RS_FM_TIMEOUT" =~ ^[0-9]+$ ]] || _RS_FM_TIMEOUT=180
-    _RS_WAVE_SIZE="${CCTRL_RESTORE_WAVE_SIZE:-2}"; [[ "$_RS_WAVE_SIZE" =~ ^[0-9]+$ ]] || _RS_WAVE_SIZE=2
+    _RS_FM_TIMEOUT="$(_restore_int_env CCTRL_RESTORE_FM_BOOT_TIMEOUT 180)"
+    _RS_WAVE_SIZE="$(_restore_int_env CCTRL_RESTORE_WAVE_SIZE 2)"
     _RS_MAX_ACTIVE="${CCTRL_RESTORE_MAX_ACTIVE:-20}"; if [[ "$_RS_MAX_ACTIVE" =~ ^[0-9]+$ ]]; then _RS_MAX_ACTIVE=$((10#$_RS_MAX_ACTIVE)); else _RS_MAX_ACTIVE=20; fi
     # Restore only ever READS the durable host id: a missing file means the
     # data dir moved or was lost, and minting a new id here would make every
