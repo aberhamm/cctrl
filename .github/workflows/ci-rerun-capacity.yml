@@ -1,0 +1,115 @@
+# Rerun the failed jobs of a `ci` run once, when GitHub never gave them a runner.
+#
+# Why: when the hosted macOS arm64 pool is short, GitHub cancels queued jobs
+# with 0 steps and the annotation "The job was not acquired by Runner of type
+# hosted even after multiple attempts" (see the ci.yml header). No setting in
+# ci.yml can retry that; a rerun of the failed jobs is the recovery.
+#
+# Guards (all must hold, or nothing is rerun):
+#   - the ci run is attempt 1, so a rerun is never rerun again;
+#   - it ran in this repository from a branch of this repository (no forks);
+#   - it is still the newest ci run for its event and branch, so a rerun cannot
+#     join the concurrency group and cancel a newer run;
+#   - no job failed or timed out: a real failure stays visible;
+#   - every cancelled job has 0 steps, no runner, and the "not acquired by
+#     Runner" annotation, so a human or concurrency cancel is never undone.
+#
+# Safety: API calls only. Nothing is checked out and no code from the run is
+# executed. Event strings reach the script only through env, never inlined.
+# Runs on ubuntu-latest: it tests no cctrl code, and a macOS runner would sit
+# in the same stalled queue it is meant to work around. Hosted runners only.
+name: ci rerun on runner capacity
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ci-rerun-capacity-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: rerun jobs GitHub never started
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt == 1 &&
+      !github.event.repository.fork &&
+      github.event.workflow_run.repository.full_name == github.repository &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # list runs and jobs, rerun failed jobs
+      checks: read # read the check-run annotations of cancelled jobs
+    steps:
+      - name: decide and rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          # Input: {"jobs": [...], "annotations": {"<job id>": ["message", ...]}}.
+          # Output: "rerun" or "skip:<reason>".
+          DECIDE: |
+            def zero_step_cancel:
+              .conclusion == "cancelled"
+              and ((.steps // []) | length) == 0
+              and ((.runner_name // "") == "");
+            (.annotations // {}) as $ann
+            | def capacity: ($ann[.id | tostring] // [])
+                | any(test("not acquired by Runner"));
+            [.jobs[] | select(.conclusion as $c
+                | ["success", "skipped", "neutral", "cancelled"]
+                | index([$c]) | not)] as $real
+            | [.jobs[] | select(.conclusion == "cancelled")] as $cancelled
+            | if ($real | length) > 0 then
+                "skip:real failure (\($real | map("\(.name)=\(.conclusion)") | join(", ")))"
+              elif ($cancelled | length) == 0 then
+                "skip:no cancelled job"
+              elif ($cancelled | any(zero_step_cancel | not)) then
+                "skip:a cancelled job had started (steps or a runner), so a human or concurrency cancel"
+              elif ($cancelled | any(capacity | not)) then
+                "skip:a cancelled job lacks the not-acquired-by-Runner annotation"
+              else
+                "rerun"
+              end
+        run: |
+          set -euo pipefail
+          case "$RUN_ID$WORKFLOW_ID" in *[!0-9]*) echo "non-numeric id" >&2; exit 1 ;; esac
+          repo="$GITHUB_REPOSITORY"
+          say() { echo "$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          newest="$(gh api -X GET "repos/$repo/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$RUN_BRANCH" -f event="$RUN_EVENT" -F per_page=1 \
+            --jq '.workflow_runs[0].id')"
+          if [ "$newest" != "$RUN_ID" ]; then
+            say "ci run $RUN_ID: skip, superseded by run $newest"
+            exit 0
+          fi
+
+          jobs="$RUNNER_TEMP/jobs.json"
+          gh api "repos/$repo/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --paginate \
+            | jq -s '{jobs: map(.jobs[])}' > "$jobs"
+
+          ann='{}'
+          ids="$(jq -r '.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0) | .id' "$jobs")"
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            msgs="$(gh api "repos/$repo/check-runs/$id/annotations?per_page=100" --jq '[.[].message]')"
+            ann="$(jq -c --arg id "$id" --argjson m "$msgs" '. + {($id): $m}' <<< "$ann")"
+          done <<< "$ids"
+
+          decision="$(jq -r --argjson ann "$ann" '. + {annotations: $ann}' "$jobs" | jq -r "$DECIDE")"
+          if [ "$decision" = "rerun" ]; then
+            say "ci run $RUN_ID: rerun failed jobs; every cancelled job never acquired a hosted runner"
+            # --failed reruns cancelled jobs too (jobs that succeeded are kept).
+            gh run rerun "$RUN_ID" --failed --repo "$repo"
+          else
+            say "ci run $RUN_ID: ${decision}"
+          fi
