@@ -12,6 +12,21 @@
 # The smoke subset is tests/smoke-tests.txt (one test name per line), fed to
 # the existing CCTRL_TEST_NAMES filter of tests/run-tests.sh. The full run
 # is tests/run-tests.sh with no filter, then the Python unittests.
+#
+# Known gap: hosted macOS arm64 queue stalls. When the macos-15 pool is short,
+# GitHub cancels a queued job with 0 steps and the annotation "The job was
+# not acquired by Runner of type hosted even after multiple attempts". It
+# retries acquisition in roughly 5-minute rounds and gives up 15 or 20 minutes
+# after the job was queued (runs 50266540964, 50271678725, 49817187043). This
+# is GitHub-side: timeout-minutes counts only from job start, the concurrency
+# group is keyed per event and ref so it is not the canceller, and there is
+# no queue-timeout or retry setting in workflow syntax. Recovery is a rerun
+# of the failed jobs. An automatic rerun would need a second workflow on
+# `workflow_run` with `actions: write`; plan 115 has not approved one.
+#
+# The nightly cron (03:17 UTC) is already off the busy :00/:15/:30/:45
+# minutes. GitHub fires scheduled runs hours late under load (03:17 fired at
+# 09:28 on 2026-12-18), so the start minute seen in run lists is not the cron.
 name: ci
 
 on:
